@@ -70,7 +70,14 @@ model_at_most_one :: proc(t: ^testing.T) {
 		result, solution := loki.model_solve(&m)
 		defer delete(solution)
 		want := loki.Result.Sat if num_true <= 1 else loki.Result.Unsat
-		testing.expectf(t, result == want, "assignment mask %04b: got %v, want %v", mask, result, want)
+		testing.expectf(
+			t,
+			result == want,
+			"assignment mask %04b: got %v, want %v",
+			mask,
+			result,
+			want,
+		)
 	}
 }
 
@@ -145,7 +152,12 @@ cardinality_brute_force :: proc(t: ^testing.T) {
 						t,
 						result == want,
 						"%v n=%d k=%d mask=%b: got %v, want %v",
-						kind, n, k, mask, result, want,
+						kind,
+						n,
+						k,
+						mask,
+						result,
+						want,
 					) {
 						return
 					}
@@ -178,7 +190,15 @@ exactly_one_brute_force :: proc(t: ^testing.T) {
 			result, solution := loki.model_solve(&m)
 			delete(solution)
 			want := loki.Result.Sat if num_true == 1 else loki.Result.Unsat
-			if !testing.expectf(t, result == want, "n=%d mask=%b: got %v, want %v", n, mask, result, want) {
+			if !testing.expectf(
+				t,
+				result == want,
+				"n=%d mask=%b: got %v, want %v",
+				n,
+				mask,
+				result,
+				want,
+			) {
 				return
 			}
 		}
@@ -193,10 +213,7 @@ at_most_one_switch :: proc(t: ^testing.T) {
 		n, clauses, new_vars: int,
 	}
 	n_max := loki.AT_MOST_ONE_PAIRWISE_MAX
-	cases := [?]Case {
-		{n_max, n_max * (n_max - 1) / 2, 0},
-		{n_max + 1, 3 * (n_max + 1) - 4, n_max},
-	}
+	cases := [?]Case{{n_max, n_max * (n_max - 1) / 2, 0}, {n_max + 1, 3 * (n_max + 1) - 4, n_max}}
 	for c in cases {
 		m: loki.Model
 		defer loki.model_destroy(&m)
@@ -207,8 +224,22 @@ at_most_one_switch :: proc(t: ^testing.T) {
 			l = loki.new_bool_var(&m)
 		}
 		loki.add_at_most_one(&m, lits)
-		testing.expectf(t, len(m.formula.clauses) == c.clauses, "n=%d: %d clauses, want %d", c.n, len(m.formula.clauses), c.clauses)
-		testing.expectf(t, int(m.formula.num_vars) - c.n == c.new_vars, "n=%d: %d new variables, want %d", c.n, int(m.formula.num_vars) - c.n, c.new_vars)
+		testing.expectf(
+			t,
+			len(m.formula.clauses) == c.clauses,
+			"n=%d: %d clauses, want %d",
+			c.n,
+			len(m.formula.clauses),
+			c.clauses,
+		)
+		testing.expectf(
+			t,
+			int(m.formula.num_vars) - c.n == c.new_vars,
+			"n=%d: %d new variables, want %d",
+			c.n,
+			int(m.formula.num_vars) - c.n,
+			c.new_vars,
+		)
 	}
 }
 

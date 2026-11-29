@@ -23,6 +23,9 @@ what's in it, roughly in the order I built it:
 - learned clause minimization (MiniSat-style recursive, from [Sörensson & Biere 2009](https://fmv.jku.at/papers/SoerenssonBiere-SAT09.pdf)): drops literals the rest of the clause already implies, which cuts about 20–40% of learned literals
 - a model API on top: make variables, add clauses, and say things like "at most k of these are true". Small groups get the plain pairwise encoding, bigger ones use Sinz's sequential counter. There's at least / exactly too
 - all the clauses live in one big block of memory now (MiniSat-style arena) instead of each one being its own allocation. Watch entries got packed down to 8 bytes, and the arena squeezes out deleted clauses once they pile up. Same search as before, just faster
+- assumptions: solve again on the same solver with "what if these are true?", keeping everything it learned. If the answer is no, it tells you which assumptions were to blame
+- optimization: `model_minimize` / `model_maximize` find the best answer and prove nothing beats it, weights (and negative weights) included. `model_minimize_lex` does several goals in priority order, like "cover every shift first, then keep it cheap"
+- named rules: wrap constraints in `begin_rule` / `end_rule`, and when the model is Unsat, `model_explain` tells you which rules clash instead of just shrugging
 - tests: unit tests for the internals, plus whole solves against the benchmark files
 
 ### how fast?
@@ -110,13 +113,36 @@ for t, i in toppings {
 }
 ```
 
+Want the *best* answer and not just any answer? Swap `model_solve` for `model_minimize` and give it something to minimize, with optional weights:
+
+```odin
+cost := [5]int{2, 1, 3, 4, 2} // what each topping costs
+result, total, solution := loki.model_minimize(&m, toppings[:], cost[:])
+defer delete(solution)
+// total is the cheapest pizza that follows the rules, and loki has proven nothing's cheaper
+```
+
+And if a model turns out Unsat, name your rules so loki can tell you why:
+
+```odin
+loki.begin_rule(&m, "no ham and pineapple")
+loki.add_clause(&m, loki.lit_not(toppings[3]), loki.lit_not(toppings[4]))
+loki.end_rule(&m)
+// ...more rules...
+
+result, broken := loki.model_explain(&m)
+defer delete(broken)
+// on Unsat, broken holds the names of rules that can't all hold together
+```
+
 There are a few bigger ones in `examples/`:
 
 ```sh
 odin run examples/sudoku
 odin run examples/nqueens -- 8
 odin run examples/roster
-odin run examples/nights -- 4   # 2 doctors, 7 nights, at most 4 each (try 3: Unsat)
+odin run examples/nights -- 4   # 2 doctors, 7 nights, at most 4 each (try 3: Unsat, and it says which rules clash)
+odin run examples/stations      # cheapest set of fire stations that reaches every town
 ```
 
 ### tests and benchmarks
@@ -134,7 +160,8 @@ scripts/bench.sh                  # run them all and check every answer
 
 - [x] a real CDCL SAT solver (milestone 1, v0.1.0)
 - [x] a model API with "at most / at least / exactly k of these" constraints
-- [ ] the rest of the CP side: optimization (best answer, not just any answer), integer variables with lazy clause generation
+- [x] optimization: best answer + proof, several goals in priority order, and "why is this Unsat?"
+- [ ] the rest of the CP side: native linear constraints, integer variables with lazy clause generation
 - [ ] a C API, so it can be used from other languages
 
 I've got a couple real-world use cases for this at work and in personal projects that I want an alternative to CP-SAT to use with.

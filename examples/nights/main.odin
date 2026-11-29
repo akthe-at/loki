@@ -34,15 +34,20 @@ main :: proc() {
 		}
 	}
 
-	// Each night needs exactly one doctor.
+	// Each night needs exactly one doctor. Every constraint is a named rule, so
+	// an Unsat answer can say which rules clash.
 	for n in 0 ..< NIGHTS {
 		cover := [len(doctors)]loki.Literal{works[0][n], works[1][n]}
+		loki.begin_rule(&m, fmt.tprintf("one doctor on night %d", n + 1))
 		loki.add_exactly_one(&m, cover[:])
+		loki.end_rule(&m)
 	}
 
 	// Each doctor works at most k nights.
-	for d in 0 ..< len(doctors) {
+	for doctor, d in doctors {
+		loki.begin_rule(&m, fmt.tprintf("%s works at most %d nights", doctor, k))
 		loki.add_at_most(&m, works[d][:], k)
+		loki.end_rule(&m)
 	}
 
 	fmt.printf("%d clauses, %d variables\n", len(m.formula.clauses), m.formula.num_vars)
@@ -50,6 +55,14 @@ main :: proc() {
 	defer delete(solution)
 	fmt.printf("result: %v\n", result)
 
+	if result == .Unsat {
+		_, broken := loki.model_explain(&m)
+		defer delete(broken)
+		fmt.println("these rules can't all hold:")
+		for name in broken {
+			fmt.printf("  %s\n", name)
+		}
+	}
 	if result == .Sat {
 		for doctor, d in doctors {
 			fmt.printf("  %s:", doctor)

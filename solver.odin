@@ -101,48 +101,53 @@ Victim_Candidate :: struct {
 // live learned clauses, and learned_lbd_stats summarizes them.
 // prop_time, pick_time and analyze_time are filled in only in LOKI_PROFILE builds.
 // On .Sat, values hold the assignment.
+// On .Unsat from solve_with_assumptions, failed_assumptions holds the assumptions to blame.
 // All other fields are internal.
 Solver :: struct {
 	// Internal
-	formula:          ^Formula,
-	allocator:        runtime.Allocator, // for the solver's own state
-	values:           []LBool,
-	analyze_stack:    [dynamic]Literal,
-	arena:            [dynamic]u32,
-	seen_to_clear:    [dynamic]Literal,
-	trail:            [dynamic]Literal,
-	level_starts:     [dynamic]int,
-	watches:          [][dynamic]Watch,
-	learnts:          [dynamic]Cref,
-	learnt_buffer:    [dynamic]Literal,
-	wasted:           int,
-	qhead:            int,
-	levels:           []int,
-	reasons:          []Cref,
-	seen:             []bool,
-	lbd_levels:       []bool,
-	polarity:         []bool,
-	activity:         []f64,
-	order:            Var_Heap, // unassigned variables by activity; see heap.odin
-	var_inc:          f64,
+	formula:            ^Formula,
+	allocator:          runtime.Allocator, // for the solver's own state
+	values:             []LBool,
+	analyze_stack:      [dynamic]Literal,
+	arena:              [dynamic]u32,
+	seen_to_clear:      [dynamic]Literal,
+	trail:              [dynamic]Literal,
+	level_starts:       [dynamic]int,
+	watches:            [][dynamic]Watch,
+	learnts:            [dynamic]Cref,
+	learnt_buffer:      [dynamic]Literal,
+	wasted:             int,
+	qhead:              int,
+	levels:             []int,
+	reasons:            []Cref,
+	seen:               []bool,
+	lbd_levels:         []bool,
+	polarity:           []bool,
+	activity:           []f64,
+	order:              Var_Heap, // unassigned variables by activity; see heap.odin
+	proven_unsat:       bool, // Unsat without assumptions: every later solve is Unsat too
+	assumptions:        []Literal, // current solve's assumptions
+	var_inc:            f64,
+	// Result of the last solve
+	failed_assumptions: [dynamic]Literal,
 	//Statistics
-	conflicts:        int,
-	decisions:        int,
-	restarts:         int,
-	clauses_deleted:  int,
-	reductions:       int,
-	max_literals:     int,
-	tot_literals:     int,
-	prop_time:        time.Duration,
-	pick_time:        time.Duration,
-	analyze_time:     time.Duration,
+	conflicts:          int,
+	decisions:          int,
+	restarts:           int,
+	clauses_deleted:    int,
+	reductions:         int,
+	max_literals:       int,
+	tot_literals:       int,
+	prop_time:          time.Duration,
+	pick_time:          time.Duration,
+	analyze_time:       time.Duration,
 	// Settings
-	phase_saving:     bool,
-	restart_schedule: Restart_Schedule,
-	restart_unit:     int,
-	reduce_first:     int,
-	reduce_inc:       int,
-	minimize:         Minimize_Mode,
+	phase_saving:       bool,
+	restart_schedule:   Restart_Schedule,
+	restart_unit:       int,
+	reduce_first:       int,
+	reduce_inc:         int,
+	minimize:           Minimize_Mode,
 }
 
 // solver_make creates a solver for f. The solver keeps a pointer to f, so f
@@ -151,37 +156,51 @@ Solver :: struct {
 // and every learned clause, uses allocator. solve never changes f.
 solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 	s := Solver {
-		formula          = f,
-		allocator        = allocator,
-		var_inc          = 1.0,
-		reduce_first     = 2000,
-		reduce_inc       = 300,
-		restart_schedule = .Geometric,
-		minimize         = .Recursive,
-		restart_unit     = 100,
-		phase_saving     = true,
-		watches          = make([][dynamic]Watch, 2 * f.num_vars, allocator),
-		values           = make([]LBool, f.num_vars, allocator),
-		seen             = make([]bool, f.num_vars, allocator),
-		lbd_levels       = make([]bool, f.num_vars + 1, allocator),
-		levels           = make([]int, f.num_vars, allocator),
-		reasons          = make([]Cref, f.num_vars, allocator),
-		activity         = make([]f64, f.num_vars, allocator),
-		polarity         = make([]bool, f.num_vars, allocator),
-		arena            = make([dynamic]u32, allocator),
-		analyze_stack    = make([dynamic]Literal, allocator),
-		seen_to_clear    = make([dynamic]Literal, allocator),
-		trail            = make([dynamic]Literal, allocator),
-		level_starts     = make([dynamic]int, allocator),
-		learnts          = make([dynamic]Cref, allocator),
-		learnt_buffer    = make([dynamic]Literal, allocator),
+		formula            = f,
+		allocator          = allocator,
+		var_inc            = 1.0,
+		reduce_first       = 2000,
+		reduce_inc         = 300,
+		restart_schedule   = .Geometric,
+		minimize           = .Recursive,
+		restart_unit       = 100,
+		phase_saving       = true,
+		watches            = make([][dynamic]Watch, 2 * f.num_vars, allocator),
+		values             = make([]LBool, f.num_vars, allocator),
+		seen               = make([]bool, f.num_vars, allocator),
+		lbd_levels         = make([]bool, f.num_vars + 1, allocator),
+		levels             = make([]int, f.num_vars, allocator),
+		reasons            = make([]Cref, f.num_vars, allocator),
+		activity           = make([]f64, f.num_vars, allocator),
+		polarity           = make([]bool, f.num_vars, allocator),
+		arena              = make([dynamic]u32, allocator),
+		analyze_stack      = make([dynamic]Literal, allocator),
+		seen_to_clear      = make([dynamic]Literal, allocator),
+		trail              = make([dynamic]Literal, allocator),
+		level_starts       = make([dynamic]int, allocator),
+		learnts            = make([dynamic]Cref, allocator),
+		learnt_buffer      = make([dynamic]Literal, allocator),
+		failed_assumptions = make([dynamic]Literal, allocator),
 	}
 	for &w in s.watches {
 		w = make([dynamic]Watch, allocator)
 	}
 
 	for c in f.clauses {
-		if len(c) >= 2 {
+		switch len(c) {
+		case 0:
+			// empty clause
+			s.proven_unsat = true
+		case 1:
+			switch lit_value(&s, c[0]) {
+			case .False:
+				s.proven_unsat = true
+			case .True:
+			// nothing to do.
+			case .Undef:
+				assign(&s, c[0], NO_REASON)
+			}
+		case:
 			attach(&s, clause_alloc(&s, c, learned = false, lbd = 0))
 		}
 	}
@@ -218,6 +237,7 @@ solver_destroy :: proc(s: ^Solver) {
 	delete(s.polarity, s.allocator)
 	delete(s.learnts)
 	delete(s.learnt_buffer)
+	delete(s.failed_assumptions)
 	delete(s.seen_to_clear)
 	delete(s.analyze_stack)
 	delete(s.arena)
@@ -441,31 +461,31 @@ pick_unassigned :: proc(s: ^Solver) -> (Var, bool) {
 	return Var(0), false
 }
 
-
 // solve runs conflict-driven clause learning. On .Sat, the satisfying
 // assignment is in s.values. Learned clauses go into the solver's arena; the
-// formula is left unchanged.
+// formula is left unchanged. solve can be called again on the same solver, and
+// keeps what it learned.
 solve :: proc(s: ^Solver) -> Result {
-	for c in s.formula.clauses {
-		switch len(c) {
-		case 0:
-			return .Unsat
-		case 1:
-			v := lit_value(s, c[0])
-			switch v {
-			case .False:
-				return .Unsat
-			case .True:
-				continue
-			case .Undef:
-				assign(s, c[0], NO_REASON)
-			}
-		}
+	return solve_with_assumptions(s, nil)
+}
+
+// solve_with_assumptions is solve, with each literal of assumptions made true
+// for this call only. On .Unsat, s.failed_assumptions holds a subset of the
+// assumptions that is already Unsat with the formula; if it is empty, the
+// formula is Unsat on its own, and every later solve returns .Unsat.
+solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
+	clear(&s.failed_assumptions)
+	if s.proven_unsat {
+		return .Unsat
 	}
+
+	backtrack(s, 0)
+	s.assumptions = assumptions
+	defer s.assumptions = nil
 
 	restart_limit := s.restart_unit
 	interval := s.reduce_first
-	next_reduce := s.reduce_first
+	next_reduce := s.conflicts + s.reduce_first
 	conflicts_since_restart := 0
 
 	for {
@@ -492,23 +512,44 @@ solve :: proc(s: ^Solver) -> Result {
 				}
 				continue
 			}
-			when LOKI_PROFILE {t1 := time.tick_now()}
-			v, ok := pick_unassigned(s)
-			when LOKI_PROFILE {s.pick_time += time.tick_since(t1)}
-			if !ok {
-				return .Sat
-			}
-			s.decisions += 1
-			new_decision_level(s)
+			// Assumptions first: assumption i is decided at level i + 1.
 			decision: Literal
-			if s.polarity[v] {
-				decision = lit_pos(v)
-			} else {
-				decision = lit_not(lit_pos(v))
+			assumed := false
+			for decision_level(s) < len(s.assumptions) {
+				a := s.assumptions[decision_level(s)]
+				switch lit_value(s, a) {
+				case .True:
+					new_decision_level(s)
+					continue
+				case .False:
+					analyze_final(s, a)
+					return .Unsat
+				case .Undef:
+					decision = a
+					assumed = true
+				}
+				break
 			}
+			if !assumed {
+				when LOKI_PROFILE {t1 := time.tick_now()}
+				v, ok := pick_unassigned(s)
+				when LOKI_PROFILE {s.pick_time += time.tick_since(t1)}
+				if !ok {
+					return .Sat
+				}
+				s.decisions += 1
+				if s.polarity[v] {
+					decision = lit_pos(v)
+				} else {
+					decision = lit_not(lit_pos(v))
+				}
+			}
+			new_decision_level(s)
 			assign(s, decision, NO_REASON)
+
 		case:
 			if decision_level(s) == 0 {
+				s.proven_unsat = true
 				return .Unsat
 			}
 			when LOKI_PROFILE {t2 := time.tick_now()}
@@ -677,6 +718,40 @@ analyze :: proc(s: ^Solver, confl: Cref) -> (clause: []Literal, backjump_level: 
 	}
 
 	return learnt[:], backjump_level
+}
+
+// analyze_final fills s.failed_assumptions when assumption a is found false:
+// a, plus every assumption that a's falsification depends on. It walks the trail
+// back like analyze, following every reason to the decisions, which are all
+// assumptions here, and stops at level 0.
+@(private)
+analyze_final :: proc(s: ^Solver, a: Literal) {
+	append(&s.failed_assumptions, a)
+	if decision_level(s) == 0 {
+		return
+	}
+
+	s.seen[lit_var(a)] = true
+	#reverse for l in s.trail[s.level_starts[0]:] {
+		x := lit_var(l)
+		if !s.seen[x] {
+			continue
+		}
+		if s.reasons[x] == NO_REASON {
+			// a decision above level 0 is an assumption: blame it
+			append(&s.failed_assumptions, l)
+		} else {
+			// propagated: follow its reason, as analyze does
+			for q in clause_lits(s, s.reasons[x])[1:] {
+				if s.levels[lit_var(q)] > 0 {
+					s.seen[lit_var(q)] = true
+				}
+			}
+		}
+		s.seen[x] = false
+	}
+	// a's variable is never reached if a became false at level 0
+	s.seen[lit_var(a)] = false
 }
 
 // bump adds var_inc to activity[v]; if the result exceeds 1e100, it rescales
