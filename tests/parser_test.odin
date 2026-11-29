@@ -72,6 +72,17 @@ parse_errors :: proc(t: ^testing.T) {
 		{"short header", "p cnf\n1 0\n", .Bad_Header},
 		{"negative var count", "p cnf -2 1\n1 0\n", .Bad_Header},
 		{"bad token", "p cnf 2 2\n1 x 0\n", .Bad_Literal},
+		{"empty input", "", .Missing_Header},
+		{"comments only", "c nothing here\n", .Missing_Header},
+		{"wrong format word", "p bogus 1\n1 0\n", .Bad_Header},
+		{"not cnf", "p dnf 1 1\n1 0\n", .Bad_Header},
+		{"no clause count", "p cnf 1\n1 0\n", .Bad_Header},
+		{"extra header word", "p cnf 1 1 9\n1 0\n", .Bad_Header},
+		{"negative clause count", "p cnf 1 -1\n", .Bad_Header},
+		{"too many variables", "p cnf 2147483649 0\n", .Bad_Header},
+		{"second header", "p cnf 1 1\np cnf 1 1\n1 0\n", .Bad_Header},
+		{"truncated: clause missing", "p cnf 1 1\n", .Wrong_Clause_Count},
+		{"one clause too many", "p cnf 2 1\n1 0\n2 0\n", .Wrong_Clause_Count},
 	}
 
 	for c in cases {
@@ -80,6 +91,21 @@ parse_errors :: proc(t: ^testing.T) {
 		testing.expectf(t, len(f.clauses) == 0 && f.num_vars == 0, "%s: formula not empty after error", c.name)
 		loki.formula_destroy(&f) // must not double free
 	}
+}
+
+// The edges of a valid header: no variables and no clauses is an empty
+// formula, and the largest variable count still parses.
+@(test)
+parse_header_limits :: proc(t: ^testing.T) {
+	f, err := loki.parse_dimacs_string("p cnf 0 0\n")
+	testing.expect_value(t, err, loki.Parse_Error.None)
+	testing.expect_value(t, len(f.clauses), 0)
+	loki.formula_destroy(&f)
+
+	g, err2 := loki.parse_dimacs_string("p cnf 2147483648 0\n")
+	testing.expect_value(t, err2, loki.Parse_Error.None)
+	testing.expect_value(t, g.num_vars, loki.MAX_DIMACS_VARS)
+	loki.formula_destroy(&g)
 }
 
 @(test)

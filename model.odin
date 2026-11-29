@@ -6,6 +6,33 @@ import "core:strings"
 // Bigger groups use the sequential counter, which needs fewer clauses.
 AT_MOST_ONE_PAIRWISE_MAX :: 10
 
+// SUM_LIMIT bounds the weights of an objective: the absolute values of all its
+// weights, added up, must be at most SUM_LIMIT. Half of max(int) leaves room
+// for every sum and difference loki works out from them.
+SUM_LIMIT :: max(int) / 2
+
+// sum_fits reports whether abs(k) plus the absolute values of n weights stays
+// within SUM_LIMIT. weights may be nil, meaning a weight of 1 each. min(int)
+// never fits: abs(min(int)) overflows back to min(int).
+@(private)
+sum_fits :: proc(weights: []int, n: int, k: int) -> bool {
+	if k == min(int) || abs(k) > SUM_LIMIT {
+		return false
+	}
+	total := abs(k)
+	for i in 0 ..< n {
+		w := weights[i] if weights != nil else 1
+		if w == min(int) || abs(w) > SUM_LIMIT {
+			return false
+		}
+		total += abs(w) // both at most SUM_LIMIT, so this can't overflow
+		if total > SUM_LIMIT {
+			return false
+		}
+	}
+	return true
+}
+
 // Model owns the variables and clauses of a SAT problem.
 // Its zero value is an empty model.
 Model :: struct {
@@ -250,7 +277,7 @@ count_true :: proc(gc: Goal_Counter, solution: []bool) -> int {
 // first, then goals[1] among the solutions where goals[0] is at its optimum,
 // and so on. It adds a counter for each goal to m, so m grows with every call.
 // It uses one solver, and holds each finished goal at its optimum with an
-// assumption. On .Sat, costs[k] is goal k's cost and solution[v] the value of
+// assumption. It panics if a goal's weights don't fit (see SUM_LIMIT). On .Sat, costs[k] is goal k's cost and solution[v] the value of
 // variable v; the caller owns both and frees them with delete. On .Unsat, m
 // has no solution at all.
 model_minimize_lex :: proc(
@@ -262,6 +289,11 @@ model_minimize_lex :: proc(
 	costs: []int,
 	solution: []bool,
 ) {
+	for g in goals {
+		if !sum_fits(g.weights, len(g.lits), 0) {
+			panic("loki: objective weights too large: see SUM_LIMIT")
+		}
+	}
 	counters := make([]Goal_Counter, len(goals))
 	for g, i in goals {
 		counters[i] = goal_counter_make(m, g)
@@ -332,9 +364,10 @@ save_solution :: proc(s: ^Solver, solution: []bool) {
 // model_minimize finds a solution of m with the smallest cost, the sum of
 // weights[i] over the lits[i] that are true, and proves that none is smaller.
 // weights may be nil, meaning a weight of 1 each; a negative weight rewards a
-// true literal. It is model_minimize_lex with one goal. On .Sat, cost is the
-// optimum and solution[v] the value of variable v; the caller owns solution
-// and frees it with delete. On .Unsat, m has no solution at all.
+// true literal. It panics if the weights don't fit (see SUM_LIMIT). It is
+// model_minimize_lex with one goal. On .Sat, cost is the optimum and
+// solution[v] the value of variable v; the caller owns solution and frees it
+// with delete. On .Unsat, m has no solution at all.
 model_minimize :: proc(
 	m: ^Model,
 	lits: []Literal,
@@ -360,6 +393,7 @@ model_minimize :: proc(
 
 // model_maximize is model_minimize for the largest sum of weights[i] over the
 // true lits[i]. It minimizes the negated weights and returns the sum itself.
+// It panics if the weights don't fit (see SUM_LIMIT).
 model_maximize :: proc(
 	m: ^Model,
 	lits: []Literal,
@@ -370,6 +404,10 @@ model_maximize :: proc(
 	value: int,
 	solution: []bool,
 ) {
+	// checked before negating: -min(int) overflows
+	if !sum_fits(weights, len(lits), 0) {
+		panic("loki: objective weights too large: see SUM_LIMIT")
+	}
 	neg := make([]int, len(lits))
 	defer delete(neg)
 	for _, i in lits {
