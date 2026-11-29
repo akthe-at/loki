@@ -44,7 +44,12 @@ bench_files_self_check :: proc(t: ^testing.T) {
 					solution[k] = v == .True
 				}
 				for c in f.clauses[:n_original] {
-					if !testing.expectf(t, loki.clause_satisfied(c, solution), "%s: solution breaks a clause", path) {
+					if !testing.expectf(
+						t,
+						loki.clause_satisfied(c, solution),
+						"%s: solution breaks a clause",
+						path,
+					) {
 						break
 					}
 				}

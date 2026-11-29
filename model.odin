@@ -1,5 +1,7 @@
 package loki
 
+import "core:strings"
+
 // AT_MOST_ONE_PAIRWISE_MAX is the largest group add_at_most_one encodes pairwise.
 // Bigger groups use the sequential counter, which needs fewer clauses.
 AT_MOST_ONE_PAIRWISE_MAX :: 10
@@ -8,6 +10,8 @@ AT_MOST_ONE_PAIRWISE_MAX :: 10
 // Its zero value is an empty model.
 Model :: struct {
 	formula: Formula,
+	rules:   [dynamic]Rule, // in the order begin_rule made them
+	in_rule: bool, // between begin_rule and end_rule: new clauses belong to the last rule
 }
 
 // new_bool_var creates a Boolean variable and returns its positive literal.
@@ -19,9 +23,15 @@ new_bool_var :: proc(m: ^Model) -> Literal {
 
 // add_clause adds a clause that requires at least one of lits to be true.
 // The model copies the literals. An empty clause makes the model unsatisfiable.
+// Inside a rule, the clause also gets the rule's ¬label, so it only binds while
+// the rule is in force.
 add_clause :: proc(m: ^Model, lits: ..Literal) {
-	c := make([]Literal, len(lits), clause_allocator(&m.formula))
+	n := len(lits) + 1 if m.in_rule else len(lits)
+	c := make([]Literal, n, clause_allocator(&m.formula))
 	copy(c, lits)
+	if m.in_rule {
+		c[len(lits)] = lit_not(m.rules[len(m.rules) - 1].label)
+	}
 	append(&m.formula.clauses, c)
 }
 
@@ -137,13 +147,319 @@ add_exactly_one :: proc(m: ^Model, lits: []Literal) {
 	add_at_most_one(m, lits)
 }
 
+// add_counter adds a counter over lits and returns its outputs: out[j] is
+// true whenever at least j + 1 of lits are true. The caller owns out.
+@(private)
+add_counter :: proc(
+	m: ^Model,
+	lits: []Literal,
+	allocator := context.allocator,
+) -> (
+	out: []Literal,
+) {
+	prev: []Literal // prev[j]: at least j+1 of the literals before x are true
+	for x, i in lits {
+		row := make([]Literal, i + 1, allocator)
+		// a new variable for every entry of row
+		// x alone: x -> row[0]
+		row[0] = new_bool_var(m)
+		add_clause(m, lit_not(x), row[0])
+		for p, j in prev {
+			// x and p -> row[j+1]
+			row[j + 1] = new_bool_var(m)
+			add_clause(m, lit_not(x), lit_not(p), row[j + 1])
+			// p alone -> row[j]
+			add_clause(m, lit_not(p), row[j])
+		}
+		delete(prev, allocator)
+		prev = row
+	}
+	return prev
+}
+
+// Goal is one objective: the sum of weights[i] over the lits[i] that are true.
+// weights may be nil, meaning a weight of 1 each; a negative weight rewards a
+// true literal.
+Goal :: struct {
+	lits:    []Literal,
+	weights: []int,
+}
+
+// Goal_Counter is a goal turned into clauses: its literals as copies, one per
+// unit of weight, and a counter over them. The cost is offset + the number of
+// true copies.
+@(private)
+Goal_Counter :: struct {
+	copies:   [dynamic]Literal,
+	offset:   int,
+	at_least: []Literal, // at_least[j]: at least j+1 copies are true
+}
+
+
+// goal_counter_make adds the counter for g to m. The caller frees it with
+// goal_counter_destroy.
+@(private)
+goal_counter_make :: proc(
+	m: ^Model,
+	g: Goal,
+	allocator := context.allocator,
+) -> (
+	gc: Goal_Counter,
+) {
+	gc.copies = make([dynamic]Literal, allocator)
+
+	for x, i in g.lits {
+		w := g.weights[i] if g.weights != nil else 1
+		l := x
+		if w < 0 {
+			gc.offset += w
+			l = lit_not(x)
+			w = -w
+		}
+		for _ in 0 ..< w {
+			append(&gc.copies, l)
+		}
+	}
+
+	gc.at_least = add_counter(m, gc.copies[:], allocator)
+
+	return gc
+}
+
+// goal_counter_destroy frees the copies and counter outputs of gc.
+@(private)
+goal_counter_destroy :: proc(gc: ^Goal_Counter, allocator := context.allocator) {
+	delete(gc.copies)
+	delete(gc.at_least, allocator)
+}
+
+// count_true counts how many of gc's copies are true in a solution.
+@(private)
+count_true :: proc(gc: Goal_Counter, solution: []bool) -> int {
+	counter := 0
+	for l in gc.copies {
+		if lit_is_true(l, solution) {
+			counter += 1
+		}
+	}
+
+	return counter
+}
+
+// model_minimize_lex minimizes several goals in priority order: goals[0]
+// first, then goals[1] among the solutions where goals[0] is at its optimum,
+// and so on. It adds a counter for each goal to m, so m grows with every call.
+// It uses one solver, and holds each finished goal at its optimum with an
+// assumption. On .Sat, costs[k] is goal k's cost and solution[v] the value of
+// variable v; the caller owns both and frees them with delete. On .Unsat, m
+// has no solution at all.
+model_minimize_lex :: proc(
+	m: ^Model,
+	goals: []Goal,
+	allocator := context.allocator,
+) -> (
+	result: Result,
+	costs: []int,
+	solution: []bool,
+) {
+	counters := make([]Goal_Counter, len(goals))
+	for g, i in goals {
+		counters[i] = goal_counter_make(m, g)
+	}
+	defer {
+		for &gc in counters {
+			goal_counter_destroy(&gc)
+		}
+		delete(counters)
+	}
+
+	fixed: [dynamic]Literal
+	for r in m.rules {
+		append(&fixed, r.label)
+	}
+	defer delete(fixed)
+
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+
+	result = solve_with_assumptions(&s, fixed[:])
+	if result != .Sat {
+		return
+	}
+
+	solution = make([]bool, m.formula.num_vars, allocator)
+	save_solution(&s, solution)
+
+	for gc in counters {
+		for {
+			count := count_true(gc, solution)
+			if count == 0 {
+				break
+			}
+			append(&fixed, lit_not(gc.at_least[count - 1]))
+			r := solve_with_assumptions(&s, fixed[:])
+			pop(&fixed)
+
+			if r != .Sat {
+				break
+			}
+			save_solution(&s, solution)
+		}
+
+		count := count_true(gc, solution)
+		if count < len(gc.at_least) {
+			append(&fixed, lit_not(gc.at_least[count]))
+		}
+	}
+
+	costs = make([]int, len(counters), allocator)
+	for gc, k in counters {
+		costs[k] = gc.offset + count_true(gc, solution)
+	}
+
+
+	return result, costs, solution
+}
+
+// save_solution copies the solver's values into solution.
+@(private)
+save_solution :: proc(s: ^Solver, solution: []bool) {
+	for v, i in s.values {
+		solution[i] = v == .True
+	}
+}
+
+// model_minimize finds a solution of m with the smallest cost, the sum of
+// weights[i] over the lits[i] that are true, and proves that none is smaller.
+// weights may be nil, meaning a weight of 1 each; a negative weight rewards a
+// true literal. It is model_minimize_lex with one goal. On .Sat, cost is the
+// optimum and solution[v] the value of variable v; the caller owns solution
+// and frees it with delete. On .Unsat, m has no solution at all.
+model_minimize :: proc(
+	m: ^Model,
+	lits: []Literal,
+	weights: []int = nil,
+	allocator := context.allocator,
+) -> (
+	result: Result,
+	cost: int,
+	solution: []bool,
+) {
+
+	goals := [1]Goal{{lits, weights}}
+	costs: []int
+
+	result, costs, solution = model_minimize_lex(m, goals[:], allocator)
+	defer delete(costs, allocator)
+	if result == .Sat {
+		cost = costs[0]
+	}
+
+	return result, cost, solution
+}
+
+// model_maximize is model_minimize for the largest sum of weights[i] over the
+// true lits[i]. It minimizes the negated weights and returns the sum itself.
+model_maximize :: proc(
+	m: ^Model,
+	lits: []Literal,
+	weights: []int = nil,
+	allocator := context.allocator,
+) -> (
+	result: Result,
+	value: int,
+	solution: []bool,
+) {
+	neg := make([]int, len(lits))
+	defer delete(neg)
+	for _, i in lits {
+		neg[i] = -(weights[i] if weights != nil else 1)
+	}
+	cost: int
+	result, cost, solution = model_minimize(m, lits, neg, allocator)
+	return result, -cost, solution
+}
+
+// Rule is a named group of constraints. Every clause added between
+// begin_rule and end_rule gets ¬label added to it, so the clauses only bind
+// when label is true. The solve procs assume every label.
+Rule :: struct {
+	name:  string,
+	label: Literal,
+}
+
+// begin_rule starts a rule called name: the clauses added until end_rule
+// belong to it. It returns the rule's label. Rules don't nest. m keeps its
+// own copy of name.
+begin_rule :: proc(m: ^Model, name: string) -> Literal {
+	if m.in_rule {
+		panic("loki: begin_rule: rules don't nest")
+	}
+	m.in_rule = true
+	l := new_bool_var(m)
+	append(&m.rules, Rule{label = l})
+	m.rules[len(m.rules) - 1].name = strings.clone(name, m.rules.allocator)
+	return l
+}
+
+// end_rule ends the rule begin_rule started.
+end_rule :: proc(m: ^Model) {
+	if !m.in_rule {
+		panic("loki: end_rule without begin_rule")
+	}
+	m.in_rule = false
+}
+
+// model_explain solves m with every rule in force. On .Unsat, broken names
+// rules that can't all hold together; it is empty when m is Unsat even with
+// no rules. The names belong to m, so the caller frees only the slice, with
+// delete, and must not use it after model_destroy. On .Sat, broken is nil.
+model_explain :: proc(
+	m: ^Model,
+	allocator := context.allocator,
+) -> (
+	result: Result,
+	broken: []string,
+) {
+
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+
+	labels := make([]Literal, len(m.rules))
+	defer delete(labels)
+	for r, i in m.rules {
+		labels[i] = r.label
+	}
+
+	result = solve_with_assumptions(&s, labels)
+	if result != .Unsat {
+		return
+	}
+
+	// the failed labels, as rule names
+	broken = make([]string, len(s.failed_assumptions), allocator)
+	for f, i in s.failed_assumptions {
+		for r in m.rules {
+			if r.label == f {
+				broken[i] = r.name
+				break
+			}
+		}
+	}
+
+	return result, broken
+}
 
 // model_destroy frees the storage owned by m.
 model_destroy :: proc(m: ^Model) {
 	formula_destroy(&m.formula)
+	for r in m.rules {
+		delete(r.name, m.rules.allocator)
+	}
+	delete(m.rules)
 }
 
-// model_solve solves m. The formula is left unchanged.
+// model_solve solves m with every rule in force. The formula is left unchanged.
 // On .Sat, solution[v] gives the value of variable v (zero-based).
 // The caller owns the solution and frees it with delete.
 model_solve :: proc(
@@ -157,7 +473,14 @@ model_solve :: proc(
 	s := solver_make(&m.formula)
 	defer solver_destroy(&s)
 
-	result = solve(&s)
+
+	labels := make([]Literal, len(m.rules))
+	defer delete(labels)
+	for r, i in m.rules {
+		labels[i] = r.label
+	}
+
+	result = solve_with_assumptions(&s, labels)
 
 	if result == .Sat {
 		solution = make([]bool, m.formula.num_vars, allocator)
