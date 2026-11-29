@@ -15,11 +15,18 @@ Parse_Error :: enum {
 	Bad_Literal,
 	Literal_Out_Of_Range,
 	Unterminated_Clause,
+	Wrong_Clause_Count,
 }
 
-// parse_dimacs_string parses DIMACS CNF text. The clauses are allocated with
-// allocator. On success the caller owns the returned formula and frees it with
-// formula_destroy. On error the returned formula is empty.
+// MAX_DIMACS_VARS is the most variables a header may declare: literal 2v + 1
+// of the last variable has to fit in a u32.
+MAX_DIMACS_VARS :: 1 << 31
+
+// parse_dimacs_string parses DIMACS CNF text. It needs exactly one header,
+// "p cnf <num_vars> <num_clauses>", before the first clause, and exactly
+// num_clauses clauses. The clauses are allocated with allocator. On success the
+// caller owns the returned formula and frees it with formula_destroy. On error
+// the returned formula is empty.
 parse_dimacs_string :: proc(
 	text: string,
 	allocator := context.allocator,
@@ -31,6 +38,7 @@ parse_dimacs_string :: proc(
 		clauses = make([dynamic]Clause, allocator),
 	}
 	seen_header := false
+	num_clauses := 0
 	rest := text
 	current := make([dynamic]Literal, allocator)
 	defer delete(current)
@@ -48,20 +56,25 @@ parse_dimacs_string :: proc(
 		if strings.starts_with(line, "%") {
 			break
 		}
-		// Header: "p cnf <num_vars> <num_clauses>". The third word is num_vars.
+		// Header: exactly "p cnf <num_vars> <num_clauses>", once.
 		if strings.starts_with(line, "p") {
+			if seen_header {return {}, .Bad_Header}
 			header := line
+			words: [4]string
 			count := 0
 			for w in strings.fields_iterator(&header) {
+				if count == len(words) {return {}, .Bad_Header}
+				words[count] = w
 				count += 1
-				if count == 3 {
-					n, ok := strconv.parse_int(w)
-					if !ok || n < 0 {return {}, .Bad_Header}
-					parsed.num_vars = u32(n)
-					break
-				}
 			}
-			if count < 3 {return {}, .Bad_Header}
+			if count != 4 || words[0] != "p" || words[1] != "cnf" {return {}, .Bad_Header}
+			vars, vars_ok := strconv.parse_int(words[2])
+			clauses, clauses_ok := strconv.parse_int(words[3])
+			if !vars_ok || !clauses_ok || vars < 0 || vars > MAX_DIMACS_VARS || clauses < 0 {
+				return {}, .Bad_Header
+			}
+			parsed.num_vars = u32(vars)
+			num_clauses = clauses
 			seen_header = true
 			continue
 		}
@@ -82,8 +95,14 @@ parse_dimacs_string :: proc(
 			}
 		}
 	}
+	if !seen_header {
+		return {}, .Missing_Header
+	}
 	if len(current) > 0 {
 		return {}, .Unterminated_Clause
+	}
+	if len(parsed.clauses) != num_clauses {
+		return {}, .Wrong_Clause_Count
 	}
 	return parsed, nil
 }
