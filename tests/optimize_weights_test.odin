@@ -138,7 +138,10 @@ minimize_matches_brute_force :: proc(t: ^testing.T) {
 }
 
 // Weights loki can't add up safely are refused, before anything is solved.
-// Each case needs its own test: the panic ends the test.
+// Each case needs its own test: the panic ends the test. Only min(int) is used
+// here: without the guard it fails at once (wrong cost), where any other huge
+// weight would make the optimizer build that many copies and never finish.
+// sum_fits_test.odin checks the limit itself.
 OVERFLOW_PANIC :: "loki: objective weights too large: see SUM_LIMIT"
 
 @(test)
@@ -148,15 +151,6 @@ minimize_refuses_min_int :: proc(t: ^testing.T) {
 	x := loki.new_bool_var(&m)
 	testing.expect_assert_message(t, OVERFLOW_PANIC)
 	_, _, _ = loki.model_minimize(&m, {x}, {min(int)})
-}
-
-@(test)
-minimize_refuses_a_sum_over_the_limit :: proc(t: ^testing.T) {
-	m: loki.Model
-	x := loki.new_bool_var(&m)
-	y := loki.new_bool_var(&m)
-	testing.expect_assert_message(t, OVERFLOW_PANIC)
-	_, _, _ = loki.model_minimize(&m, {x, y}, {loki.SUM_LIMIT, 1})
 }
 
 @(test)

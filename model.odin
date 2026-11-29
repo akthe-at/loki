@@ -336,6 +336,9 @@ model_minimize_lex :: proc(
 				break
 			}
 			save_solution(&s, solution)
+			// The bound allows fewer than count true copies, so every Sat round
+			// lowers the cost. If it didn't, the loop would never end.
+			ensure(count_true(gc, solution) < count, "loki: internal error: the cost bound didn't lower the cost")
 		}
 
 		count := count_true(gc, solution)
@@ -393,7 +396,9 @@ model_minimize :: proc(
 
 // model_maximize is model_minimize for the largest sum of weights[i] over the
 // true lits[i]. It minimizes the negated weights and returns the sum itself.
-// It panics if the weights don't fit (see SUM_LIMIT).
+// It panics if the weights don't fit (see SUM_LIMIT): negating keeps every
+// abs(weight), and -min(int) is min(int) again, so model_minimize's check
+// refuses exactly what would overflow here.
 model_maximize :: proc(
 	m: ^Model,
 	lits: []Literal,
@@ -404,10 +409,6 @@ model_maximize :: proc(
 	value: int,
 	solution: []bool,
 ) {
-	// checked before negating: -min(int) overflows
-	if !sum_fits(weights, len(lits), 0) {
-		panic("loki: objective weights too large: see SUM_LIMIT")
-	}
 	neg := make([]int, len(lits))
 	defer delete(neg)
 	for _, i in lits {

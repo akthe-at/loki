@@ -76,6 +76,7 @@ parse_errors :: proc(t: ^testing.T) {
 		{"comments only", "c nothing here\n", .Missing_Header},
 		{"wrong format word", "p bogus 1\n1 0\n", .Bad_Header},
 		{"not cnf", "p dnf 1 1\n1 0\n", .Bad_Header},
+		{"header word not p", "px cnf 1 1\n1 0\n", .Bad_Header},
 		{"no clause count", "p cnf 1\n1 0\n", .Bad_Header},
 		{"extra header word", "p cnf 1 1 9\n1 0\n", .Bad_Header},
 		{"negative clause count", "p cnf 1 -1\n", .Bad_Header},
