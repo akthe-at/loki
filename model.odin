@@ -451,15 +451,18 @@ end_rule :: proc(m: ^Model) {
 	m.in_rule = false
 }
 
-// model_explain solves m with every rule in force. On .Unsat, broken names
-// rules that can't all hold together; it is empty when m is Unsat even with
-// no rules. The names belong to m, so the caller frees only the slice, with
-// delete, and must not use it after model_destroy. On .Sat, broken is nil.
+// model_explain solves m with every rule in force, once, and returns what
+// model_solve does plus the rules to blame. On .Sat, solution[v] gives the
+// value of variable v and broken is nil. On .Unsat, solution is nil and broken
+// names rules that can't all hold together; it is empty when m is Unsat even
+// with no rules. The caller frees both slices with delete. The names belong to
+// m, so they must not be used after model_destroy.
 model_explain :: proc(
 	m: ^Model,
 	allocator := context.allocator,
 ) -> (
 	result: Result,
+	solution: []bool,
 	broken: []string,
 ) {
 
@@ -473,6 +476,13 @@ model_explain :: proc(
 	}
 
 	result = solve_with_assumptions(&s, labels)
+	if result == .Sat {
+		solution = make([]bool, m.formula.num_vars, allocator)
+		for v, i in s.values {
+			solution[i] = v == .True
+		}
+		return
+	}
 	if result != .Unsat {
 		return
 	}
@@ -488,7 +498,7 @@ model_explain :: proc(
 		}
 	}
 
-	return result, broken
+	return result, solution, broken
 }
 
 // model_destroy frees the storage owned by m.

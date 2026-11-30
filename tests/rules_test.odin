@@ -35,9 +35,11 @@ explain_names_the_clash :: proc(t: ^testing.T) {
 	loki.add_clause(&m, carol_tue)
 	loki.end_rule(&m)
 
-	result, broken := loki.model_explain(&m)
+	result, solution, broken := loki.model_explain(&m)
+	defer delete(solution)
 	defer delete(broken)
 	testing.expect_value(t, result, loki.Result.Unsat)
+	testing.expect(t, solution == nil, "Unsat has no solution")
 	want := []string{"two on monday", "alice off monday", "bob off monday"}
 	ok := len(broken) == len(want)
 	for name in want {
@@ -45,8 +47,8 @@ explain_names_the_clash :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, ok, "broken %v, want %v", broken, want)
 
-	r, solution := loki.model_solve(&m)
-	defer delete(solution)
+	r, solved := loki.model_solve(&m)
+	defer delete(solved)
 	testing.expect_value(t, r, loki.Result.Unsat)
 }
 
@@ -71,9 +73,16 @@ rules_bind_in_every_solve :: proc(t: ^testing.T) {
 	testing.expect_value(t, r, loki.Result.Sat)
 	testing.expect_value(t, cost, 1)
 
-	r2, broken := loki.model_explain(&m)
+	r2, solution2, broken := loki.model_explain(&m)
+	defer delete(solution2)
 	testing.expect_value(t, r2, loki.Result.Sat)
 	testing.expect(t, broken == nil, "Sat has nothing broken")
+	// the same solve gives the solution, with every rule in force
+	testing.expect(t, loki.lit_is_true(x, solution2), "model_explain: x is off")
+	testing.expect(t, loki.formula_satisfied(m.formula, solution2))
+	for rule in m.rules {
+		testing.expect(t, loki.lit_is_true(rule.label, solution2), "a rule's label is false in the solution")
+	}
 }
 
 // A model that is Unsat outside any rule blames no rule.
@@ -88,7 +97,8 @@ explain_unsat_without_rules :: proc(t: ^testing.T) {
 	loki.add_clause(&m, x)
 	loki.end_rule(&m)
 
-	result, broken := loki.model_explain(&m)
+	result, solution, broken := loki.model_explain(&m)
+	defer delete(solution)
 	defer delete(broken)
 	testing.expect_value(t, result, loki.Result.Unsat)
 	testing.expect_value(t, len(broken), 0)
@@ -113,7 +123,8 @@ rule_keeps_its_own_name :: proc(t: ^testing.T) {
 	loki.add_clause(&m, loki.lit_not(x))
 	loki.end_rule(&m)
 
-	_, broken := loki.model_explain(&m)
+	_, solution, broken := loki.model_explain(&m)
+	defer delete(solution)
 	defer delete(broken)
 	testing.expectf(t, slice.contains(broken, "x on"), "broken %v, want \"x on\" in it", broken)
 }
@@ -198,7 +209,8 @@ explain_matches_brute_force :: proc(t: ^testing.T) {
 		slice.fill(all, true)
 		want := loki.Result.Sat if sat_with(rules[:], all) else loki.Result.Unsat
 
-		result, broken := loki.model_explain(&m)
+		result, solution, broken := loki.model_explain(&m)
+		defer delete(solution)
 		defer delete(broken)
 		if !testing.expectf(t, result == want, "case %d: got %v, want %v", case_i, result, want) {
 			continue

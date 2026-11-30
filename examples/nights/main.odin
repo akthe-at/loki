@@ -51,13 +51,12 @@ main :: proc() {
 	}
 
 	fmt.printf("%d clauses, %d variables\n", len(m.formula.clauses), m.formula.num_vars)
-	result, solution := loki.model_solve(&m)
+	result, solution, broken := loki.model_explain(&m)
 	defer delete(solution)
+	defer delete(broken)
 	fmt.printf("result: %v\n", result)
 
 	if result == .Unsat {
-		_, broken := loki.model_explain(&m)
-		defer delete(broken)
 		fmt.println("these rules can't all hold:")
 		for name in broken {
 			fmt.printf("  %s\n", name)

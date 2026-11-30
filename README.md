@@ -130,9 +130,10 @@ loki.add_clause(&m, loki.lit_not(toppings[3]), loki.lit_not(toppings[4]))
 loki.end_rule(&m)
 // ...more rules...
 
-result, broken := loki.model_explain(&m)
+result, solution, broken := loki.model_explain(&m)
+defer delete(solution)
 defer delete(broken)
-// on Unsat, broken holds the names of rules that can't all hold together
+// one solve: on Sat you get the solution, on Unsat the names of rules that can't all hold together
 ```
 
 There are a few bigger ones in `examples/`:
