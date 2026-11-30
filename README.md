@@ -27,6 +27,7 @@ what's in it, roughly in the order I built it:
 - optimization: `model_minimize` / `model_maximize` find the best answer and prove nothing beats it, weights (and negative weights) included. `model_minimize_lex` does several goals in priority order, like "cover every shift first, then keep it cheap"
 - named rules: wrap constraints in `begin_rule` / `end_rule`, and when the model is Unsat, `model_explain` tells you which rules clash instead of just shrugging
 - native linear constraints: `add_linear` takes weighted sums like `3a + 2b + c <= 4` (or `>=`, `=`) and the solver reasons about the sum directly instead of turning it into piles of clauses. They can have on/off switches too (CP-SAT calls these enforcement literals). For a year-long roster that's 14.6k variables instead of 1M
+- search limits: a conflict budget, a time limit, and a stop flag. Hit one and you get `Unknown` back instead of waiting forever, and the solver's still good to use after
 - tests: unit tests for the internals, plus whole solves against the benchmark files
 
 ### how fast?

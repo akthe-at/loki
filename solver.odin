@@ -1,5 +1,6 @@
 package loki
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
 import "core:time"
@@ -110,6 +111,10 @@ Victim_Candidate :: struct {
 //
 // Settings (set after solver_make, before solve): phase_saving,
 // restart_schedule, restart_unit, reduce_first, reduce_inc, and minimize.
+// Limits (also settings, each 0 or nil for none): max_conflicts and time_limit
+// count from the start of each solve call, and stop is a flag another thread
+// can set to end the search. A solve that hits a limit returns .Unknown, and
+// the solver can be used again.
 // Statistics (read after solve): conflicts, decisions, restarts, clauses_deleted,
 // reductions, max_literals, and tot_literals; len(learnts) is the number of
 // live learned clauses, and learned_lbd_stats summarizes them.
@@ -167,6 +172,10 @@ Solver :: struct {
 	reduce_first:       int,
 	reduce_inc:         int,
 	minimize:           Minimize_Mode,
+	// Limits
+	max_conflicts:      int, // per solve call; 0 for no limit
+	time_limit:         time.Duration, // per solve call; 0 for no limit
+	stop:               ^bool, // set to true (from any thread) to stop; read atomically
 }
 
 // solver_make creates a solver for f. The solver keeps a pointer to f, so f
@@ -565,8 +574,18 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 	interval := s.reduce_first
 	next_reduce := s.conflicts + s.reduce_first
 	conflicts_since_restart := 0
+	start := time.tick_now()
+	start_conflicts := s.conflicts
 
 	for {
+		// Limits: checked once per propagate, so between any two conflicts.
+		if s.max_conflicts > 0 && s.conflicts - start_conflicts >= s.max_conflicts ||
+		   s.time_limit > 0 && time.tick_since(start) >= s.time_limit ||
+		   s.stop != nil && intrinsics.atomic_load(s.stop) {
+			backtrack(s, 0)
+			return .Unknown
+		}
+
 		when LOKI_PROFILE {t0 := time.tick_now()}
 		confl := propagate(s)
 		when LOKI_PROFILE {s.prop_time += time.tick_since(t0)}
