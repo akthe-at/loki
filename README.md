@@ -8,7 +8,7 @@ My long-term (very long-term) dream is a CP-SAT style constraint solver written 
 
 ## where it's at
 
-loki reads a DIMACS `.cnf` file and tells you SAT or UNSAT (and gives you the answer if it's SAT). You can use it from the command line or as an Odin package, and there's a small model-building API now, so you don't have to write the clauses yourself.
+loki reads a DIMACS `.cnf` file (or an OPB `.opb` file, for problems with weighted sums) and tells you SAT or UNSAT (and gives you the answer if it's SAT). You can use it from the command line or as an Odin package, and there's a small model-building API now, so you don't have to write the clauses yourself.
 
 what's in it, roughly in the order I built it:
 
@@ -27,6 +27,7 @@ what's in it, roughly in the order I built it:
 - optimization: `model_minimize` / `model_maximize` find the best answer and prove nothing beats it, weights (and negative weights) included. `model_minimize_lex` does several goals in priority order, like "cover every shift first, then keep it cheap"
 - named rules: wrap constraints in `begin_rule` / `end_rule`, and when the model is Unsat, `model_explain` tells you which rules clash instead of just shrugging
 - native linear constraints: `add_linear` takes weighted sums like `3a + 2b + c <= 4` (or `>=`, `=`) and the solver reasons about the sum directly instead of turning it into piles of clauses. They can have on/off switches too (CP-SAT calls these enforcement literals). For a year-long roster that's 14.6k variables instead of 1M
+- OPB files: the standard text format for pseudo-Boolean problems (clauses plus weighted sums), so you can hand loki a problem written by some other program. The CLI can print its answer in the standard competition format too, which is what scripts that call solvers usually expect
 - search limits: a conflict budget, a time limit, and a stop flag. Hit one and you get `Unknown` back instead of waiting forever, and the solver's still good to use after
 - tests: unit tests for the internals, plus whole solves against the benchmark files
 
@@ -54,7 +55,17 @@ odin build cmd/loki -o:speed -out:loki
 ./loki some_problem.cnf
 ```
 
-It prints the result, checks any SAT answer against the original clauses, and shows some stats (conflicts, decisions, restarts, learned clauses, how many learned literals minimization removed...). Build with `-define:LOKI_PROFILE=true` to also see where the time goes.
+It prints the result, checks any SAT answer against the original problem, and shows some stats (conflicts, decisions, restarts, learned clauses, how many learned literals minimization removed...). Build with `-define:LOKI_PROFILE=true` to also see where the time goes.
+
+A file ending in `.opb` gets read as OPB. A few flags:
+
+```sh
+./loki --format competition problem.opb  # just the answer: "s SATISFIABLE" + a "v" line, like other solvers print
+./loki --time-limit 2 problem.cnf        # give up after 2 seconds (prints Unknown)
+./loki --max-conflicts 100000 problem.cnf
+```
+
+Ctrl-C (or a `docker stop`) stops the solve cleanly too. Swapping loki in for [gophersat](https://github.com/crillab/gophersat)? `--format gophersat` copies its output exactly, quirks and all.
 
 ### as an Odin package
 
@@ -177,6 +188,7 @@ scripts/bench.sh                  # run them all and check every answer
 - [x] a model API with "at most / at least / exactly k of these" constraints
 - [x] optimization: best answer + proof, several goals in priority order, and "why is this Unsat?"
 - [x] native linear constraints (weighted sums, with on/off switches)
+- [x] OPB files, competition-format output, and search limits
 - [ ] the rest of the CP side: integer variables with lazy clause generation
 - [ ] a C API, so it can be used from other languages
 
