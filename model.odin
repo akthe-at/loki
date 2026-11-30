@@ -396,9 +396,8 @@ model_minimize :: proc(
 
 // model_maximize is model_minimize for the largest sum of weights[i] over the
 // true lits[i]. It minimizes the negated weights and returns the sum itself.
-// It panics if the weights don't fit (see SUM_LIMIT): negating keeps every
-// abs(weight), and -min(int) is min(int) again, so model_minimize's check
-// refuses exactly what would overflow here.
+// It panics if the weights don't fit (see SUM_LIMIT), before it allocates
+// anything: a panic skips deferred frees.
 model_maximize :: proc(
 	m: ^Model,
 	lits: []Literal,
@@ -409,6 +408,9 @@ model_maximize :: proc(
 	value: int,
 	solution: []bool,
 ) {
+	if !sum_fits(weights, len(lits), 0) {
+		panic("loki: objective weights too large: see SUM_LIMIT")
+	}
 	neg := make([]int, len(lits))
 	defer delete(neg)
 	for _, i in lits {
