@@ -456,3 +456,23 @@ linear_rules_are_explained :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, ok, "broken %v, want %v", broken, want)
 }
+
+// Plain SAT restarts geometrically; a problem with sums uses Luby, which keeps
+// a stuck search from running for minutes. Either can be changed after
+// solver_make.
+@(test)
+restart_default_depends_on_sums :: proc(t: ^testing.T) {
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	a := loki.new_bool_var(&m)
+	b := loki.new_bool_var(&m)
+	loki.add_clause(&m, a, b)
+	plain := loki.solver_make(&m.formula)
+	defer loki.solver_destroy(&plain)
+	testing.expect_value(t, plain.restart_schedule, loki.Restart_Schedule.Geometric)
+
+	loki.add_linear(&m, {a, b}, {2, 3}, .Le, 4)
+	with_sums := loki.solver_make(&m.formula)
+	defer loki.solver_destroy(&with_sums)
+	testing.expect_value(t, with_sums.restart_schedule, loki.Restart_Schedule.Luby)
+}
