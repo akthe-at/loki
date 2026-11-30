@@ -1,5 +1,6 @@
 package loki
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
 import "core:time"
@@ -15,6 +16,20 @@ NO_REASON :: Cref(max(u32))
 // Cref names a clause by its offset into Solver.arena.
 @(private)
 Cref :: distinct u32
+
+// LINEAR_BIT marks a reason or conflict that is a linear constraint, not a
+// clause: the other bits are its index in formula.linears. clause_alloc keeps
+// the arena below 1 << 31, so a clause's Cref never has this bit.
+@(private)
+LINEAR_BIT :: Cref(1) << 31
+
+// Lin_Watch says: linear constraint con has a term with this weight on the
+// watched literal.
+@(private)
+Lin_Watch :: struct {
+	con:    u32,
+	weight: int,
+}
 
 // Every clause in the arena is a 2-word header followed by its literals.
 // Word 0 holds the size and three flags.
@@ -57,6 +72,10 @@ Result :: enum {
 // Restart_Schedule chooses when the solver restarts. Geometric restarts
 // after restart_unit conflicts, then grows by 1.5x each time.
 // Luby restarts after restart_unit * luby(i) conflicts: (ie: 1, 1, 2, 1, 1, 2, 4)...
+// solver_make picks Geometric for plain SAT and Luby when the formula has
+// linear constraints: measured on 21 CNF files, Luby is 55% slower; on
+// problems with sums, geometric's ever longer runs can leave a search stuck
+// for minutes where Luby finishes in seconds.
 Restart_Schedule :: enum {
 	Geometric,
 	Luby,
@@ -96,6 +115,10 @@ Victim_Candidate :: struct {
 //
 // Settings (set after solver_make, before solve): phase_saving,
 // restart_schedule, restart_unit, reduce_first, reduce_inc, and minimize.
+// Limits (also settings, each 0 or nil for none): max_conflicts and time_limit
+// count from the start of each solve call, and stop is a flag another thread
+// can set to end the search. A solve that hits a limit returns .Unknown, and
+// the solver can be used again.
 // Statistics (read after solve): conflicts, decisions, restarts, clauses_deleted,
 // reductions, max_literals, and tot_literals; len(learnts) is the number of
 // live learned clauses, and learned_lbd_stats summarizes them.
@@ -127,6 +150,11 @@ Solver :: struct {
 	order:              Var_Heap, // unassigned variables by activity; see heap.odin
 	proven_unsat:       bool, // Unsat without assumptions: every later solve is Unsat too
 	assumptions:        []Literal, // current solve's assumptions
+	slack:              []int, // per linear: k minus the weights of its true terms before qhead
+	lin_watches:        [][dynamic]Lin_Watch, // by literal: the linear terms on it
+	trail_pos:          []int, // by variable: where it sits on the trail
+	explain_buffer:     [dynamic]Literal, // the last linear explanation
+	has_linears:        bool,
 	var_inc:            f64,
 	// Result of the last solve
 	failed_assumptions: [dynamic]Literal,
@@ -148,6 +176,10 @@ Solver :: struct {
 	reduce_first:       int,
 	reduce_inc:         int,
 	minimize:           Minimize_Mode,
+	// Limits
+	max_conflicts:      int, // per solve call; 0 for no limit
+	time_limit:         time.Duration, // per solve call; 0 for no limit
+	stop:               ^bool, // set to true (from any thread) to stop; read atomically
 }
 
 // solver_make creates a solver for f. The solver keeps a pointer to f, so f
@@ -161,7 +193,7 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 		var_inc            = 1.0,
 		reduce_first       = 2000,
 		reduce_inc         = 300,
-		restart_schedule   = .Geometric,
+		restart_schedule   = .Luby if len(f.linears) > 0 else .Geometric,
 		minimize           = .Recursive,
 		restart_unit       = 100,
 		phase_saving       = true,
@@ -181,9 +213,17 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 		learnts            = make([dynamic]Cref, allocator),
 		learnt_buffer      = make([dynamic]Literal, allocator),
 		failed_assumptions = make([dynamic]Literal, allocator),
+		slack              = make([]int, len(f.linears), allocator),
+		lin_watches        = make([][dynamic]Lin_Watch, 2 * f.num_vars, allocator),
+		trail_pos          = make([]int, f.num_vars, allocator),
+		explain_buffer     = make([dynamic]Literal, allocator),
+		has_linears        = len(f.linears) > 0,
 	}
 	for &w in s.watches {
 		w = make([dynamic]Watch, allocator)
+	}
+	for &w in s.lin_watches {
+		w = make([dynamic]Lin_Watch, allocator)
 	}
 
 	for c in f.clauses {
@@ -196,12 +236,35 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 			case .False:
 				s.proven_unsat = true
 			case .True:
-			// nothing to do.
+			// nothing to do
 			case .Undef:
 				assign(&s, c[0], NO_REASON)
 			}
 		case:
 			attach(&s, clause_alloc(&s, c, learned = false, lbd = 0))
+		}
+	}
+
+	for c, ci in f.linears {
+		s.slack[ci] = c.k
+		for l, i in c.lits {
+			append(&s.lin_watches[l], Lin_Watch{con = u32(ci), weight = c.weights[i]})
+		}
+
+		// Weight 0: an enforcement literal changes no sum, but when it becomes
+		// true the constraint may switch on, so it needs checking.
+		for e in c.enforcement {
+			append(&s.lin_watches[e], Lin_Watch{con = u32(ci), weight = 0})
+		}
+	}
+
+	// propagate checks a constraint when one of its literals becomes true. A
+	// constraint can need work before any does (k < 0, or a term heavier than
+	// k), so check each one once here.
+	for _, ci in f.linears {
+		check := linear_check(&s, u32(ci))
+		if check != NO_REASON {
+			s.proven_unsat = true
 		}
 	}
 
@@ -241,6 +304,13 @@ solver_destroy :: proc(s: ^Solver) {
 	delete(s.seen_to_clear)
 	delete(s.analyze_stack)
 	delete(s.arena)
+	delete(s.slack, s.allocator)
+	for w in s.lin_watches {
+		delete(w)
+	}
+	delete(s.lin_watches, s.allocator)
+	delete(s.trail_pos, s.allocator)
+	delete(s.explain_buffer)
 	heap_destroy(&s.order)
 }
 
@@ -327,6 +397,7 @@ assign :: proc(s: ^Solver, l: Literal, reason: Cref) {
 	v := lit_var(l)
 	s.reasons[v] = reason
 	s.levels[v] = decision_level(s)
+	s.trail_pos[v] = len(s.trail)
 	if lit_is_neg(l) {
 		s.values[v] = .False
 	} else {
@@ -343,6 +414,20 @@ propagate :: proc(s: ^Solver) -> Cref {
 		p := s.trail[s.qhead]
 		s.qhead += 1
 		false_lit := lit_not(p)
+
+		// Linear constraints first. Take p's weight off every constraint
+		// before checking any: once qhead has passed p, backtrack gives all of
+		// p's weights back, even if we return a conflict halfway through.
+		if s.has_linears {
+			for lw in s.lin_watches[p] {
+				s.slack[lw.con] -= lw.weight
+			}
+			for lw in s.lin_watches[p] {
+				if confl := linear_check(s, lw.con); confl != NO_REASON {
+					return confl
+				}
+			}
+		}
 
 		ws := &s.watches[false_lit]
 		i := 0
@@ -436,6 +521,12 @@ backtrack :: proc(s: ^Solver, level: int) {
 	target_trail_length := s.level_starts[level]
 	for len(s.trail) > target_trail_length {
 		l := pop(&s.trail)
+		// Only entries propagate has passed (before qhead) had their weights taken.
+		if s.has_linears && len(s.trail) < s.qhead {
+			for lw in s.lin_watches[l] {
+				s.slack[lw.con] += lw.weight
+			}
+		}
 		if s.phase_saving {
 			s.polarity[lit_var(l)] = !lit_is_neg(l)
 		}
@@ -487,8 +578,18 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 	interval := s.reduce_first
 	next_reduce := s.conflicts + s.reduce_first
 	conflicts_since_restart := 0
+	start := time.tick_now()
+	start_conflicts := s.conflicts
 
 	for {
+		// Limits: checked once per propagate, so between any two conflicts.
+		if s.max_conflicts > 0 && s.conflicts - start_conflicts >= s.max_conflicts ||
+		   s.time_limit > 0 && time.tick_since(start) >= s.time_limit ||
+		   s.stop != nil && intrinsics.atomic_load(s.stop) {
+			backtrack(s, 0)
+			return .Unknown
+		}
+
 		when LOKI_PROFILE {t0 := time.tick_now()}
 		confl := propagate(s)
 		when LOKI_PROFILE {s.prop_time += time.tick_since(t0)}
@@ -611,7 +712,7 @@ analyze :: proc(s: ^Solver, confl: Cref) -> (clause: []Literal, backjump_level: 
 	// each time around the loop, look at one clause.
 	// first the conflict clause, then the reason clauses.
 	for {
-		c := clause_lits(s, confl)
+		c := reason_lits(s, lit_var(p)) if p_set else conflict_lits(s, confl)
 		// skip c[0] once resolving reasons: it is p itself, the literal this
 		// clause propagated. the conflict clause asserts nothing, so the
 		// first pass scans every literal.
@@ -646,7 +747,7 @@ analyze :: proc(s: ^Solver, confl: Cref) -> (clause: []Literal, backjump_level: 
 		if counter == 0 {
 			break // p is the 1UIP
 		}
-		confl = s.reasons[lit_var(p)] // next time expand p's reason
+		// next time around, expand p's reason
 	}
 
 	// after backjumping, all other learnt literals are still false, so the
@@ -664,7 +765,7 @@ analyze :: proc(s: ^Solver, confl: Cref) -> (clause: []Literal, backjump_level: 
 			v := lit_var(learnt[i])
 			keep := s.reasons[v] == NO_REASON
 			if !keep {
-				c := clause_lits(s, s.reasons[v])
+				c := reason_lits(s, v)
 				for k in 1 ..< len(c) {
 					u := lit_var(c[k])
 					if !s.seen[u] && s.levels[u] > 0 {
@@ -742,7 +843,7 @@ analyze_final :: proc(s: ^Solver, a: Literal) {
 			append(&s.failed_assumptions, l)
 		} else {
 			// propagated: follow its reason, as analyze does
-			for q in clause_lits(s, s.reasons[x])[1:] {
+			for q in reason_lits(s, x)[1:] {
 				if s.levels[lit_var(q)] > 0 {
 					s.seen[lit_var(q)] = true
 				}
@@ -910,7 +1011,7 @@ arena_compact :: proc(s: ^Solver) {
 
 	for l in s.trail {
 		v := lit_var(l)
-		if s.reasons[v] != NO_REASON {
+		if s.reasons[v] != NO_REASON && s.reasons[v] & LINEAR_BIT == 0 {
 			s.reasons[v] = relocate(s.arena[:], s.reasons[v])
 		}
 	}
@@ -953,7 +1054,7 @@ lit_redundant :: proc(s: ^Solver, p: Literal, abstract_levels: u32) -> bool {
 	top := len(s.seen_to_clear)
 	for len(s.analyze_stack) > 0 {
 		q := pop(&s.analyze_stack)
-		c := clause_lits(s, s.reasons[lit_var(q)])
+		c := reason_lits(s, lit_var(q))
 		for l in c[1:] {
 			v := lit_var(l)
 			if s.seen[v] || s.levels[v] == 0 {
@@ -993,4 +1094,163 @@ learned_lbd_stats :: proc(s: ^Solver) -> (avg_lbd: f64, glue: int) {
 		avg_lbd = f64(sum) / f64(len(s.learnts))
 	}
 	return avg_lbd, glue
+}
+
+// Enforcement is how far a constraint's enforcement literals are from
+// switching it on.
+@(private)
+Enforcement :: enum {
+	On,
+	Off,
+	Last_Open,
+	Open,
+}
+
+// enforcement_status reports the Enforcement of lits under s's current
+// assignment, and for .Last_Open, the one unassigned literal.
+@(private)
+enforcement_status :: proc(s: ^Solver, lits: []Literal) -> (status: Enforcement, open: Literal) {
+	status, open = .On, NO_LITERAL
+	for e in lits {
+		switch lit_value(s, e) {
+		case .False:
+			return .Off, NO_LITERAL
+		case .True: // still on, keep looking
+		case .Undef:
+			if status == .On {
+				status = .Last_Open
+				open = e
+			} else {
+				status = .Open
+			}
+		}
+	}
+	return status, open
+}
+
+// linear_check propagates constraint con from its current slack and returns
+// the conflict, or NO_REASON. Only a constraint that is on can conflict or
+// force its terms. One that is on except for one open enforcement literal, and
+// is already over k, forces that literal false.
+@(private)
+linear_check :: proc(s: ^Solver, con: u32) -> Cref {
+	c := &s.formula.linears[con]
+	slack := s.slack[con]
+	status, open := enforcement_status(s, c.enforcement)
+	switch status {
+	case .Off, .Open:
+		return NO_REASON
+	case .Last_Open:
+		if slack < 0 {
+			assign(s, lit_not(open), Cref(con) | LINEAR_BIT)
+		}
+		return NO_REASON
+	case .On:
+	}
+	if slack < 0 {
+		return Cref(con) | LINEAR_BIT
+	}
+	for w, i in c.weights {
+		if w <= slack {
+			break // largest first: every later weight fits too
+		}
+		if lit_value(s, c.lits[i]) == .Undef {
+			assign(s, lit_not(c.lits[i]), Cref(con) | LINEAR_BIT)
+		}
+	}
+	return NO_REASON
+}
+
+// reason_lits returns the reason of assigned variable v as a clause: v's true
+// literal first, then false literals assigned before it. A linear reason is
+// built on the spot in s.explain_buffer, and is valid until the next one.
+@(private)
+reason_lits :: proc(s: ^Solver, v: Var) -> []Literal {
+	r := s.reasons[v]
+	if r & LINEAR_BIT == 0 {
+		return clause_lits(s, r)
+	}
+
+	pos := s.trail_pos[v]
+	return linear_explain(s, u32(r &~ LINEAR_BIT), s.trail[pos], pos)
+}
+
+// conflict_lits returns conflict confl as a clause with every literal false.
+// A linear conflict is built in s.explain_buffer, as in reason_lits.
+@(private)
+conflict_lits :: proc(s: ^Solver, confl: Cref) -> []Literal {
+	if confl & LINEAR_BIT == 0 {
+		return clause_lits(s, confl)
+	}
+	return linear_explain(s, u32(confl &~ LINEAR_BIT), NO_LITERAL, s.qhead)
+}
+
+// NO_LITERAL is linear_explain's "no head": a conflict asserts nothing.
+@(private)
+NO_LITERAL :: Literal(max(u32))
+
+// linear_explain builds the clause that explains constraint con: head first
+// (unless it is NO_LITERAL), then ¬e for every true enforcement literal e, then
+// ¬t for every true term t that sits on the trail before position before. Those
+// switch the constraint on, and the terms alone already use up too much of k,
+// so the clause follows from the constraint.
+@(private)
+linear_explain :: proc(s: ^Solver, con: u32, head: Literal, before: int) -> []Literal {
+	buf := &s.explain_buffer
+	clear(buf)
+
+	if head != NO_LITERAL {
+		append(buf, head)
+	}
+
+	c := &s.formula.linears[con]
+	// Every true enforcement literal was true before anything the constraint
+	// did, so these need no trail cutoff. (A literal forced false by
+	// .Last_Open is the head, and false, so it's skipped here.)
+	for e in c.enforcement {
+		if lit_value(s, e) == .True {
+			append(buf, lit_not(e))
+		}
+	}
+	for l in c.lits {
+		if lit_value(s, l) == .True && s.trail_pos[lit_var(l)] < before {
+			append(buf, lit_not(l))
+		}
+	}
+
+	when LOKI_CHECK {
+		ensure(
+			explanation_implied(c^, buf[:]),
+			"loki: internal error: a linear explanation doesn't follow from its constraint",
+		)
+	}
+
+	return buf[:]
+}
+
+// LOKI_CHECK checks every linear explanation as it's built (see
+// explanation_implied). It's on in test builds and off otherwise; build with
+// -define:LOKI_CHECK=true to turn it on anywhere.
+LOKI_CHECK :: #config(LOKI_CHECK, ODIN_TEST)
+
+// explanation_implied reports whether clause follows from c, looking at the
+// clause alone: with every literal of clause false, can c still hold? It can if
+// some enforcement literal isn't forced true (c may be off), or if the terms
+// forced true add up to at most k (every other term can be false). Otherwise
+// every assignment that breaks clause breaks c, so c implies clause.
+@(private)
+explanation_implied :: proc(c: Linear, clause: []Literal) -> bool {
+	for e in c.enforcement {
+		if !slice.contains(clause, lit_not(e)) {
+			return false
+		}
+	}
+	sum := 0
+	for l, i in c.lits {
+		if slice.contains(clause, lit_not(l)) {
+			sum += c.weights[i]
+		}
+	}
+
+	return sum > c.k
 }

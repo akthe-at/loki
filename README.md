@@ -8,7 +8,7 @@ My long-term (very long-term) dream is a CP-SAT style constraint solver written 
 
 ## where it's at
 
-loki reads a DIMACS `.cnf` file and tells you SAT or UNSAT (and gives you the answer if it's SAT). You can use it from the command line or as an Odin package, and there's a small model-building API now, so you don't have to write the clauses yourself.
+loki reads a DIMACS `.cnf` file (or an OPB `.opb` file, for problems with weighted sums) and tells you SAT or UNSAT (and gives you the answer if it's SAT). You can use it from the command line or as an Odin package, and there's a small model-building API now, so you don't have to write the clauses yourself.
 
 what's in it, roughly in the order I built it:
 
@@ -26,6 +26,9 @@ what's in it, roughly in the order I built it:
 - assumptions: solve again on the same solver with "what if these are true?", keeping everything it learned. If the answer is no, it tells you which assumptions were to blame
 - optimization: `model_minimize` / `model_maximize` find the best answer and prove nothing beats it, weights (and negative weights) included. `model_minimize_lex` does several goals in priority order, like "cover every shift first, then keep it cheap"
 - named rules: wrap constraints in `begin_rule` / `end_rule`, and when the model is Unsat, `model_explain` tells you which rules clash instead of just shrugging
+- native linear constraints: `add_linear` takes weighted sums like `3a + 2b + c <= 4` (or `>=`, `=`) and the solver reasons about the sum directly instead of turning it into piles of clauses. They can have on/off switches too (CP-SAT calls these enforcement literals). For a year-long roster that's 14.6k variables instead of 1M
+- OPB files: the standard text format for pseudo-Boolean problems (clauses plus weighted sums), so you can hand loki a problem written by some other program. The CLI can print its answer in the standard competition format too, which is what scripts that call solvers usually expect
+- search limits: a conflict budget, a time limit, and a stop flag. Hit one and you get `Unknown` back instead of waiting forever, and the solver's still good to use after
 - tests: unit tests for the internals, plus whole solves against the benchmark files
 
 ### how fast?
@@ -52,7 +55,17 @@ odin build cmd/loki -o:speed -out:loki
 ./loki some_problem.cnf
 ```
 
-It prints the result, checks any SAT answer against the original clauses, and shows some stats (conflicts, decisions, restarts, learned clauses, how many learned literals minimization removed...). Build with `-define:LOKI_PROFILE=true` to also see where the time goes.
+It prints the result, checks any SAT answer against the original problem, and shows some stats (conflicts, decisions, restarts, learned clauses, how many learned literals minimization removed...). Build with `-define:LOKI_PROFILE=true` to also see where the time goes.
+
+A file ending in `.opb` gets read as OPB. A few flags:
+
+```sh
+./loki --format competition problem.opb  # just the answer: "s SATISFIABLE" + a "v" line, like other solvers print
+./loki --time-limit 2 problem.cnf        # give up after 2 seconds (prints Unknown)
+./loki --max-conflicts 100000 problem.cnf
+```
+
+Ctrl-C (or a `docker stop`) stops the solve cleanly too. Swapping loki in for [gophersat](https://github.com/crillab/gophersat)? `--format gophersat` copies its output exactly, quirks and all.
 
 ### as an Odin package
 
@@ -130,9 +143,21 @@ loki.add_clause(&m, loki.lit_not(toppings[3]), loki.lit_not(toppings[4]))
 loki.end_rule(&m)
 // ...more rules...
 
-result, broken := loki.model_explain(&m)
+result, solution, broken := loki.model_explain(&m)
+defer delete(solution)
 defer delete(broken)
-// on Unsat, broken holds the names of rules that can't all hold together
+// one solve: on Sat you get the solution, on Unsat the names of rules that can't all hold together
+```
+
+Sums with weights go in as one constraint with `add_linear`:
+
+```odin
+// a budget: mushroom 2, olive 1, pepper 3, ham 4, pineapple 2, and at most 6 total
+loki.add_linear(&m, toppings[:], cost[:], .Le, 6)
+
+// only when the "fancy" switch is on: at least 2 of olive, pepper, pineapple
+fancy := loki.new_bool_var(&m)
+loki.add_linear(&m, {toppings[1], toppings[2], toppings[4]}, nil, .Ge, 2, {fancy})
 ```
 
 There are a few bigger ones in `examples/`:
@@ -143,6 +168,7 @@ odin run examples/nqueens -- 8
 odin run examples/roster
 odin run examples/nights -- 4   # 2 doctors, 7 nights, at most 4 each (try 3: Unsat, and it says which rules clash)
 odin run examples/stations      # cheapest set of fire stations that reaches every town
+odin run examples/year -o:speed # 40 doctors, a whole year of shifts (add -- --counter to see the old way)
 ```
 
 ### tests and benchmarks
@@ -161,7 +187,9 @@ scripts/bench.sh                  # run them all and check every answer
 - [x] a real CDCL SAT solver (milestone 1, v0.1.0)
 - [x] a model API with "at most / at least / exactly k of these" constraints
 - [x] optimization: best answer + proof, several goals in priority order, and "why is this Unsat?"
-- [ ] the rest of the CP side: native linear constraints, integer variables with lazy clause generation
+- [x] native linear constraints (weighted sums, with on/off switches)
+- [x] OPB files, competition-format output, and search limits
+- [ ] the rest of the CP side: integer variables with lazy clause generation
 - [ ] a C API, so it can be used from other languages
 
 I've got a couple real-world use cases for this at work and in personal projects that I want an alternative to CP-SAT to use with.

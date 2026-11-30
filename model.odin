@@ -1,5 +1,6 @@
 package loki
 
+import "core:slice"
 import "core:strings"
 
 // AT_MOST_ONE_PAIRWISE_MAX is the largest group add_at_most_one encodes pairwise.
@@ -143,7 +144,10 @@ add_at_most :: proc(m: ^Model, lits: []Literal, k: int) {
 }
 
 // add_at_least adds "at least k of lits are true". k <= 0 adds nothing, and
-// k > len(lits) makes the model unsatisfiable.
+// k > len(lits) makes the model unsatisfiable. It uses a sequential counter
+// that counts up to k, with n*k auxiliary variables for n literals. (Counting
+// the false ones up to n-k with add_at_most instead takes n*(n-k): for 25 of
+// 365 days, 340 registers a day instead of 25.)
 add_at_least :: proc(m: ^Model, lits: []Literal, k: int) {
 	if k <= 0 {
 		return
@@ -153,12 +157,44 @@ add_at_least :: proc(m: ^Model, lits: []Literal, k: int) {
 		return
 	}
 
-	neg := make([]Literal, len(lits))
-	defer delete(neg)
-	for l, i in lits {
-		neg[i] = lit_not(l)
+	n := len(lits)
+	if k >= n {
+		if k > n {
+			add_clause(m)
+			return
+		}
+		for l in lits {
+			add_clause(m, l)
+		}
+		return
 	}
-	add_at_most(m, neg, len(lits) - k)
+
+	// reached(i, j): "at least j+1 of lits[0..i] are true", for j < k. Its
+	// clauses only point down: reached(i, j) needs lits[i] or reached(i-1, j),
+	// and reached(i-1, j-1) or reached(i-1, j). reached(n-1, k-1) must hold.
+	reached :: proc(base: u32, k, i, j: int) -> Literal {
+		return lit_pos(Var(base + u32(i * k + j)))
+	}
+	base := m.formula.num_vars
+	for _ in 0 ..< n * k {
+		_ = new_bool_var(m)
+	}
+
+	add_clause(m, lit_not(reached(base, k, 0, 0)), lits[0])
+	for j in 1 ..< k {
+		add_clause(m, lit_not(reached(base, k, 0, j)))
+	}
+	for i in 1 ..< n {
+		for j in 0 ..< k {
+			r := reached(base, k, i, j)
+			before := reached(base, k, i - 1, j)
+			add_clause(m, lit_not(r), before, lits[i])
+			if j > 0 {
+				add_clause(m, lit_not(r), before, reached(base, k, i - 1, j - 1))
+			}
+		}
+	}
+	add_clause(m, reached(base, k, n - 1, k - 1))
 }
 
 // add_exactly adds "exactly k of lits are true". A k below 0 or above len(lits)
@@ -338,7 +374,10 @@ model_minimize_lex :: proc(
 			save_solution(&s, solution)
 			// The bound allows fewer than count true copies, so every Sat round
 			// lowers the cost. If it didn't, the loop would never end.
-			ensure(count_true(gc, solution) < count, "loki: internal error: the cost bound didn't lower the cost")
+			ensure(
+				count_true(gc, solution) < count,
+				"loki: internal error: the cost bound didn't lower the cost",
+			)
 		}
 
 		count := count_true(gc, solution)
@@ -451,15 +490,18 @@ end_rule :: proc(m: ^Model) {
 	m.in_rule = false
 }
 
-// model_explain solves m with every rule in force. On .Unsat, broken names
-// rules that can't all hold together; it is empty when m is Unsat even with
-// no rules. The names belong to m, so the caller frees only the slice, with
-// delete, and must not use it after model_destroy. On .Sat, broken is nil.
+// model_explain solves m with every rule in force, once, and returns what
+// model_solve does plus the rules to blame. On .Sat, solution[v] gives the
+// value of variable v and broken is nil. On .Unsat, solution is nil and broken
+// names rules that can't all hold together; it is empty when m is Unsat even
+// with no rules. The caller frees both slices with delete. The names belong to
+// m, so they must not be used after model_destroy.
 model_explain :: proc(
 	m: ^Model,
 	allocator := context.allocator,
 ) -> (
 	result: Result,
+	solution: []bool,
 	broken: []string,
 ) {
 
@@ -473,6 +515,13 @@ model_explain :: proc(
 	}
 
 	result = solve_with_assumptions(&s, labels)
+	if result == .Sat {
+		solution = make([]bool, m.formula.num_vars, allocator)
+		for v, i in s.values {
+			solution[i] = v == .True
+		}
+		return
+	}
 	if result != .Unsat {
 		return
 	}
@@ -488,7 +537,7 @@ model_explain :: proc(
 		}
 	}
 
-	return result, broken
+	return result, solution, broken
 }
 
 // model_destroy frees the storage owned by m.
@@ -530,4 +579,134 @@ model_solve :: proc(
 		}
 	}
 	return result, solution
+}
+
+// Linear_Op is how add_linear compares the sum with k.
+Linear_Op :: enum {
+	Le, // at most k
+	Ge, // at least k
+	Eq, // exactly k
+}
+
+// add_linear adds "the weights of the true lits add up to (op) k": at most k
+// for .Le, at least k for .Ge, exactly k for .Eq. weights may be nil, meaning a
+// weight of 1 each; any weight may be negative. The constraint only binds while
+// every enforcement literal is true (inside a rule, the rule's label is added
+// to them). The model copies lits, weights and enforcement. It panics if abs(k)
+// plus every abs(weight) adds up past SUM_LIMIT.
+add_linear :: proc(
+	m: ^Model,
+	lits: []Literal,
+	weights: []int,
+	op: Linear_Op,
+	k: int,
+	enforcement: []Literal = nil,
+) {
+	assert(weights == nil || len(weights) == len(lits), "loki: add_linear: one weight per literal")
+	if !sum_fits(weights, len(lits), k) {
+		panic("loki: add_linear: weights or k too large: see SUM_LIMIT")
+	}
+
+	switch op {
+	case .Le:
+		add_linear_le(m, lits, weights, 1, k, enforcement)
+	case .Ge:
+		add_linear_le(m, lits, weights, -1, -k, enforcement)
+	case .Eq:
+		add_linear_le(m, lits, weights, 1, k, enforcement)
+		add_linear_le(m, lits, weights, -1, -k, enforcement)
+	}
+}
+
+// Linear_Term is one weight on one literal, while add_linear_le normalizes.
+@(private)
+Linear_Term :: struct {
+	lit:    Literal,
+	weight: int,
+}
+
+// add_linear_le normalizes "sum of sign * weights[i] over the true lits[i] <= k"
+// and appends it to m.formula.linears, unless it can never be broken.
+@(private)
+add_linear_le :: proc(
+	m: ^Model,
+	lits: []Literal,
+	weights: []int,
+	sign: int,
+	k: int,
+	enforcement: []Literal,
+) {
+	k := k
+
+	// 1. Every term on its positive literal: w * ¬x is w - w * x.
+	terms := make([dynamic]Linear_Term, 0, len(lits))
+	defer delete(terms)
+
+	for l, i in lits {
+		w := sign * (weights[i] if weights != nil else 1)
+		if lit_is_neg(l) {
+			k -= w
+			append(&terms, Linear_Term{lit_not(l), -w})
+		} else {
+			append(&terms, Linear_Term{l, w})
+		}
+	}
+
+	// 2. Merge terms on the same variable: sort by lit, add up neighbours.
+	slice.sort_by(terms[:], proc(a, b: Linear_Term) -> bool {return a.lit < b.lit})
+	j := 0
+	for t in terms {
+		if j > 0 && terms[j - 1].lit == t.lit {
+			terms[j - 1].weight += t.weight
+		} else {
+			terms[j] = t
+			j += 1
+		}
+	}
+	resize(&terms, j)
+
+	// 3. Negative weights flip: -w * x is w * ¬x - w. Zero weights go.
+	//    Add up the kept weights into total as you go.
+	j = 0
+	total := 0
+	for t in terms {
+		switch {
+		case t.weight > 0:
+			terms[j] = t
+		case t.weight < 0:
+			k -= t.weight
+			terms[j] = Linear_Term{lit_not(t.lit), -t.weight}
+		case:
+			continue
+		}
+		total += terms[j].weight
+		j += 1
+	}
+	resize(&terms, j)
+
+	// 4. Even with every literal true it fits: nothing to add.
+	if total <= k {
+		return
+	}
+
+	// 5. Largest weight first; stable, so equal weights stay in lit order.
+	slice.stable_sort_by(terms[:], proc(a, b: Linear_Term) -> bool {return a.weight > b.weight})
+
+	// 6. Copy into a Linear and append it.
+	allocator := clause_allocator(&m.formula)
+	c := Linear {
+		lits        = make([]Literal, len(terms), allocator),
+		weights     = make([]int, len(terms), allocator),
+		k           = k,
+		enforcement = make([]Literal, len(enforcement) + (1 if m.in_rule else 0), allocator),
+	}
+	for t, i in terms {
+		c.lits[i] = t.lit
+		c.weights[i] = t.weight
+	}
+	copy(c.enforcement, enforcement)
+	if m.in_rule {
+		c.enforcement[len(enforcement)] = m.rules[len(m.rules) - 1].label
+	}
+	append(&m.formula.linears, c)
 }

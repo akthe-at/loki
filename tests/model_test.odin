@@ -101,6 +101,22 @@ at_most_sizes :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(m.formula.clauses), 13)
 }
 
+// at least 2 of 10 counts the true ones up to 2: 10 rows x 2 columns = 20 new
+// variables, not the 10 x 8 it takes to count false ones up to 8. Clauses:
+// 2 for the first row, 3 for each of the other 9, and 1 that says "reached 2".
+@(test)
+at_least_counts_up_to_k :: proc(t: ^testing.T) {
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	lits: [10]loki.Literal
+	for &l in lits {
+		l = loki.new_bool_var(&m)
+	}
+	loki.add_at_least(&m, lits[:], 2)
+	testing.expect_value(t, m.formula.num_vars, 10 + 20)
+	testing.expect_value(t, len(m.formula.clauses), 2 + 9 * 3 + 1)
+}
+
 // Cardinality_Kind picks which constraint cardinality_brute_force adds.
 @(private = "file")
 Cardinality_Kind :: enum {

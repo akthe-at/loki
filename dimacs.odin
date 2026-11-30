@@ -16,6 +16,13 @@ Parse_Error :: enum {
 	Literal_Out_Of_Range,
 	Unterminated_Clause,
 	Wrong_Clause_Count,
+	// OPB only (see parse_opb_string)
+	Bad_Term, // a weight or literal that isn't one, or a product of literals
+	Bad_Operator, // not >= or =
+	Missing_Semicolon,
+	Objective_Not_Supported, // a min: line; loki reads decision problems only
+	Weight_Too_Large, // over SUM_LIMIT, alone or added up
+	Wrong_Constraint_Count,
 }
 
 // MAX_DIMACS_VARS is the most variables a header may declare: literal 2v + 1
