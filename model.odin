@@ -144,7 +144,10 @@ add_at_most :: proc(m: ^Model, lits: []Literal, k: int) {
 }
 
 // add_at_least adds "at least k of lits are true". k <= 0 adds nothing, and
-// k > len(lits) makes the model unsatisfiable.
+// k > len(lits) makes the model unsatisfiable. It uses a sequential counter
+// that counts up to k, with n*k auxiliary variables for n literals. (Counting
+// the false ones up to n-k with add_at_most instead takes n*(n-k): for 25 of
+// 365 days, 340 registers a day instead of 25.)
 add_at_least :: proc(m: ^Model, lits: []Literal, k: int) {
 	if k <= 0 {
 		return
@@ -154,12 +157,44 @@ add_at_least :: proc(m: ^Model, lits: []Literal, k: int) {
 		return
 	}
 
-	neg := make([]Literal, len(lits))
-	defer delete(neg)
-	for l, i in lits {
-		neg[i] = lit_not(l)
+	n := len(lits)
+	if k >= n {
+		if k > n {
+			add_clause(m)
+			return
+		}
+		for l in lits {
+			add_clause(m, l)
+		}
+		return
 	}
-	add_at_most(m, neg, len(lits) - k)
+
+	// reached(i, j): "at least j+1 of lits[0..i] are true", for j < k. Its
+	// clauses only point down: reached(i, j) needs lits[i] or reached(i-1, j),
+	// and reached(i-1, j-1) or reached(i-1, j). reached(n-1, k-1) must hold.
+	reached :: proc(base: u32, k, i, j: int) -> Literal {
+		return lit_pos(Var(base + u32(i * k + j)))
+	}
+	base := m.formula.num_vars
+	for _ in 0 ..< n * k {
+		_ = new_bool_var(m)
+	}
+
+	add_clause(m, lit_not(reached(base, k, 0, 0)), lits[0])
+	for j in 1 ..< k {
+		add_clause(m, lit_not(reached(base, k, 0, j)))
+	}
+	for i in 1 ..< n {
+		for j in 0 ..< k {
+			r := reached(base, k, i, j)
+			before := reached(base, k, i - 1, j)
+			add_clause(m, lit_not(r), before, lits[i])
+			if j > 0 {
+				add_clause(m, lit_not(r), before, reached(base, k, i - 1, j - 1))
+			}
+		}
+	}
+	add_clause(m, reached(base, k, n - 1, k - 1))
 }
 
 // add_exactly adds "exactly k of lits are true". A k below 0 or above len(lits)
