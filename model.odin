@@ -1,5 +1,6 @@
 package loki
 
+import "core:slice"
 import "core:strings"
 
 // AT_MOST_ONE_PAIRWISE_MAX is the largest group add_at_most_one encodes pairwise.
@@ -338,7 +339,10 @@ model_minimize_lex :: proc(
 			save_solution(&s, solution)
 			// The bound allows fewer than count true copies, so every Sat round
 			// lowers the cost. If it didn't, the loop would never end.
-			ensure(count_true(gc, solution) < count, "loki: internal error: the cost bound didn't lower the cost")
+			ensure(
+				count_true(gc, solution) < count,
+				"loki: internal error: the cost bound didn't lower the cost",
+			)
 		}
 
 		count := count_true(gc, solution)
@@ -540,4 +544,134 @@ model_solve :: proc(
 		}
 	}
 	return result, solution
+}
+
+// Linear_Op is how add_linear compares the sum with k.
+Linear_Op :: enum {
+	Le, // at most k
+	Ge, // at least k
+	Eq, // exactly k
+}
+
+// add_linear adds "the weights of the true lits add up to (op) k": at most k
+// for .Le, at least k for .Ge, exactly k for .Eq. weights may be nil, meaning a
+// weight of 1 each; any weight may be negative. The constraint only binds while
+// every enforcement literal is true (inside a rule, the rule's label is added
+// to them). The model copies lits, weights and enforcement. It panics if abs(k)
+// plus every abs(weight) adds up past SUM_LIMIT.
+add_linear :: proc(
+	m: ^Model,
+	lits: []Literal,
+	weights: []int,
+	op: Linear_Op,
+	k: int,
+	enforcement: []Literal = nil,
+) {
+	assert(weights == nil || len(weights) == len(lits), "loki: add_linear: one weight per literal")
+	if !sum_fits(weights, len(lits), k) {
+		panic("loki: add_linear: weights or k too large: see SUM_LIMIT")
+	}
+
+	switch op {
+	case .Le:
+		add_linear_le(m, lits, weights, 1, k, enforcement)
+	case .Ge:
+		add_linear_le(m, lits, weights, -1, -k, enforcement)
+	case .Eq:
+		add_linear_le(m, lits, weights, 1, k, enforcement)
+		add_linear_le(m, lits, weights, -1, -k, enforcement)
+	}
+}
+
+// Linear_Term is one weight on one literal, while add_linear_le normalizes.
+@(private)
+Linear_Term :: struct {
+	lit:    Literal,
+	weight: int,
+}
+
+// add_linear_le normalizes "sum of sign * weights[i] over the true lits[i] <= k"
+// and appends it to m.formula.linears, unless it can never be broken.
+@(private)
+add_linear_le :: proc(
+	m: ^Model,
+	lits: []Literal,
+	weights: []int,
+	sign: int,
+	k: int,
+	enforcement: []Literal,
+) {
+	k := k
+
+	// 1. Every term on its positive literal: w * ¬x is w - w * x.
+	terms := make([dynamic]Linear_Term, 0, len(lits))
+	defer delete(terms)
+
+	for l, i in lits {
+		w := sign * (weights[i] if weights != nil else 1)
+		if lit_is_neg(l) {
+			k -= w
+			append(&terms, Linear_Term{lit_not(l), -w})
+		} else {
+			append(&terms, Linear_Term{l, w})
+		}
+	}
+
+	// 2. Merge terms on the same variable: sort by lit, add up neighbours.
+	slice.sort_by(terms[:], proc(a, b: Linear_Term) -> bool {return a.lit < b.lit})
+	j := 0
+	for t in terms {
+		if j > 0 && terms[j - 1].lit == t.lit {
+			terms[j - 1].weight += t.weight
+		} else {
+			terms[j] = t
+			j += 1
+		}
+	}
+	resize(&terms, j)
+
+	// 3. Negative weights flip: -w * x is w * ¬x - w. Zero weights go.
+	//    Add up the kept weights into total as you go.
+	j = 0
+	total := 0
+	for t in terms {
+		switch {
+		case t.weight > 0:
+			terms[j] = t
+		case t.weight < 0:
+			k -= t.weight
+			terms[j] = Linear_Term{lit_not(t.lit), -t.weight}
+		case:
+			continue
+		}
+		total += terms[j].weight
+		j += 1
+	}
+	resize(&terms, j)
+
+	// 4. Even with every literal true it fits: nothing to add.
+	if total <= k {
+		return
+	}
+
+	// 5. Largest weight first; stable, so equal weights stay in lit order.
+	slice.stable_sort_by(terms[:], proc(a, b: Linear_Term) -> bool {return a.weight > b.weight})
+
+	// 6. Copy into a Linear and append it.
+	allocator := clause_allocator(&m.formula)
+	c := Linear {
+		lits        = make([]Literal, len(terms), allocator),
+		weights     = make([]int, len(terms), allocator),
+		k           = k,
+		enforcement = make([]Literal, len(enforcement) + (1 if m.in_rule else 0), allocator),
+	}
+	for t, i in terms {
+		c.lits[i] = t.lit
+		c.weights[i] = t.weight
+	}
+	copy(c.enforcement, enforcement)
+	if m.in_rule {
+		c.enforcement[len(enforcement)] = m.rules[len(m.rules) - 1].label
+	}
+	append(&m.formula.linears, c)
 }

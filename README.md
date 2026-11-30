@@ -26,6 +26,7 @@ what's in it, roughly in the order I built it:
 - assumptions: solve again on the same solver with "what if these are true?", keeping everything it learned. If the answer is no, it tells you which assumptions were to blame
 - optimization: `model_minimize` / `model_maximize` find the best answer and prove nothing beats it, weights (and negative weights) included. `model_minimize_lex` does several goals in priority order, like "cover every shift first, then keep it cheap"
 - named rules: wrap constraints in `begin_rule` / `end_rule`, and when the model is Unsat, `model_explain` tells you which rules clash instead of just shrugging
+- native linear constraints: `add_linear` takes weighted sums like `3a + 2b + c <= 4` (or `>=`, `=`) and the solver reasons about the sum directly instead of turning it into piles of clauses. They can have on/off switches too (CP-SAT calls these enforcement literals). For a year-long roster that's 14.6k variables instead of 1M
 - tests: unit tests for the internals, plus whole solves against the benchmark files
 
 ### how fast?
@@ -136,6 +137,17 @@ defer delete(broken)
 // one solve: on Sat you get the solution, on Unsat the names of rules that can't all hold together
 ```
 
+Sums with weights go in as one constraint with `add_linear`:
+
+```odin
+// a budget: mushroom 2, olive 1, pepper 3, ham 4, pineapple 2, and at most 6 total
+loki.add_linear(&m, toppings[:], cost[:], .Le, 6)
+
+// only when the "fancy" switch is on: at least 2 of olive, pepper, pineapple
+fancy := loki.new_bool_var(&m)
+loki.add_linear(&m, {toppings[1], toppings[2], toppings[4]}, nil, .Ge, 2, {fancy})
+```
+
 There are a few bigger ones in `examples/`:
 
 ```sh
@@ -144,6 +156,7 @@ odin run examples/nqueens -- 8
 odin run examples/roster
 odin run examples/nights -- 4   # 2 doctors, 7 nights, at most 4 each (try 3: Unsat, and it says which rules clash)
 odin run examples/stations      # cheapest set of fire stations that reaches every town
+odin run examples/year -o:speed # 40 doctors, a whole year of shifts (add -- --counter to see the old way)
 ```
 
 ### tests and benchmarks
@@ -162,7 +175,8 @@ scripts/bench.sh                  # run them all and check every answer
 - [x] a real CDCL SAT solver (milestone 1, v0.1.0)
 - [x] a model API with "at most / at least / exactly k of these" constraints
 - [x] optimization: best answer + proof, several goals in priority order, and "why is this Unsat?"
-- [ ] the rest of the CP side: native linear constraints, integer variables with lazy clause generation
+- [x] native linear constraints (weighted sums, with on/off switches)
+- [ ] the rest of the CP side: integer variables with lazy clause generation
 - [ ] a C API, so it can be used from other languages
 
 I've got a couple real-world use cases for this at work and in personal projects that I want an alternative to CP-SAT to use with.
