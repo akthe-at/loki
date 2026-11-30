@@ -4,3 +4,4 @@ bench/
 *.pdb
 *.cnf
 build/
+!tests/data/*.cnf
