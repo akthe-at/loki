@@ -37,7 +37,12 @@ lex_priority_decides :: proc(t: ^testing.T) {
 		defer delete(costs)
 		defer delete(solution)
 		testing.expect_value(t, result, loki.Result.Sat)
-		testing.expectf(t, costs[0] == 0 && costs[1] == 1, "y, z first: costs %v, want [0, 1]", costs)
+		testing.expectf(
+			t,
+			costs[0] == 0 && costs[1] == 1,
+			"y, z first: costs %v, want [0, 1]",
+			costs,
+		)
 		testing.expect(t, loki.lit_is_true(x, solution))
 	}
 }
@@ -53,7 +58,11 @@ lex_unsat_model :: proc(t: ^testing.T) {
 	goals := []loki.Goal{{lits = {x}}}
 	result, costs, solution := loki.model_minimize_lex(&m, goals)
 	testing.expect_value(t, result, loki.Result.Unsat)
-	testing.expect(t, costs == nil && solution == nil, "an Unsat model has no costs and no solution")
+	testing.expect(
+		t,
+		costs == nil && solution == nil,
+		"an Unsat model has no costs and no solution",
+	)
 }
 
 // Random small models with two or three weighted goals, against brute force:
@@ -111,7 +120,10 @@ lex_matches_brute_force :: proc(t: ^testing.T) {
 			for &w in weights[k] {
 				w = next(&rng, 7) - 3
 			}
-			goals[k] = {vars[:], weights[k][:]}
+			goals[k] = {
+				lits    = vars[:],
+				weights = weights[k][:],
+			}
 		}
 
 		// brute force: the smallest cost vector, compared goal by goal
@@ -160,7 +172,14 @@ lex_matches_brute_force :: proc(t: ^testing.T) {
 			continue
 		}
 		for k in 0 ..< num_goals {
-			testing.expectf(t, costs[k] == best[k], "case %d: costs %v, want %v", case_i, costs, best[:num_goals])
+			testing.expectf(
+				t,
+				costs[k] == best[k],
+				"case %d: costs %v, want %v",
+				case_i,
+				costs,
+				best[:num_goals],
+			)
 
 			// the solution really has that cost
 			got := 0
@@ -169,7 +188,15 @@ lex_matches_brute_force :: proc(t: ^testing.T) {
 					got += w
 				}
 			}
-			testing.expectf(t, got == costs[k], "case %d: goal %d's solution costs %d, not %d", case_i, k, got, costs[k])
+			testing.expectf(
+				t,
+				got == costs[k],
+				"case %d: goal %d's solution costs %d, not %d",
+				case_i,
+				k,
+				got,
+				costs[k],
+			)
 		}
 		for c in clauses {
 			ok := false

@@ -58,7 +58,7 @@ min_vertex_cover :: proc(t: ^testing.T) {
 		in_cover := cover_model(&m, c.n, c.edges)
 		defer delete(in_cover)
 
-		result, cost, solution := loki.model_minimize(&m, in_cover)
+		result, cost, solution := loki.model_minimize(&m, {lits = in_cover})
 		defer delete(solution)
 		testing.expectf(t, result == .Sat, "%s: got %v", c.name, result)
 		testing.expectf(t, cost == c.want, "%s: cost %d, want %d", c.name, cost, c.want)
@@ -97,7 +97,7 @@ minimize_unsat_model :: proc(t: ^testing.T) {
 	loki.add_clause(&m, loki.lit_not(x))
 
 	lits := [1]loki.Literal{x}
-	result, _, solution := loki.model_minimize(&m, lits[:])
+	result, _, solution := loki.model_minimize(&m, {lits = lits[:]})
 	testing.expect_value(t, result, loki.Result.Unsat)
 	testing.expect(t, solution == nil, "an Unsat model has no solution")
 }

@@ -68,7 +68,7 @@ rules_bind_in_every_solve :: proc(t: ^testing.T) {
 	testing.expect_value(t, result, loki.Result.Sat)
 	testing.expect(t, loki.lit_is_true(x, solution), "model_solve: x is off")
 
-	r, cost, sol := loki.model_minimize(&m, {x})
+	r, cost, sol := loki.model_minimize(&m, {lits = {x}})
 	defer delete(sol)
 	testing.expect_value(t, r, loki.Result.Sat)
 	testing.expect_value(t, cost, 1)

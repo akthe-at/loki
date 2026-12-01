@@ -18,7 +18,7 @@ max_independent_set :: proc(t: ^testing.T) {
 		loki.add_clause(&m, loki.lit_not(in_set[e[0]]), loki.lit_not(in_set[e[1]]))
 	}
 
-	result, value, solution := loki.model_maximize(&m, in_set)
+	result, value, solution := loki.model_maximize(&m, {lits = in_set})
 	defer delete(solution)
 	testing.expect_value(t, result, loki.Result.Sat)
 	testing.expect_value(t, value, 4)
@@ -75,7 +75,7 @@ minimize_matches_brute_force :: proc(t: ^testing.T) {
 			w = next(&rng, 7) - 3 // -3 ..= 3
 		}
 
-		result, cost, solution := loki.model_minimize(&m, vars[:], weights[:])
+		result, cost, solution := loki.model_minimize(&m, {lits = vars[:], weights = weights[:]})
 		defer delete(solution)
 
 		// brute force: the cheapest assignment that satisfies every clause
@@ -150,7 +150,7 @@ minimize_refuses_min_int :: proc(t: ^testing.T) {
 	m: loki.Model
 	x := loki.new_bool_var(&m)
 	testing.expect_assert_message(t, OVERFLOW_PANIC)
-	_, _, _ = loki.model_minimize(&m, {x}, {min(int)})
+	_, _, _ = loki.model_minimize(&m, {lits = {x}, weights = {min(int)}})
 }
 
 @(test)
@@ -158,5 +158,5 @@ maximize_refuses_min_int :: proc(t: ^testing.T) {
 	m: loki.Model
 	x := loki.new_bool_var(&m)
 	testing.expect_assert_message(t, OVERFLOW_PANIC)
-	_, _, _ = loki.model_maximize(&m, {x}, {min(int)})
+	_, _, _ = loki.model_maximize(&m, {lits = {x}, weights = {min(int)}})
 }

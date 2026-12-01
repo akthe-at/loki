@@ -619,3 +619,54 @@ int_var_refuses_ranges_past_the_limit :: proc(t: ^testing.T) {
 	testing.expect_assert_message(t, "loki: new_int_var: value too large: see SUM_LIMIT")
 	loki.new_int_var(&m, -loki.SUM_LIMIT - 1, 0)
 }
+
+// Bound literals of a constraint's own integers as its enforcement and as its
+// Boolean terms ("if x >= 5 then x + y <= 3", and goals over both x and
+// [x >= v]): every explanation is checked by LOKI_CHECK, and the answer must
+// agree with a count.
+@(test)
+int_linear_on_its_own_bound_literals :: proc(t: ^testing.T) {
+	rand.reset(5)
+	for round in 0 ..< 400 {
+		m: loki.Model
+		defer loki.model_destroy(&m)
+		x := loki.new_int_var(&m, 0, 9)
+		y := loki.new_int_var(&m, 0, 9)
+		vx, vy := rand.int_max(10), rand.int_max(10)
+		ex := loki.int_ge(&m, x, vx)
+		ey := loki.int_le(&m, y, vy)
+		a, b, k := rand.int_max(7) - 3, rand.int_max(7) - 3, rand.int_max(21) - 10
+		w := rand.int_max(9) - 4
+		op := loki.Linear_Op(rand.int_max(3))
+		loki.add_int_linear(&m, {x, y}, {a, b}, op, k, {ex})
+		// w * [y <= vy] + x - y >= k2, without enforcement, through the goal's path
+		k2 := rand.int_max(11) - 5
+		loki.add_int_linear(&m, {x, y}, {1, -1}, .Ge, k2 - 9, {ey})
+
+		feasible := false
+		best := 0
+		for xv in 0 ..= 9 {
+			for yv in 0 ..= 9 {
+				s1 := a * xv + b * yv
+				ok1 := xv < vx || (op == .Le && s1 <= k || op == .Ge && s1 >= k || op == .Eq && s1 == k)
+				ok2 := yv > vy || xv - yv >= k2 - 9
+				if ok1 && ok2 {
+					cost := (w if yv <= vy else 0) + xv - yv
+					if !feasible || cost < best {
+						best = cost
+					}
+					feasible = true
+				}
+			}
+		}
+
+		result, cost, solution := loki.model_minimize(&m, {lits = {ey}, weights = {w}, vars = {x, y}, coefs = {1, -1}})
+		defer delete(solution)
+		if !testing.expectf(t, result == (loki.Result.Sat if feasible else loki.Result.Unsat), "round %d: %v", round, result) {
+			return
+		}
+		if feasible {
+			testing.expectf(t, cost == best, "round %d: cost %d, want %d", round, cost, best)
+		}
+	}
+}

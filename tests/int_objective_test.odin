@@ -1,0 +1,409 @@
+package tests
+
+import loki ".."
+import "base:runtime"
+import "core:math/rand"
+import "core:slice"
+import "core:testing"
+
+// Obj_Model is a small random model with a random goal, kept as plain numbers
+// so the test can find the optimum without loki.
+@(private = "file")
+Obj_Model :: struct {
+	domains: [3][]int,
+	n_ints:  int,
+	n_bools: int,
+	cons:    [dynamic]Obj_Con,
+	goals:   [2]Obj_Goal,
+}
+
+@(private = "file")
+Obj_Con :: struct {
+	vars:  [3]int,
+	coefs: [3]int,
+	n:     int,
+	op:    loki.Linear_Op,
+	k:     int,
+}
+
+// Obj_Goal: coefs on the integer variables, weights on the Booleans.
+@(private = "file")
+Obj_Goal :: struct {
+	coefs:   [3]int,
+	weights: [2]int,
+}
+
+@(private = "file")
+random_obj_model :: proc() -> (r: Obj_Model) {
+	r.n_ints = 1 + rand.int_max(3)
+	r.n_bools = rand.int_max(3)
+	for i in 0 ..< r.n_ints {
+		vals: [dynamic]int
+		for v in -3 ..= 5 {
+			if rand.int_max(2) == 0 {
+				append(&vals, v)
+			}
+		}
+		if len(vals) == 0 {
+			append(&vals, rand.int_max(9) - 3)
+		}
+		r.domains[i] = vals[:]
+	}
+	for _ in 0 ..< rand.int_max(3) {
+		c := Obj_Con {
+			n  = 1 + rand.int_max(3),
+			op = loki.Linear_Op(rand.int_max(3)),
+			k  = rand.int_max(13) - 6,
+		}
+		for j in 0 ..< c.n {
+			c.vars[j] = rand.int_max(r.n_ints)
+			c.coefs[j] = rand.int_max(5) - 2
+		}
+		append(&r.cons, c)
+	}
+	for &g in r.goals {
+		for i in 0 ..< r.n_ints {
+			g.coefs[i] = rand.int_max(9) - 4
+		}
+		for i in 0 ..< r.n_bools {
+			g.weights[i] = rand.int_max(9) - 4
+		}
+	}
+	return r
+}
+
+@(private = "file")
+obj_model_destroy :: proc(r: ^Obj_Model) {
+	for i in 0 ..< r.n_ints {
+		delete(r.domains[i])
+	}
+	delete(r.cons)
+}
+
+@(private = "file")
+obj_con_holds :: proc(c: Obj_Con, values: []int) -> bool {
+	sum := 0
+	for j in 0 ..< c.n {
+		sum += c.coefs[j] * values[c.vars[j]]
+	}
+	switch c.op {
+	case .Le:
+		return sum <= c.k
+	case .Ge:
+		return sum >= c.k
+	case .Eq:
+		return sum == c.k
+	}
+	return false
+}
+
+@(private = "file")
+obj_cost :: proc(g: Obj_Goal, values: []int, bools: []bool) -> int {
+	cost := 0
+	for v, i in values {
+		cost += g.coefs[i] * v
+	}
+	for b, i in bools {
+		if b {
+			cost += g.weights[i]
+		}
+	}
+	return cost
+}
+
+// Obj_Built is r made in a loki model: its variables, and its goals as Goals.
+// The Goal slices point into the struct, so it must not be copied after build.
+@(private = "file")
+Obj_Built :: struct {
+	xs:      [3]loki.Int_Var,
+	bs:      [2]loki.Literal,
+	coefs:   [2][3]int,
+	weights: [2][2]int,
+}
+
+@(private = "file")
+build_obj :: proc(m: ^loki.Model, r: Obj_Model, b: ^Obj_Built) {
+	for i in 0 ..< r.n_ints {
+		b.xs[i] = loki.new_int_var_from_values(m, r.domains[i])
+	}
+	for i in 0 ..< r.n_bools {
+		b.bs[i] = loki.new_bool_var(m)
+	}
+	for &c in r.cons {
+		vars: [3]loki.Int_Var
+		for j in 0 ..< c.n {
+			vars[j] = b.xs[c.vars[j]]
+		}
+		loki.add_int_linear(m, vars[:c.n], c.coefs[:c.n], c.op, c.k)
+	}
+	for g, k in r.goals {
+		b.coefs[k] = g.coefs
+		b.weights[k] = g.weights
+	}
+}
+
+@(private = "file")
+goal_of :: proc(r: Obj_Model, b: ^Obj_Built, k: int) -> loki.Goal {
+	return loki.Goal {
+		lits = b.bs[:r.n_bools],
+		weights = b.weights[k][:r.n_bools],
+		vars = b.xs[:r.n_ints],
+		coefs = b.coefs[k][:r.n_ints],
+	}
+}
+
+// Brute force: every assignment of the integers and Booleans, in lex order of
+// the two goals (goals[1] only breaks ties of goals[0]). best_max is the
+// largest cost of goals[0]. feasible is false when nothing satisfies r.
+@(private = "file")
+obj_brute_force :: proc(r: Obj_Model) -> (feasible: bool, best_min: int, lex: [2]int, best_max: int) {
+	idx: [3]int
+	values: [3]int
+	bools: [2]bool
+	for {
+		for i in 0 ..< r.n_ints {
+			values[i] = r.domains[i][idx[i]]
+		}
+		ok := true
+		for c in r.cons {
+			ok &&= obj_con_holds(c, values[:r.n_ints])
+		}
+		if ok {
+			for mask in 0 ..< 1 << uint(r.n_bools) {
+				for i in 0 ..< r.n_bools {
+					bools[i] = mask & (1 << uint(i)) != 0
+				}
+				c0 := obj_cost(r.goals[0], values[:r.n_ints], bools[:r.n_bools])
+				c1 := obj_cost(r.goals[1], values[:r.n_ints], bools[:r.n_bools])
+				if !feasible || c0 < lex[0] || (c0 == lex[0] && c1 < lex[1]) {
+					lex = {c0, c1}
+				}
+				if !feasible || c0 > best_max {
+					best_max = c0
+				}
+				feasible = true
+			}
+		}
+		i := 0
+		for i < r.n_ints {
+			idx[i] += 1
+			if idx[i] < len(r.domains[i]) {
+				break
+			}
+			idx[i] = 0
+			i += 1
+		}
+		if i == r.n_ints {
+			break
+		}
+	}
+	return feasible, lex[0], lex, best_max
+}
+
+// solution_costs reads both goals' costs from a solution with plain arithmetic.
+@(private = "file")
+solution_costs :: proc(m: ^loki.Model, r: Obj_Model, b: ^Obj_Built, solution: []bool) -> (costs: [2]int, ok: bool) {
+	values: [3]int
+	bools: [2]bool
+	for i in 0 ..< r.n_ints {
+		values[i] = loki.int_value(m, b.xs[i], solution)
+	}
+	for i in 0 ..< r.n_bools {
+		bools[i] = loki.lit_is_true(b.bs[i], solution)
+	}
+	ok = true
+	for c in r.cons {
+		ok &&= obj_con_holds(c, values[:r.n_ints])
+	}
+	for g, k in r.goals {
+		costs[k] = obj_cost(g, values[:r.n_ints], bools[:r.n_bools])
+	}
+	return costs, ok
+}
+
+// model_minimize, model_maximize and model_minimize_lex on 500 random models
+// with integer and Boolean terms, negative coefficients and holes, against
+// brute force. Each solution must satisfy the model and cost what loki says.
+@(test)
+int_objective_brute_force :: proc(t: ^testing.T) {
+	rand.reset(33)
+	for round in 0 ..< 500 {
+		r := random_obj_model()
+		defer obj_model_destroy(&r)
+		feasible, want_min, want_lex, want_max := obj_brute_force(r)
+		want := loki.Result.Sat if feasible else loki.Result.Unsat
+
+		{
+			m: loki.Model
+			defer loki.model_destroy(&m)
+			b: Obj_Built
+			build_obj(&m, r, &b)
+			result, cost, solution := loki.model_minimize(&m, goal_of(r, &b, 0))
+			defer delete(solution)
+			if !testing.expectf(t, result == want, "round %d minimize: %v, want %v", round, result, want) {
+				return
+			}
+			if result == .Sat {
+				got, ok := solution_costs(&m, r, &b, solution)
+				testing.expectf(t, ok, "round %d minimize: solution breaks the model", round)
+				testing.expectf(t, cost == want_min && got[0] == cost, "round %d minimize: cost %d (solution %d), want %d", round, cost, got[0], want_min)
+			}
+		}
+		{
+			m: loki.Model
+			defer loki.model_destroy(&m)
+			b: Obj_Built
+			build_obj(&m, r, &b)
+			result, value, solution := loki.model_maximize(&m, goal_of(r, &b, 0))
+			defer delete(solution)
+			testing.expectf(t, result == want, "round %d maximize: %v, want %v", round, result, want)
+			if result == .Sat {
+				got, ok := solution_costs(&m, r, &b, solution)
+				testing.expectf(t, ok, "round %d maximize: solution breaks the model", round)
+				testing.expectf(t, value == want_max && got[0] == value, "round %d maximize: value %d (solution %d), want %d", round, value, got[0], want_max)
+			}
+		}
+		{
+			m: loki.Model
+			defer loki.model_destroy(&m)
+			b: Obj_Built
+			build_obj(&m, r, &b)
+			goals := [2]loki.Goal{goal_of(r, &b, 0), goal_of(r, &b, 1)}
+			result, costs, solution := loki.model_minimize_lex(&m, goals[:])
+			defer delete(costs)
+			defer delete(solution)
+			testing.expectf(t, result == want, "round %d lex: %v, want %v", round, result, want)
+			if result == .Sat {
+				got, ok := solution_costs(&m, r, &b, solution)
+				testing.expectf(t, ok, "round %d lex: solution breaks the model", round)
+				testing.expectf(t, costs[0] == want_lex[0] && costs[1] == want_lex[1], "round %d lex: costs %v, want %v", round, costs, want_lex)
+				testing.expectf(t, got[0] == costs[0] && got[1] == costs[1], "round %d lex: solution costs %v, reported %v", round, got, costs)
+			}
+		}
+	}
+}
+
+// The objective adds one constraint and one integer variable, and no
+// Boolean variables of its own: 20 literals of weight 1,000 span 20,000,
+// which once took 15 bits (and before that, 20,000 copies). The solution
+// shows the objective's variable like any other, with the two bound literals
+// around its value.
+@(test)
+objective_adds_no_boolean_variables :: proc(t: ^testing.T) {
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	lits: [20]loki.Literal
+	weights: [20]int
+	for &l, i in lits {
+		l = loki.new_bool_var(&m)
+		weights[i] = 1000
+	}
+	loki.add_linear(&m, lits[:], nil, .Le, 7)
+
+	result, value, solution := loki.model_maximize(&m, {lits = lits[:], weights = weights[:]})
+	defer delete(solution)
+	testing.expect_value(t, result, loki.Result.Sat)
+	testing.expect_value(t, value, 7000)
+	testing.expect_value(t, m.formula.num_vars, 20 + 2)
+	testing.expect_value(t, len(m.formula.linears), 1)
+	testing.expect_value(t, len(m.formula.int_linears), 1)
+	testing.expect_value(t, len(m.formula.int_domains), 1)
+	testing.expect_value(t, len(m.formula.clauses), 0)
+}
+
+// A goal whose cost can't change: no rounds, no new Boolean variables, the right cost.
+@(test)
+fixed_goals_need_no_rounds :: proc(t: ^testing.T) {
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	x := loki.new_int_var(&m, 5, 5)
+	n := m.formula.num_vars
+
+	result, costs, solution := loki.model_minimize_lex(&m, {{vars = {x}, coefs = {3}}, {}})
+	defer delete(costs)
+	defer delete(solution)
+	testing.expect_value(t, result, loki.Result.Sat)
+	testing.expect(t, slice.equal(costs, []int{15, 0}))
+	testing.expect_value(t, m.formula.num_vars, n)
+}
+
+// The bound belongs to the objective, not to a rule left open around it.
+@(test)
+objective_bound_ignores_rules :: proc(t: ^testing.T) {
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	x := loki.new_int_var(&m, 0, 9)
+	loki.begin_rule(&m, "x at least 4")
+	loki.add_int_linear(&m, {x}, nil, .Ge, 4)
+
+	result, cost, solution := loki.model_minimize(&m, {vars = {x}})
+	defer delete(solution)
+	loki.end_rule(&m)
+	testing.expect_value(t, result, loki.Result.Sat)
+	testing.expect_value(t, cost, 4)
+	bound := m.formula.int_linears[len(m.formula.int_linears) - 1]
+	testing.expectf(t, len(bound.enforcement) == 0, "bound enforced by %v", bound.enforcement)
+}
+
+@(test)
+objective_of_an_unsat_model :: proc(t: ^testing.T) {
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	x := loki.new_int_var(&m, 0, 3)
+	loki.add_int_linear(&m, {x}, nil, .Ge, 4)
+	result, cost, solution := loki.model_minimize(&m, {vars = {x}})
+	testing.expect_value(t, result, loki.Result.Unsat)
+	testing.expect_value(t, cost, 0)
+	testing.expect(t, solution == nil)
+}
+
+GOAL_PANIC :: "loki: objective weights too large: see SUM_LIMIT"
+
+// The panic skips model_destroy, so the model is built with the untracked heap
+// allocator; the objective procs run under the tracking allocator, so if they
+// allocated before panicking, the test would report a leak.
+@(private = "file")
+expect_goal_panic :: proc(t: ^testing.T) -> (m: ^loki.Model, x: loki.Int_Var) {
+	tracking := context.allocator
+	context.allocator = runtime.heap_allocator()
+	m = new(loki.Model)
+	x = loki.new_int_var(m, 0, 1)
+	context.allocator = tracking
+	testing.expect_assert_message(t, GOAL_PANIC)
+	return m, x
+}
+
+// Costs may span SUM_LIMIT / 4 at most: the bound constraint needs the rest.
+@(test)
+minimize_refuses_a_span_past_a_quarter :: proc(t: ^testing.T) {
+	m, x := expect_goal_panic(t)
+	loki.model_minimize(m, {vars = {x}, coefs = {loki.SUM_LIMIT / 4 + 1}})
+}
+
+@(test)
+maximize_refuses_a_span_past_a_quarter :: proc(t: ^testing.T) {
+	m, x := expect_goal_panic(t)
+	loki.model_maximize(m, {vars = {x}, coefs = {-(loki.SUM_LIMIT / 4 + 1)}})
+}
+
+@(test)
+lex_refuses_a_constant_past_the_limit :: proc(t: ^testing.T) {
+	m, _ := expect_goal_panic(t)
+	tracking := context.allocator
+	context.allocator = runtime.heap_allocator()
+	z := loki.new_int_var(m, loki.SUM_LIMIT - 1, loki.SUM_LIMIT)
+	context.allocator = tracking
+	loki.model_minimize_lex(m, {{vars = {z, z}}})
+}
+
+// Exactly a quarter is fine: the bound constraint then fits SUM_LIMIT.
+@(test)
+objective_accepts_a_span_of_a_quarter :: proc(t: ^testing.T) {
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	x := loki.new_int_var(&m, 0, 1)
+	result, value, solution := loki.model_maximize(&m, {vars = {x}, coefs = {loki.SUM_LIMIT / 4}})
+	defer delete(solution)
+	testing.expect_value(t, result, loki.Result.Sat)
+	testing.expect_value(t, value, loki.SUM_LIMIT / 4)
+}

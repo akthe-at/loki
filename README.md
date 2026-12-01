@@ -130,7 +130,7 @@ Want the *best* answer and not just any answer? Swap `model_solve` for `model_mi
 
 ```odin
 cost := [5]int{2, 1, 3, 4, 2} // what each topping costs
-result, total, solution := loki.model_minimize(&m, toppings[:], cost[:])
+result, total, solution := loki.model_minimize(&m, {lits = toppings[:], weights = cost[:]})
 defer delete(solution)
 // total is the cheapest pizza that follows the rules, and loki has proven nothing's cheaper
 ```

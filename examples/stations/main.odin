@@ -51,7 +51,7 @@ main :: proc() {
 		loki.add_clause(&m, ..reach[:])
 	}
 
-	result, cost, solution := loki.model_minimize(&m, build[:], costs[:])
+	result, cost, solution := loki.model_minimize(&m, {lits = build[:], weights = costs[:]})
 	defer delete(solution)
 	if result != .Sat {
 		fmt.println(result)
