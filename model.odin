@@ -7,9 +7,11 @@ import "core:strings"
 // Bigger groups use the sequential counter, which needs fewer clauses.
 AT_MOST_ONE_PAIRWISE_MAX :: 10
 
-// SUM_LIMIT bounds the weights of an objective: the absolute values of all its
-// weights, added up, must be at most SUM_LIMIT. Half of max(int) leaves room
-// for every sum and difference loki works out from them.
+// SUM_LIMIT bounds the numbers in a sum or an objective: the absolute values
+// of all its weights (and, for integers, each coefficient times its
+// variable's range), added up, must be at most SUM_LIMIT, and so must every
+// value of an integer variable. Half of max(int) leaves room for every sum and
+// difference loki works out from them.
 SUM_LIMIT :: max(int) / 2
 
 // sum_fits reports whether abs(k) plus the absolute values of n weights stays
@@ -34,12 +36,14 @@ sum_fits :: proc(weights: []int, n: int, k: int) -> bool {
 	return true
 }
 
-// Model owns the variables and clauses of a SAT problem.
-// Its zero value is an empty model.
+// Model owns the variables and constraints of a problem: Boolean and integer
+// variables, clauses, sums, rules. Its zero value is an empty model.
 Model :: struct {
-	formula: Formula,
-	rules:   [dynamic]Rule, // in the order begin_rule made them
-	in_rule: bool, // between begin_rule and end_rule: new clauses belong to the last rule
+	formula:  Formula,
+	rules:    [dynamic]Rule, // in the order begin_rule made them
+	in_rule:  bool, // between begin_rule and end_rule: new clauses belong to the last rule
+	ints:     [dynamic]Int_Info, // indexed by Int_Var
+	true_lit: Maybe(Literal), // made on first use by model_true
 }
 
 // new_bool_var creates a Boolean variable and returns its positive literal.
@@ -347,6 +351,8 @@ model_minimize_lex :: proc(
 	}
 	defer delete(fixed)
 
+	snap := snapshot_make(m)
+	defer snapshot_destroy(&snap)
 	s := solver_make(&m.formula)
 	defer solver_destroy(&s)
 
@@ -354,13 +360,11 @@ model_minimize_lex :: proc(
 	if result != .Sat {
 		return
 	}
-
-	solution = make([]bool, m.formula.num_vars, allocator)
-	save_solution(&s, solution)
+	snapshot_save(&s, &snap)
 
 	for gc in counters {
 		for {
-			count := count_true(gc, solution)
+			count := count_true(gc, snap.bools)
 			if count == 0 {
 				break
 			}
@@ -371,16 +375,16 @@ model_minimize_lex :: proc(
 			if r != .Sat {
 				break
 			}
-			save_solution(&s, solution)
+			snapshot_save(&s, &snap)
 			// The bound allows fewer than count true copies, so every Sat round
 			// lowers the cost. If it didn't, the loop would never end.
 			ensure(
-				count_true(gc, solution) < count,
+				count_true(gc, snap.bools) < count,
 				"loki: internal error: the cost bound didn't lower the cost",
 			)
 		}
 
-		count := count_true(gc, solution)
+		count := count_true(gc, snap.bools)
 		if count < len(gc.at_least) {
 			append(&fixed, lit_not(gc.at_least[count]))
 		}
@@ -388,19 +392,10 @@ model_minimize_lex :: proc(
 
 	costs = make([]int, len(counters), allocator)
 	for gc, k in counters {
-		costs[k] = gc.offset + count_true(gc, solution)
+		costs[k] = gc.offset + count_true(gc, snap.bools)
 	}
-
-
+	solution = model_solution(m, snap, allocator)
 	return result, costs, solution
-}
-
-// save_solution copies the solver's values into solution.
-@(private)
-save_solution :: proc(s: ^Solver, solution: []bool) {
-	for v, i in s.values {
-		solution[i] = v == .True
-	}
 }
 
 // model_minimize finds a solution of m with the smallest cost, the sum of
@@ -516,10 +511,7 @@ model_explain :: proc(
 
 	result = solve_with_assumptions(&s, labels)
 	if result == .Sat {
-		solution = make([]bool, m.formula.num_vars, allocator)
-		for v, i in s.values {
-			solution[i] = v == .True
-		}
+		solution = solve_solution(m, &s, allocator)
 		return
 	}
 	if result != .Unsat {
@@ -540,8 +532,21 @@ model_explain :: proc(
 	return result, solution, broken
 }
 
+// solve_solution is the solution s found for m, as model_solution makes it.
+@(private)
+solve_solution :: proc(m: ^Model, s: ^Solver, allocator := context.allocator) -> []bool {
+	snap := snapshot_make(m)
+	defer snapshot_destroy(&snap)
+	snapshot_save(s, &snap)
+	return model_solution(m, snap, allocator)
+}
+
 // model_destroy frees the storage owned by m.
 model_destroy :: proc(m: ^Model) {
+	for x in m.ints {
+		delete(x.lits)
+	}
+	delete(m.ints)
 	formula_destroy(&m.formula)
 	for r in m.rules {
 		delete(r.name, m.rules.allocator)
@@ -563,7 +568,6 @@ model_solve :: proc(
 	s := solver_make(&m.formula)
 	defer solver_destroy(&s)
 
-
 	labels := make([]Literal, len(m.rules))
 	defer delete(labels)
 	for r, i in m.rules {
@@ -571,12 +575,8 @@ model_solve :: proc(
 	}
 
 	result = solve_with_assumptions(&s, labels)
-
 	if result == .Sat {
-		solution = make([]bool, m.formula.num_vars, allocator)
-		for v, i in s.values {
-			solution[i] = v == .True
-		}
+		solution = solve_solution(m, &s, allocator)
 	}
 	return result, solution
 }

@@ -17,9 +17,11 @@ NO_REASON :: Cref(max(u32))
 @(private)
 Cref :: distinct u32
 
-// LINEAR_BIT marks a reason or conflict that is a linear constraint, not a
-// clause: the other bits are its index in formula.linears. clause_alloc keeps
-// the arena below 1 << 31, so a clause's Cref never has this bit.
+// LINEAR_BIT marks a reason or conflict that isn't a clause: a linear
+// constraint, whose index in formula.linears is the other bits, or, with
+// INT_BIT too, an integer linear constraint (see int_solver.odin, which also
+// has CHAIN_REASON and PAIR_CONFLICT). clause_alloc keeps the arena below
+// 1 << 31, so a clause's Cref never has this bit.
 @(private)
 LINEAR_BIT :: Cref(1) << 31
 
@@ -123,7 +125,8 @@ Victim_Candidate :: struct {
 // reductions, max_literals, and tot_literals; len(learnts) is the number of
 // live learned clauses, and learned_lbd_stats summarizes them.
 // prop_time, pick_time and analyze_time are filled in only in LOKI_PROFILE builds.
-// On .Sat, values hold the assignment.
+// On .Sat, values hold the assignment: the formula's num_vars variables first,
+// then any bound literals the solver made for itself (see int_solver.odin).
 // On .Unsat from solve_with_assumptions, failed_assumptions holds the assumptions to blame.
 // All other fields are internal.
 Solver :: struct {
@@ -155,6 +158,23 @@ Solver :: struct {
 	trail_pos:          [dynamic]int, // by variable: where it sits on the trail
 	explain_buffer:     [dynamic]Literal, // the last linear explanation
 	has_linears:        bool,
+	// Integers (see int_solver.odin)
+	has_ints:           bool,
+	int_lb:             []int, // by Int_Var: bounds, counting the trail before qhead
+	int_ub:             []int,
+	int_lb_entry:       []i32, // by Int_Var: its latest int_trail entry per side, or -1
+	int_ub_entry:       []i32,
+	int_trail:          [dynamic]Int_Entry,
+	int_enc:            [][dynamic]Value_Lit, // by Int_Var: its bound literals, by value
+	int_var_watches:    [][dynamic]Int_Watch, // by Int_Var: the constraints it's a term of
+	int_lit_watches:    [dynamic][dynamic]Int_Watch, // by literal: Boolean terms and enforcement
+	int_minact:         []int, // by integer linear: smallest sum the bounds allow
+	int_max_range:      []int, // by integer linear: largest abs(coef) * (hi - lo) of a term
+	int_woken:          [dynamic]u32,
+	bound_of:           [dynamic]Bound_Ref, // by variable: the bound literal it is, if any
+	chain_from:         [dynamic]Literal, // by variable: the neighbour behind a CHAIN_REASON
+	pair_conflict:      [2]Literal,
+	chain_buffer:       [2]Literal,
 	var_inc:            f64,
 	// Result of the last solve
 	failed_assumptions: [dynamic]Literal,
@@ -218,6 +238,16 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 		trail_pos          = make([dynamic]int, f.num_vars, allocator),
 		explain_buffer     = make([dynamic]Literal, allocator),
 		has_linears        = len(f.linears) > 0,
+		has_ints           = len(f.int_domains) > 0,
+		int_lit_watches    = make([dynamic][dynamic]Int_Watch, 2 * f.num_vars, allocator),
+		bound_of           = make([dynamic]Bound_Ref, f.num_vars, allocator),
+		chain_from         = make([dynamic]Literal, f.num_vars, allocator),
+	}
+	for &w in s.int_lit_watches {
+		w = make([dynamic]Int_Watch, allocator)
+	}
+	for &b in s.bound_of {
+		b.x = -1
 	}
 	for &w in s.watches {
 		w = make([dynamic]Watch, allocator)
@@ -277,6 +307,11 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 	for v in 0 ..< f.num_vars {
 		heap_insert(&s.order, s.activity[:], Var(v))
 	}
+
+	// After the heap: checking a constraint can make bound literals.
+	if !int_init(&s) {
+		s.proven_unsat = true
+	}
 	return s
 }
 
@@ -311,6 +346,13 @@ solver_destroy :: proc(s: ^Solver) {
 	delete(s.lin_watches)
 	delete(s.trail_pos)
 	delete(s.explain_buffer)
+	for w in s.int_lit_watches {
+		delete(w)
+	}
+	delete(s.int_lit_watches)
+	delete(s.bound_of)
+	delete(s.chain_from)
+	int_destroy(s)
 	heap_destroy(&s.order)
 }
 
@@ -428,6 +470,11 @@ propagate :: proc(s: ^Solver) -> Cref {
 				}
 			}
 		}
+		if s.has_ints {
+			if confl := int_propagate(s, p); confl != NO_REASON {
+				return confl
+			}
+		}
 
 		ws := &s.watches[false_lit]
 		i := 0
@@ -527,12 +574,20 @@ backtrack :: proc(s: ^Solver, level: int) {
 				s.slack[lw.con] += lw.weight
 			}
 		}
+		if s.has_ints && len(s.trail) < s.qhead {
+			for w in s.int_lit_watches[l] {
+				s.int_minact[w.con] -= w.coef
+			}
+		}
 		if s.phase_saving {
 			s.polarity[lit_var(l)] = !lit_is_neg(l)
 		}
 		s.values[lit_var(l)] = .Undef
 		// Keep the invariant: every unassigned variable is in the heap.
 		heap_insert(&s.order, s.activity[:], lit_var(l))
+	}
+	if s.has_ints {
+		int_backtrack(s, target_trail_length)
 	}
 	resize(&s.level_starts, level)
 	s.qhead = target_trail_length
@@ -635,15 +690,16 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 				when LOKI_PROFILE {t1 := time.tick_now()}
 				v, ok := pick_unassigned(s)
 				when LOKI_PROFILE {s.pick_time += time.tick_since(t1)}
-				if !ok {
-					return .Sat
+				if ok {
+					decision = lit_pos(v) if s.polarity[v] else lit_not(lit_pos(v))
+				} else {
+					// Every Boolean is set: fix the integers still open.
+					decision, ok = int_pick_unfixed(s)
+					if !ok {
+						return .Sat
+					}
 				}
 				s.decisions += 1
-				if s.polarity[v] {
-					decision = lit_pos(v)
-				} else {
-					decision = lit_not(lit_pos(v))
-				}
 			}
 			new_decision_level(s)
 			assign(s, decision, NO_REASON)
@@ -1162,25 +1218,39 @@ linear_check :: proc(s: ^Solver, con: u32) -> Cref {
 }
 
 // reason_lits returns the reason of assigned variable v as a clause: v's true
-// literal first, then false literals assigned before it. A linear reason is
-// built on the spot in s.explain_buffer, and is valid until the next one.
+// literal first, then false literals assigned before it. A linear or integer
+// reason is built on the spot in s.explain_buffer, and a chain reason in
+// s.chain_buffer; each is valid until the next one.
 @(private)
 reason_lits :: proc(s: ^Solver, v: Var) -> []Literal {
 	r := s.reasons[v]
 	if r & LINEAR_BIT == 0 {
 		return clause_lits(s, r)
 	}
-
 	pos := s.trail_pos[v]
+	if r == CHAIN_REASON {
+		s.chain_buffer = {s.trail[pos], lit_not(s.chain_from[v])}
+		return s.chain_buffer[:]
+	}
+	if r & INT_BIT != 0 {
+		return int_linear_explain(s, u32(r &~ (LINEAR_BIT | INT_BIT)), s.trail[pos], pos)
+	}
 	return linear_explain(s, u32(r &~ LINEAR_BIT), s.trail[pos], pos)
 }
 
 // conflict_lits returns conflict confl as a clause with every literal false.
-// A linear conflict is built in s.explain_buffer, as in reason_lits.
+// A linear or integer conflict is built in s.explain_buffer, as in
+// reason_lits, and a pair conflict is s.pair_conflict.
 @(private)
 conflict_lits :: proc(s: ^Solver, confl: Cref) -> []Literal {
 	if confl & LINEAR_BIT == 0 {
 		return clause_lits(s, confl)
+	}
+	if confl == PAIR_CONFLICT {
+		return s.pair_conflict[:]
+	}
+	if confl & INT_BIT != 0 {
+		return int_linear_explain(s, u32(confl &~ (LINEAR_BIT | INT_BIT)), NO_LITERAL, s.qhead)
 	}
 	return linear_explain(s, u32(confl &~ LINEAR_BIT), NO_LITERAL, s.qhead)
 }
