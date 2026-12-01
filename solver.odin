@@ -130,29 +130,29 @@ Solver :: struct {
 	// Internal
 	formula:            ^Formula,
 	allocator:          runtime.Allocator, // for the solver's own state
-	values:             []LBool,
+	values:             [dynamic]LBool,
 	analyze_stack:      [dynamic]Literal,
 	arena:              [dynamic]u32,
 	seen_to_clear:      [dynamic]Literal,
 	trail:              [dynamic]Literal,
 	level_starts:       [dynamic]int,
-	watches:            [][dynamic]Watch,
+	watches:            [dynamic][dynamic]Watch,
 	learnts:            [dynamic]Cref,
 	learnt_buffer:      [dynamic]Literal,
 	wasted:             int,
 	qhead:              int,
-	levels:             []int,
-	reasons:            []Cref,
-	seen:               []bool,
-	lbd_levels:         []bool,
-	polarity:           []bool,
-	activity:           []f64,
+	levels:             [dynamic]int,
+	reasons:            [dynamic]Cref,
+	seen:               [dynamic]bool,
+	lbd_levels:         [dynamic]bool,
+	polarity:           [dynamic]bool,
+	activity:           [dynamic]f64,
 	order:              Var_Heap, // unassigned variables by activity; see heap.odin
 	proven_unsat:       bool, // Unsat without assumptions: every later solve is Unsat too
 	assumptions:        []Literal, // current solve's assumptions
 	slack:              []int, // per linear: k minus the weights of its true terms before qhead
-	lin_watches:        [][dynamic]Lin_Watch, // by literal: the linear terms on it
-	trail_pos:          []int, // by variable: where it sits on the trail
+	lin_watches:        [dynamic][dynamic]Lin_Watch, // by literal: the linear terms on it
+	trail_pos:          [dynamic]int, // by variable: where it sits on the trail
 	explain_buffer:     [dynamic]Literal, // the last linear explanation
 	has_linears:        bool,
 	var_inc:            f64,
@@ -197,14 +197,14 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 		minimize           = .Recursive,
 		restart_unit       = 100,
 		phase_saving       = true,
-		watches            = make([][dynamic]Watch, 2 * f.num_vars, allocator),
-		values             = make([]LBool, f.num_vars, allocator),
-		seen               = make([]bool, f.num_vars, allocator),
-		lbd_levels         = make([]bool, f.num_vars + 1, allocator),
-		levels             = make([]int, f.num_vars, allocator),
-		reasons            = make([]Cref, f.num_vars, allocator),
-		activity           = make([]f64, f.num_vars, allocator),
-		polarity           = make([]bool, f.num_vars, allocator),
+		watches            = make([dynamic][dynamic]Watch, 2 * f.num_vars, allocator),
+		values             = make([dynamic]LBool, f.num_vars, allocator),
+		seen               = make([dynamic]bool, f.num_vars, allocator),
+		lbd_levels         = make([dynamic]bool, f.num_vars + 1, allocator),
+		levels             = make([dynamic]int, f.num_vars, allocator),
+		reasons            = make([dynamic]Cref, f.num_vars, allocator),
+		activity           = make([dynamic]f64, f.num_vars, allocator),
+		polarity           = make([dynamic]bool, f.num_vars, allocator),
 		arena              = make([dynamic]u32, allocator),
 		analyze_stack      = make([dynamic]Literal, allocator),
 		seen_to_clear      = make([dynamic]Literal, allocator),
@@ -214,8 +214,8 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 		learnt_buffer      = make([dynamic]Literal, allocator),
 		failed_assumptions = make([dynamic]Literal, allocator),
 		slack              = make([]int, len(f.linears), allocator),
-		lin_watches        = make([][dynamic]Lin_Watch, 2 * f.num_vars, allocator),
-		trail_pos          = make([]int, f.num_vars, allocator),
+		lin_watches        = make([dynamic][dynamic]Lin_Watch, 2 * f.num_vars, allocator),
+		trail_pos          = make([dynamic]int, f.num_vars, allocator),
 		explain_buffer     = make([dynamic]Literal, allocator),
 		has_linears        = len(f.linears) > 0,
 	}
@@ -275,7 +275,7 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 	// Every variable starts unassigned, so every variable starts in the heap.
 	heap_init(&s.order, f.num_vars, allocator)
 	for v in 0 ..< f.num_vars {
-		heap_insert(&s.order, s.activity, Var(v))
+		heap_insert(&s.order, s.activity[:], Var(v))
 	}
 	return s
 }
@@ -284,20 +284,20 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 solver_destroy :: proc(s: ^Solver) {
 	// Slices don't remember their allocator, so they're freed with s.allocator.
 	// Dynamic arrays do, so a plain delete is enough.
-	delete(s.values, s.allocator)
+	delete(s.values)
 	delete(s.trail)
 	delete(s.level_starts)
 	// delete the inner before the outer
 	for v in s.watches {
 		delete(v)
 	}
-	delete(s.watches, s.allocator)
-	delete(s.reasons, s.allocator)
-	delete(s.levels, s.allocator)
-	delete(s.lbd_levels, s.allocator)
-	delete(s.seen, s.allocator)
-	delete(s.activity, s.allocator)
-	delete(s.polarity, s.allocator)
+	delete(s.watches)
+	delete(s.reasons)
+	delete(s.levels)
+	delete(s.lbd_levels)
+	delete(s.seen)
+	delete(s.activity)
+	delete(s.polarity)
 	delete(s.learnts)
 	delete(s.learnt_buffer)
 	delete(s.failed_assumptions)
@@ -308,8 +308,8 @@ solver_destroy :: proc(s: ^Solver) {
 	for w in s.lin_watches {
 		delete(w)
 	}
-	delete(s.lin_watches, s.allocator)
-	delete(s.trail_pos, s.allocator)
+	delete(s.lin_watches)
+	delete(s.trail_pos)
 	delete(s.explain_buffer)
 	heap_destroy(&s.order)
 }
@@ -532,7 +532,7 @@ backtrack :: proc(s: ^Solver, level: int) {
 		}
 		s.values[lit_var(l)] = .Undef
 		// Keep the invariant: every unassigned variable is in the heap.
-		heap_insert(&s.order, s.activity, lit_var(l))
+		heap_insert(&s.order, s.activity[:], lit_var(l))
 	}
 	resize(&s.level_starts, level)
 	s.qhead = target_trail_length
@@ -544,7 +544,7 @@ backtrack :: proc(s: ^Solver, level: int) {
 @(private)
 pick_unassigned :: proc(s: ^Solver) -> (Var, bool) {
 	for len(s.order.heap) > 0 {
-		v := heap_pop_max(&s.order, s.activity)
+		v := heap_pop_max(&s.order, s.activity[:])
 		if s.values[v] == .Undef {
 			return v, true
 		}
@@ -860,7 +860,7 @@ analyze_final :: proc(s: ^Solver, a: Literal) {
 @(private)
 bump :: proc(s: ^Solver, v: Var) {
 	s.activity[v] += s.var_inc
-	heap_increase(&s.order, s.activity, v)
+	heap_increase(&s.order, s.activity[:], v)
 	if s.activity[v] > 1e100 {
 		// rescale activity and var_inc by 1e-100
 		for &a in s.activity {

@@ -21,8 +21,8 @@ solve_file :: proc(
 
 	if result == .Sat {
 		solution = make([]bool, f.num_vars, allocator)
-		for v, i in s.values {
-			solution[i] = v == .True
+		for &b, i in solution {
+			b = s.values[i] == .True // the solver's own variables come after f's
 		}
 	}
 

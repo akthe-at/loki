@@ -80,7 +80,7 @@ backtrack_undoes_levels_and_saves_phases :: proc(t: ^testing.T) {
 	// In a real solve the decided variables were popped from the heap by
 	// pick_unassigned. Empty it, so backtrack has to put them back.
 	for len(s.order.heap) > 0 {
-		heap_pop_max(&s.order, s.activity)
+		heap_pop_max(&s.order, s.activity[:])
 	}
 
 	backtrack(&s, 1)

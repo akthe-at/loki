@@ -148,7 +148,7 @@ main :: proc() {
 	case .Stats:
 		print_stats_run(&s, f)
 	case .Competition, .Gophersat:
-		print_answer(loki.solve(&s), s.values, opb, format)
+		print_answer(loki.solve(&s), s.values[:], opb, format)
 	}
 }
 
@@ -242,8 +242,8 @@ print_stats_run :: proc(s: ^loki.Solver, f: loki.Formula) {
 	if result == .Sat {
 		assignment := make([]bool, f.num_vars)
 		defer delete(assignment)
-		for v, i in s.values {
-			assignment[i] = v == .True
+		for &b, i in assignment {
+			b = s.values[i] == .True
 		}
 		fmt.println("check:    ", "ok" if loki.formula_satisfied(f, assignment) else "FAILED")
 	}

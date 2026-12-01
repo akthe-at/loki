@@ -4,21 +4,26 @@ package loki
 
 Var_Heap :: struct {
 	heap:  [dynamic]Var,
-	index: []int,
+	index: [dynamic]int,
 }
 
 
 heap_init :: proc(h: ^Var_Heap, num_vars: u32, allocator := context.allocator) {
 	h.heap = make([dynamic]Var, allocator)
-	h.index = make([]int, num_vars, allocator)
+	h.index = make([dynamic]int, num_vars, allocator)
 	for &i in h.index {
 		i = -1
 	}
 }
 
 heap_destroy :: proc(h: ^Var_Heap) {
-	delete(h.index, h.heap.allocator)
+	delete(h.index)
 	delete(h.heap)
+}
+
+// heap_grow makes room for one more variable, not in the heap.
+heap_grow :: proc(h: ^Var_Heap) {
+	append(&h.index, -1)
 }
 
 heap_contains :: proc(h: ^Var_Heap, v: Var) -> bool {
