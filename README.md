@@ -29,6 +29,7 @@ what's in it, roughly in the order I built it:
 - native linear constraints: `add_linear` takes weighted sums like `3a + 2b + c <= 4` (or `>=`, `=`) and the solver reasons about the sum directly instead of turning it into piles of clauses. They can have on/off switches too (CP-SAT calls these enforcement literals). For a year-long roster that's 14.6k variables instead of 1M
 - OPB files: the standard text format for pseudo-Boolean problems (clauses plus weighted sums), so you can hand loki a problem written by some other program. The CLI can print its answer in the standard competition format too, which is what scripts that call solvers usually expect
 - search limits: a conflict budget, a time limit, and a stop flag. Hit one and you get `Unknown` back instead of waiting forever, and the solver's still good to use after
+- integer variables: `new_int_var(&m, 0, 100)`, or a list of values with holes in it, and `add_int_linear` for things like `3x + 2y - z <= 12`. The solver keeps a lower and upper bound per integer and tightens them directly, explaining each step so it can still learn from conflicts (lazy clause generation). The yes/no literals like `[x >= 5]` only get made when something needs one, so `0..1_000_000_000_000` costs the same as `0..1`. Objectives can mix integers and Booleans now too
 - tests: unit tests for the internals, plus whole solves against the benchmark files
 
 ### how fast?
@@ -160,6 +161,18 @@ fancy := loki.new_bool_var(&m)
 loki.add_linear(&m, {toppings[1], toppings[2], toppings[4]}, nil, .Ge, 2, {fancy})
 ```
 
+Integers work the same way: make one with a range (or a list of values), add sums over them, and read the value back out of the solution:
+
+```odin
+slices := loki.new_int_var(&m, 1, 8)        // how many slices to cut
+guests := loki.new_int_var_from_values(&m, {2, 3, 4, 6})
+loki.add_int_linear(&m, {slices, guests}, {1, -1}, .Ge, 0) // at least one slice each
+
+result, best, solution := loki.model_minimize(&m, {vars = {slices}})
+defer delete(solution)
+n := loki.int_value(&m, slices, solution)
+```
+
 There are a few bigger ones in `examples/`:
 
 ```sh
@@ -169,6 +182,7 @@ odin run examples/roster
 odin run examples/nights -- 4   # 2 doctors, 7 nights, at most 4 each (try 3: Unsat, and it says which rules clash)
 odin run examples/stations      # cheapest set of fire stations that reaches every town
 odin run examples/year -o:speed # 40 doctors, a whole year of shifts (add -- --counter to see the old way)
+odin run examples/knapsack      # load a van for the most money: integer amounts, a roof box you can rent (try -- --random 10 --seed 3)
 ```
 
 ### tests and benchmarks
@@ -189,7 +203,8 @@ scripts/bench.sh                  # run them all and check every answer
 - [x] optimization: best answer + proof, several goals in priority order, and "why is this Unsat?"
 - [x] native linear constraints (weighted sums, with on/off switches)
 - [x] OPB files, competition-format output, and search limits
-- [ ] the rest of the CP side: integer variables with lazy clause generation
+- [x] integer variables with lazy clause generation (bounds propagation, literals made on demand)
+- [ ] an LP relaxation, CP-SAT style, for the knapsack-ish problems that bounds alone can't prove fast
 - [ ] a C API, so it can be used from other languages
 
 I've got a couple real-world use cases for this at work and in personal projects that I want an alternative to CP-SAT to use with.
