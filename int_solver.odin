@@ -174,6 +174,9 @@ int_lit_get :: proc(s: ^Solver, x: Int_Var, value: int) -> Literal {
 		value = value,
 	}
 	inject_at(enc, i, Value_Lit{value = value, lit = l})
+	if phase, ok := s.int_phase[x].?; ok {
+		s.polarity[lit_var(l)] = value <= phase // see solver_set_int_phase
+	}
 	return l
 }
 
@@ -226,6 +229,7 @@ int_init :: proc(s: ^Solver) -> bool {
 	s.int_ub = make([]int, n, a)
 	s.int_lb_entry = make([]i32, n, a)
 	s.int_ub_entry = make([]i32, n, a)
+	s.int_phase = make([]Maybe(int), n, a)
 	s.int_enc = make([][dynamic]Value_Lit, n, a)
 	s.int_var_watches = make([][dynamic]Int_Watch, n, a)
 	s.int_trail = make([dynamic]Int_Entry, a)
@@ -294,6 +298,7 @@ int_destroy :: proc(s: ^Solver) {
 	delete(s.int_ub, a)
 	delete(s.int_lb_entry, a)
 	delete(s.int_ub_entry, a)
+	delete(s.int_phase, a)
 	for e in s.int_enc {
 		delete(e)
 	}
@@ -662,10 +667,12 @@ int_explanation_implied :: proc(s: ^Solver, c: Int_Linear, clause: []Literal) ->
 }
 
 // int_pick_unfixed returns the decision for an integer variable whose bounds
-// still differ. It aims at a value: the one the LP's last solution gave the
-// variable, rounded and kept inside the bounds (CP-SAT's LP-guided search), or
-// with no LP, its lower bound (values low first, CP-SAT's default). The
-// decision is x <= that value, or x >= it when it's the upper bound.
+// still differ. It aims at a value: its phase (a hint, or the best solution's
+// value) if that's still inside the bounds; else the one the LP's last
+// solution gave the variable, rounded and kept inside the bounds (CP-SAT's
+// LP-guided search); else its lower bound (values low first, CP-SAT's
+// default). The decision is x <= that value, or x >= it when it's the upper
+// bound.
 @(private)
 int_pick_unfixed :: proc(s: ^Solver) -> (Literal, bool) {
 	for x in 0 ..< len(s.int_lb) {
@@ -675,7 +682,9 @@ int_pick_unfixed :: proc(s: ^Solver) -> (Literal, bool) {
 		}
 		d := s.formula.int_domains[x]
 		target := lb
-		if s.has_lp && s.lp_has_solution && s.lp_col_of_int[x] >= 0 {
+		if phase, ok := s.int_phase[x].?; ok && lb <= phase && phase <= ub {
+			target, _ = dom_prev_le(d, phase)
+		} else if s.has_lp && s.lp_has_solution && s.lp_col_of_int[x] >= 0 {
 			v := s.lp.x[s.lp_col_of_int[x]]
 			if v > f64(lb) && v < f64(ub) {
 				target, _ = dom_prev_le(d, int(math.round(v)))

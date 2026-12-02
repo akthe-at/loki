@@ -162,22 +162,23 @@ Solver :: struct {
 	explain_buffer:         [dynamic]Literal, // the last linear explanation
 	has_linears:            bool,
 	// Integers (see int_solver.odin)
-	has_ints:           bool,
-	int_lb:             []int, // by Int_Var: bounds, counting the trail before qhead
-	int_ub:             []int,
-	int_lb_entry:       []i32, // by Int_Var: its latest int_trail entry per side, or -1
-	int_ub_entry:       []i32,
-	int_trail:          [dynamic]Int_Entry,
-	int_enc:            [][dynamic]Value_Lit, // by Int_Var: its bound literals, by value
-	int_var_watches:    [][dynamic]Int_Watch, // by Int_Var: the constraints it's a term of
-	int_lit_watches:    [dynamic][dynamic]Int_Watch, // by literal: Boolean terms and enforcement
-	int_minact:         []int, // by integer linear: smallest sum the bounds allow
-	int_max_range:      []int, // by integer linear: largest abs(coef) * (hi - lo) of a term
-	int_woken:          [dynamic]u32,
-	bound_of:           [dynamic]Bound_Ref, // by variable: the bound literal it is, if any
-	chain_from:         [dynamic]Literal, // by variable: the neighbour behind a CHAIN_REASON
-	pair_conflict:      [2]Literal,
-	chain_buffer:       [2]Literal,
+	has_ints:               bool,
+	int_lb:                 []int, // by Int_Var: bounds, counting the trail before qhead
+	int_ub:                 []int,
+	int_lb_entry:           []i32, // by Int_Var: its latest int_trail entry per side, or -1
+	int_ub_entry:           []i32,
+	int_phase:              []Maybe(int), // by Int_Var: the value to try first (see solver_set_int_phase)
+	int_trail:              [dynamic]Int_Entry,
+	int_enc:                [][dynamic]Value_Lit, // by Int_Var: its bound literals, by value
+	int_var_watches:        [][dynamic]Int_Watch, // by Int_Var: the constraints it's a term of
+	int_lit_watches:        [dynamic][dynamic]Int_Watch, // by literal: Boolean terms and enforcement
+	int_minact:             []int, // by integer linear: smallest sum the bounds allow
+	int_max_range:          []int, // by integer linear: largest abs(coef) * (hi - lo) of a term
+	int_woken:              [dynamic]u32,
+	bound_of:               [dynamic]Bound_Ref, // by variable: the bound literal it is, if any
+	chain_from:             [dynamic]Literal, // by variable: the neighbour behind a CHAIN_REASON
+	pair_conflict:          [2]Literal,
+	chain_buffer:           [2]Literal,
 	// The LP relaxation (see lp_solver.odin)
 	has_lp:             bool,
 	lp_ready:           bool, // lp_init has run
@@ -687,6 +688,30 @@ solve :: proc(s: ^Solver) -> Result {
 	return solve_with_assumptions(s, nil)
 }
 
+// solver_set_phase makes l the value the solver tries first for its variable,
+// until phase saving replaces it (CP-SAT's hint for one variable). It first
+// returns the solver to level 0, so read any solution before calling it:
+// backtracking saves each value it undoes as a phase, and would undo this.
+solver_set_phase :: proc(s: ^Solver, l: Literal) {
+	backtrack(s, 0)
+	s.polarity[lit_var(l)] = !lit_is_neg(l)
+}
+
+// solver_set_int_phase makes value the value the solver aims at first for x,
+// while x's bounds still allow it. It stays until it's set again; nil clears
+// it. x's bound literals [x >= v] get phases to match (true when v <= value),
+// the ones made later too, or deciding one of them first would move x off
+// value. Like solver_set_phase, it returns the solver to level 0 first.
+solver_set_int_phase :: proc(s: ^Solver, x: Int_Var, value: Maybe(int)) {
+	backtrack(s, 0)
+	s.int_phase[x] = value
+	if phase, ok := value.?; ok {
+		for vl in s.int_enc[x] {
+			s.polarity[lit_var(vl.lit)] = vl.value <= phase
+		}
+	}
+}
+
 // SEARCH_WORK_SECONDS and LP_WORK_SECONDS turn counted work into
 // deterministic time: about how long one unit of search_work (a watch entry
 // or clause literal visited, a term checked, a reason literal read, a literal
@@ -764,7 +789,13 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 
 		// At a fixpoint, the LP gets a look before the next decision. What it
 		// assigns needs propagating, so go round again.
-		if confl == NO_REASON && s.has_lp {
+		// Not while assumptions are still being placed, one level each: an
+		// LNS try holds thousands, and the LP would run at every one.
+		// Nor once propagation has used up the limits: the LP is optional work.
+		if confl == NO_REASON &&
+		   s.has_lp &&
+		   decision_level(s) >= len(s.assumptions) &&
+		   !limit_reached(s) {
 			confl = lp_propagate(s)
 			if confl == NO_REASON && s.qhead < len(s.trail) {
 				continue

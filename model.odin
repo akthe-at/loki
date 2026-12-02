@@ -42,11 +42,57 @@ sum_fits :: proc(weights: []int, n: int, k: int) -> bool {
 // Model owns the variables and constraints of a problem: Boolean and integer
 // variables, clauses, sums, rules. Its zero value is an empty model.
 Model :: struct {
-	formula:  Formula,
-	rules:    [dynamic]Rule, // in the order begin_rule made them
-	in_rule:  bool, // between begin_rule and end_rule: new clauses belong to the last rule
-	ints:     [dynamic]Int_Info, // indexed by Int_Var
-	true_lit: Maybe(Literal), // made on first use by model_true
+	formula:   Formula,
+	rules:     [dynamic]Rule, // in the order begin_rule made them
+	in_rule:   bool, // between begin_rule and end_rule: new clauses belong to the last rule
+	ints:      [dynamic]Int_Info, // indexed by Int_Var
+	true_lit:  Maybe(Literal), // made on first use by model_true
+	hints:     [dynamic]Literal, // add_hint: literals to try true first
+	int_hints: [dynamic]Int_Hint, // add_hint: values to try first
+}
+
+// Int_Hint is a value to try first for an integer variable.
+Int_Hint :: struct {
+	x:     Int_Var,
+	value: int,
+}
+
+// add_hint suggests a value for a variable, CP-SAT's AddHint: the solve
+// procs try it first. A hint is only a start: the solver keeps any value the
+// constraints need, and a solution that breaks every hint is still a
+// solution. A whole hinted solution is usually found again at once, so a
+// known good answer (yesterday's roster) is a cheap starting point.
+add_hint :: proc {
+	add_bool_hint,
+	add_int_hint,
+}
+
+// add_bool_hint suggests value for the variable of x (true makes x true).
+add_bool_hint :: proc(m: ^Model, x: Literal, value: bool) {
+	append(&m.hints, x if value else lit_not(x))
+}
+
+// add_int_hint suggests value for x.
+add_int_hint :: proc(m: ^Model, x: Int_Var, value: int) {
+	append(&m.int_hints, Int_Hint{x, value})
+}
+
+// hints_apply sets s's phases from m's hints. A later hint for the same
+// variable wins. An integer's hint also sets the literals the model has made
+// about it to agree, or one of them, tried first, would pick x's value
+// instead: solver_set_int_phase does the bound literals [x >= v] (from int_ge
+// and int_le), and this the literals [x == v] from int_eq.
+@(private)
+hints_apply :: proc(m: ^Model, s: ^Solver) {
+	for l in m.hints {
+		solver_set_phase(s, l)
+	}
+	for h in m.int_hints {
+		solver_set_int_phase(s, h.x, h.value)
+		for vl in m.ints[h.x].eqs {
+			solver_set_phase(s, vl.lit if vl.value == h.value else lit_not(vl.lit))
+		}
+	}
 }
 
 // new_bool_var creates a Boolean variable and returns its positive literal.
@@ -379,8 +425,11 @@ Search :: struct {
 // model_minimize_lex minimizes several goals in priority order: goals[0]
 // first, then goals[1] among the solutions where goals[0] is at its optimum,
 // and so on. It adds one constraint and one integer variable per goal to m,
-// so m grows with every call. It uses one solver: each round assumes a lower
-// bound on the cost, and a finished goal is held at its optimum the same way.
+// so m grows with every call. It uses one solver: each round assumes an
+// upper bound on the cost (below the best so far), and a finished goal is held
+// at its optimum the same way. With LNS on (the default; see Search and
+// lns.odin), tries that free part of the model take turns with the main
+// search.
 // It panics if a goal doesn't fit (see SUM_LIMIT; a goal's costs may span
 // SUM_LIMIT / 4). On .Sat, costs[k] is goal k's cost and solution[v] the value
 // of variable v; the caller owns both and frees them with delete. On .Unsat, m
@@ -431,6 +480,7 @@ minimize_lex :: proc(
 
 	bounds := make([]Goal_Bound, len(goals))
 	defer delete(bounds)
+	int_cons := len(m.formula.int_linears)
 	for g, i in goals {
 		bounds[i] = goal_bound_make(m, g)
 	}
@@ -491,8 +541,23 @@ minimize_lex :: proc(
 	}
 	found(&s, &snap, goals, sign, search, reported)
 
-	for gb, k in bounds {
+	// With LNS, the main search runs in pieces, from MAIN_BUDGET and twice as
+	// long after each that ends with no answer, and LNS tries of LNS_BUDGET
+	// take turns with it, getting LNS_SHARE of the deterministic time.
+	lns: Lns
+	use_lns := !search.no_lns && len(bounds) > 0
+	if use_lns {
+		lns = lns_make(m, bounds, len(m.formula.int_linears) - int_cons, search.seed)
+	}
+	defer lns_destroy(&lns)
+
+	saved: Phases
+	defer phases_destroy(&saved)
+	stopped := false
+	goals_loop: for gb, k in bounds {
 		s.lp_objective = i32(gb.slack) // the LP bounds the goal being lowered
+		main_time, lns_time: f64
+		main_budget := MAIN_BUDGET
 		for {
 			cost := goal_cost(goals[k], snap)
 			if cost == gb.low {
@@ -500,22 +565,80 @@ minimize_lex :: proc(
 			}
 
 			n := len(fixed)
+			try_lns := use_lns && lns_time * (1 - LNS_SHARE) < main_time * LNS_SHARE
+			kind: Neighbourhood
+			budget := 0.0
+			if use_lns {
+				budget = main_budget
+			}
+			before := deterministic_time(&s) // an LNS try's setup counts as LNS time
+			if try_lns {
+				// The try starts from the best solution; the main search keeps
+				// its own phases, put back after the try.
+				phases_save(&s, &saved)
+				solver_phases_from(&s, snap)
+				kind = lns_choose(&lns)
+				lns_hold(&lns, &s, snap, &fixed)
+				setup := deterministic_time(&s) - before
+				budget = max(LNS_BUDGET - setup, LNS_BUDGET / 10)
+			}
 			if !assume_at_most(&s, gb, cost - 1, &fixed) {
+				resize(&fixed, n)
+				if try_lns {
+					phases_restore(&s, saved)
+				}
 				break
 			}
 			r := search_round(&s, search, start, fixed[:], budget)
 			resize(&fixed, n)
-			if r != .Sat {
-				break
+			if r == .Sat {
+				if try_lns {
+					search.lns_improvements += 1
+				}
+				// Before the phases go back: that takes the solution off the trail.
+				found(&s, &snap, goals, sign, search, reported)
+				// The bound allows at most cost - 1, so every Sat round lowers
+				// the cost. If it didn't, the loop would never end.
+				ensure(
+					goal_cost(goals[k], snap) < cost,
+					"loki: internal error: the cost bound didn't lower the cost",
+				)
+			}
+			if try_lns {
+				phases_restore(&s, saved)
+			}
+			spent := deterministic_time(&s) - before
+			if try_lns {
+				lns_time += spent
+				search.lns_deterministic_time += spent
+				search.lns_tries += 1
+				lns_learn(&lns, kind, r != .Unknown)
+			} else {
+				main_time += spent
+				if r == .Unknown {
+					// Out of budget with no answer: a proof may need a long
+					// run, so give the main search twice as long next time.
+					main_budget *= 2
+				}
 			}
 
-			snapshot_save(&s, &snap)
-			// The bound allows at most cost - 1, so every Sat round lowers the
-			// cost. If it didn't, the loop would never end.
-			ensure(
-				goal_cost(goals[k], snap) < cost,
-				"loki: internal error: the cost bound didn't lower the cost",
-			)
+			if r == .Unknown {
+				if budget > 0 && !search_used_up(&s, search, start) {
+					continue // only this round's budget ran out
+				}
+				stopped = true
+				// Back at level 0: the integer bounds there hold in every solution.
+				if k == 0 {
+					search.bound = sign * (gb.low + s.int_lb[gb.slack])
+				}
+				break goals_loop
+			}
+			if r != .Sat {
+				if try_lns && lns_blamed(&lns, &s) {
+					continue // this neighbourhood has nothing cheaper
+				}
+				break // nothing anywhere is cheaper
+			}
 		}
 
 		if k == 0 {
@@ -704,6 +827,7 @@ model_explain :: proc(
 
 	s := solver_make(&m.formula)
 	defer solver_destroy(&s)
+	hints_apply(m, &s)
 
 	labels := make([]Literal, len(m.rules))
 	defer delete(labels)
@@ -747,8 +871,11 @@ solve_solution :: proc(m: ^Model, s: ^Solver, allocator := context.allocator) ->
 model_destroy :: proc(m: ^Model) {
 	for x in m.ints {
 		delete(x.lits)
+		delete(x.eqs)
 	}
 	delete(m.ints)
+	delete(m.hints)
+	delete(m.int_hints)
 	formula_destroy(&m.formula)
 	for r in m.rules {
 		delete(r.name, m.rules.allocator)
@@ -769,6 +896,7 @@ model_solve :: proc(
 
 	s := solver_make(&m.formula)
 	defer solver_destroy(&s)
+	hints_apply(m, &s)
 
 	labels := make([]Literal, len(m.rules))
 	defer delete(labels)

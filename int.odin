@@ -12,10 +12,11 @@ import "core:slice"
 Int_Var :: distinct u32
 
 // Int_Info is the model's side of an integer variable: the bound literals
-// made for it so far, by value.
+// made for it so far, by value, and the literals int_eq made for it.
 @(private)
 Int_Info :: struct {
-	lits: [dynamic]Value_Lit,
+	lits: [dynamic]Value_Lit, // [x >= value]
+	eqs:  [dynamic]Value_Lit, // [x == value]
 }
 
 // add_clause_always adds a clause that holds even inside a rule: the meaning
@@ -149,6 +150,7 @@ int_eq :: proc(m: ^Model, x: Int_Var, v: int) -> Literal {
 	add_clause_always(m, lit_not(e), ge)
 	add_clause_always(m, lit_not(e), le)
 	add_clause_always(m, e, lit_not(ge), lit_not(le))
+	append(&m.ints[x].eqs, Value_Lit{value = v, lit = e})
 
 	return e
 }

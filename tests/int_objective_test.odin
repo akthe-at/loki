@@ -238,10 +238,15 @@ solution_costs :: proc(
 
 // model_minimize, model_maximize and model_minimize_lex on 500 random models
 // with integer and Boolean terms, negative coefficients and holes, against
-// brute force. Each solution must satisfy the model and cost what loki says.
+// brute force. Each solution must satisfy the model and cost what loki says,
+// and be reported optimal. LNS is on, and must have run along the way: its
+// tries hold integers and Booleans at their best values, and a wrong hold or
+// a wrong "optimal" from a try would show up here as a wrong cost.
 @(test)
 int_objective_brute_force :: proc(t: ^testing.T) {
 	rand.reset(33)
+	lns_tries := 0
+	defer testing.expectf(t, lns_tries > 100, "LNS only ran %d tries", lns_tries)
 	for round in 0 ..< 500 {
 		r := random_obj_model()
 		defer obj_model_destroy(&r)
@@ -271,6 +276,13 @@ int_objective_brute_force :: proc(t: ^testing.T) {
 			) {
 				return
 			}
+			lns_tries += search.lns_tries
+			testing.expectf(
+				t,
+				result != .Sat || search.optimal,
+				"round %d minimize: not optimal",
+				round,
+			)
 			if result == .Sat {
 				got, ok := solution_costs(&m, r, &b, solution)
 				testing.expectf(t, ok, "round %d minimize: solution breaks the model", round)
@@ -298,7 +310,15 @@ int_objective_brute_force :: proc(t: ^testing.T) {
 				&search,
 			)
 			defer delete(solution)
-			testing.expectf(t, result == want, "round %d maximize: %v, want %v", round, result, want)
+			testing.expectf(
+				t,
+				result == want,
+				"round %d maximize: %v, want %v",
+				round,
+				result,
+				want,
+			)
+			lns_tries += search.lns_tries
 			if result == .Sat {
 				got, ok := solution_costs(&m, r, &b, solution)
 				testing.expectf(t, ok, "round %d maximize: solution breaks the model", round)
@@ -329,6 +349,7 @@ int_objective_brute_force :: proc(t: ^testing.T) {
 			defer delete(costs)
 			defer delete(solution)
 			testing.expectf(t, result == want, "round %d lex: %v, want %v", round, result, want)
+			lns_tries += search.lns_tries
 			if result == .Sat {
 				got, ok := solution_costs(&m, r, &b, solution)
 				testing.expectf(t, ok, "round %d lex: solution breaks the model", round)
