@@ -344,26 +344,66 @@ lp_zero_costs_and_stopped_solves :: proc(t: ^testing.T) {
 		stopped += 1 if first == .Iteration_Limit else 0
 		for j in 0 ..< p.n + p.m {
 			want := p.cost[j] if j < p.n else 0
-			if !testing.expectf(t, lp.cost[j] == want, "round %d: cost[%d] = %v after a stop, want %v", round, j, lp.cost[j], want) {
+			if !testing.expectf(
+				t,
+				lp.cost[j] == want,
+				"round %d: cost[%d] = %v after a stop, want %v",
+				round,
+				j,
+				lp.cost[j],
+				want,
+			) {
 				return
 			}
 		}
 
 		status := lp_solve(&lp, 1000)
-		if !testing.expectf(t, status != .Iteration_Limit && status == plain_status && (status == .Optimal) == feasible, "round %d: %v, unperturbed %v, brute force feasible %v", round, status, plain_status, feasible) {
+		if !testing.expectf(
+			t,
+			status != .Iteration_Limit &&
+			status == plain_status &&
+			(status == .Optimal) == feasible,
+			"round %d: %v, unperturbed %v, brute force feasible %v",
+			round,
+			status,
+			plain_status,
+			feasible,
+		) {
 			return
 		}
 		if feasible {
-			testing.expectf(t, abs(lp_objective(&lp) - best) < 1e-6, "round %d: optimum %v, want %v", round, lp_objective(&lp), best)
+			testing.expectf(
+				t,
+				abs(lp_objective(&lp) - best) < 1e-6,
+				"round %d: optimum %v, want %v",
+				round,
+				lp_objective(&lp),
+				best,
+			)
 			for j in 0 ..< p.n {
-				testing.expectf(t, p.lo[j] - 1e-6 <= lp.x[j] && lp.x[j] <= p.hi[j] + 1e-6, "round %d: x[%d] = %v", round, j, lp.x[j])
+				testing.expectf(
+					t,
+					p.lo[j] - 1e-6 <= lp.x[j] && lp.x[j] <= p.hi[j] + 1e-6,
+					"round %d: x[%d] = %v",
+					round,
+					j,
+					lp.x[j],
+				)
 			}
 			for i in 0 ..< p.m {
 				row: f64
 				for j in 0 ..< p.n {
 					row += p.a[i][j] * lp.x[j]
 				}
-				testing.expectf(t, row <= p.b[i] + 1e-6, "round %d: row %d at %v, over %v", round, i, row, p.b[i])
+				testing.expectf(
+					t,
+					row <= p.b[i] + 1e-6,
+					"round %d: row %d at %v, over %v",
+					round,
+					i,
+					row,
+					p.b[i],
+				)
 			}
 		} else {
 			mu: [5]f64
@@ -567,7 +607,13 @@ lp_combine_counts_a_column_once :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	append(&s.lp_pool, c)
 	append(&s.lp_pool_level, 0)
-	testing.expectf(t, slice.equal(c.vars, []Int_Var{x}) && slice.equal(c.coefs, []int{-1}), "vars %v, coefs %v", c.vars, c.coefs)
+	testing.expectf(
+		t,
+		slice.equal(c.vars, []Int_Var{x}) && slice.equal(c.coefs, []int{-1}),
+		"vars %v, coefs %v",
+		c.vars,
+		c.coefs,
+	)
 	testing.expect_value(t, c.k, -1)
 	for a in s.lp_acc {
 		testing.expect_value(t, a, 0) // left clean for the next sum
@@ -847,7 +893,15 @@ lp_added_rows_match_brute_force :: proc(t: ^testing.T) {
 			lp_ftran(&lp, col_vec)
 			for r in 0 ..< lp.m {
 				want := 1.0 if r == c else 0.0
-				if !testing.expectf(t, abs(col_vec[r] - want) < 1e-6, "round %d: B^-1 B [%d][%d] = %v", round, r, c, col_vec[r]) {
+				if !testing.expectf(
+					t,
+					abs(col_vec[r] - want) < 1e-6,
+					"round %d: B^-1 B [%d][%d] = %v",
+					round,
+					r,
+					c,
+					col_vec[r],
+				) {
 					return
 				}
 			}
@@ -867,7 +921,14 @@ lp_added_rows_match_brute_force :: proc(t: ^testing.T) {
 		}
 		if feasible {
 			got := lp_objective(&lp)
-			if !testing.expectf(t, abs(got - best) < 1e-6, "round %d: optimum %v, want %v", round, got, best) {
+			if !testing.expectf(
+				t,
+				abs(got - best) < 1e-6,
+				"round %d: optimum %v, want %v",
+				round,
+				got,
+				best,
+			) {
 				return
 			}
 		}
@@ -994,7 +1055,14 @@ find_cliques_covers_every_pair :: proc(t: ^testing.T) {
 			group := cl.lits[cl.start[i]:cl.start[i + 1]]
 			for a, p in group {
 				for b in group[p + 1:] {
-					if !testing.expectf(t, excluded[{a, b}], "round %d: %v and %v aren't excluded", round, a, b) {
+					if !testing.expectf(
+						t,
+						excluded[{a, b}],
+						"round %d: %v and %v aren't excluded",
+						round,
+						a,
+						b,
+					) {
 						return
 					}
 				}
@@ -1007,7 +1075,8 @@ find_cliques_covers_every_pair :: proc(t: ^testing.T) {
 			in_one := false
 			for i in 0 ..< len(cl.start) - 1 {
 				group := cl.lits[cl.start[i]:cl.start[i + 1]]
-				in_one ||= slice.contains(group, lit_not(c[0])) && slice.contains(group, lit_not(c[1]))
+				in_one ||=
+					slice.contains(group, lit_not(c[0])) && slice.contains(group, lit_not(c[1]))
 			}
 			if !testing.expectf(t, in_one, "round %d: no group has both of clause %d", round, ci) {
 				return
@@ -1104,7 +1173,14 @@ lp_perturbation_and_refactors :: proc(t: ^testing.T) {
 		lp.interrupt_data = lp
 		for {
 			status := lp_solve(lp, 20_000) // about 1,000 are needed
-			if !testing.expectf(t, status == .Optimal, "perturb %v: %v with %d etas", perturb, status, len(lp.basis.eta_r)) {
+			if !testing.expectf(
+				t,
+				status == .Optimal,
+				"perturb %v: %v with %d etas",
+				perturb,
+				status,
+				len(lp.basis.eta_r),
+			) {
 				return
 			}
 			if !lp_add_violated(&s) {
@@ -1114,7 +1190,11 @@ lp_perturbation_and_refactors :: proc(t: ^testing.T) {
 		bland[run], value[run] = lp.bland, lp_objective(lp)
 	}
 	testing.expect(t, abs(value[0] - value[1]) < 1e-6)
-	testing.expectf(t, bland[0] > 0, "unperturbed, no pivot stalled: the test needs a degenerate LP")
+	testing.expectf(
+		t,
+		bland[0] > 0,
+		"unperturbed, no pivot stalled: the test needs a degenerate LP",
+	)
 	testing.expectf(t, bland[1] == 0, "perturbed, %d pivots stalled into Bland's rule", bland[1])
 }
 
@@ -1189,14 +1269,37 @@ lp_perturbation_without_costs :: proc(t: ^testing.T) {
 		lp.perturb = perturb
 		status := lp_solve(&lp, 500)
 		if !perturb {
-			testing.expectf(t, status == .Iteration_Limit, "unperturbed: %v in %d pivots: the test needs a degenerate LP", status, lp.iterations)
+			testing.expectf(
+				t,
+				status == .Iteration_Limit,
+				"unperturbed: %v in %d pivots: the test needs a degenerate LP",
+				status,
+				lp.iterations,
+			)
 			continue
 		}
-		testing.expectf(t, status == .Optimal, "perturbed: %v after %d pivots", status, lp.iterations)
-		testing.expectf(t, lp.bland == 0, "perturbed: %d pivots stalled into Bland's rule", lp.bland)
+		testing.expectf(
+			t,
+			status == .Optimal,
+			"perturbed: %v after %d pivots",
+			status,
+			lp.iterations,
+		)
+		testing.expectf(
+			t,
+			lp.bland == 0,
+			"perturbed: %d pivots stalled into Bland's rule",
+			lp.bland,
+		)
 		for j in 0 ..< lp.n + lp.m {
 			testing.expectf(t, lp.cost[j] == 0, "cost[%d] = %v after the solve", j, lp.cost[j])
-			testing.expectf(t, lp.lo[j] - 1e-6 <= lp.x[j] && lp.x[j] <= lp.hi[j] + 1e-6, "x[%d] = %v", j, lp.x[j])
+			testing.expectf(
+				t,
+				lp.lo[j] - 1e-6 <= lp.x[j] && lp.x[j] <= lp.hi[j] + 1e-6,
+				"x[%d] = %v",
+				j,
+				lp.x[j],
+			)
 		}
 	}
 }
@@ -1247,7 +1350,15 @@ lp_dse_weights_are_the_row_norms :: proc(t: ^testing.T) {
 			row[i] = 1
 			lp_btran(&lp, row)
 			exact := lp_dot(row, row)
-			if !testing.expectf(t, abs(lp.dse_w[i] - exact) <= 1e-6 * max(1, exact), "after %d pivots, row %d: weight %v, norm %v", lp.iterations, i, lp.dse_w[i], exact) {
+			if !testing.expectf(
+				t,
+				abs(lp.dse_w[i] - exact) <= 1e-6 * max(1, exact),
+				"after %d pivots, row %d: weight %v, norm %v",
+				lp.iterations,
+				i,
+				lp.dse_w[i],
+				exact,
+			) {
 				return
 			}
 			checked += 1
@@ -1256,7 +1367,14 @@ lp_dse_weights_are_the_row_norms :: proc(t: ^testing.T) {
 			break
 		}
 	}
-	testing.expectf(t, lp.iterations > LP_REFACTOR && lp.refactors > built, "%d pivots, %d refactors after %d: too few to test the updates across one", lp.iterations, lp.refactors, built)
+	testing.expectf(
+		t,
+		lp.iterations > LP_REFACTOR && lp.refactors > built,
+		"%d pivots, %d refactors after %d: too few to test the updates across one",
+		lp.iterations,
+		lp.refactors,
+		built,
+	)
 
 	// Random LPs, whose pivots aren't 1, stopped after a few pivots; then a
 	// random row added: the old rows of the inverse keep their norms, and a
@@ -1279,7 +1397,16 @@ lp_dse_weights_are_the_row_norms :: proc(t: ^testing.T) {
 			lp_btran(&small, small_row[:small.m])
 			exact := lp_dot(small_row[:small.m], small_row[:small.m])
 			want := 1.0 if i == small.m - 1 else exact
-			if !testing.expectf(t, abs(small.dse_w[i] - want) <= 1e-6 * max(1, exact), "round %d, row %d of %d: weight %v, want %v", round, i, small.m, small.dse_w[i], want) {
+			if !testing.expectf(
+				t,
+				abs(small.dse_w[i] - want) <= 1e-6 * max(1, exact),
+				"round %d, row %d of %d: weight %v, want %v",
+				round,
+				i,
+				small.m,
+				small.dse_w[i],
+				want,
+			) {
 				return
 			}
 		}
@@ -1344,7 +1471,13 @@ lp_dse_takes_fewer_pivots :: proc(t: ^testing.T) {
 		pivots[run], value[run] = lp.iterations, lp_objective(lp)
 	}
 	testing.expectf(t, abs(value[0] - value[1]) < 1e-6, "optima %v and %v", value[0], value[1])
-	testing.expectf(t, pivots[1] < pivots[0] * 3 / 4, "%d pivots with dual steepest edge, %d without", pivots[1], pivots[0])
+	testing.expectf(
+		t,
+		pivots[1] < pivots[0] * 3 / 4,
+		"%d pivots with dual steepest edge, %d without",
+		pivots[1],
+		pivots[0],
+	)
 }
 
 // LP_Oracle checks, before each pivot, the values lp_dual keeps up to date
@@ -1355,12 +1488,12 @@ lp_dse_takes_fewer_pivots :: proc(t: ^testing.T) {
 // one that has entered the basis since).
 @(private = "file")
 LP_Oracle :: struct {
-	lp:      ^LP,
-	checks:  int,
-	flips:   int,
-	stale:   int, // flips of basic columns
-	worst:   f64,
-	y, rhs:  []f64,
+	lp:     ^LP,
+	checks: int,
+	flips:  int,
+	stale:  int, // flips of basic columns
+	worst:  f64,
+	y, rhs: []f64,
 }
 
 @(private = "file")
@@ -1449,7 +1582,9 @@ lp_pivot_values_match_a_fresh_compute :: proc(t: ^testing.T) {
 		for _, i in s.lp_rows {
 			lp_set_row(&s, i)
 		}
-		o := LP_Oracle{lp = lp}
+		o := LP_Oracle {
+			lp = lp,
+		}
 		defer delete(o.y)
 		defer delete(o.rhs)
 		for {
@@ -1466,14 +1601,30 @@ lp_pivot_values_match_a_fresh_compute :: proc(t: ^testing.T) {
 				break
 			}
 		}
-		testing.expectf(t, o.worst < 1e-7 && o.stale == 0, "independent set: off by %v, %d flips of basic columns", o.worst, o.stale)
-		testing.expectf(t, o.checks > 300 && o.flips > 0, "independent set: %d checks, %d flips: too few to test", o.checks, o.flips)
+		testing.expectf(
+			t,
+			o.worst < 1e-7 && o.stale == 0,
+			"independent set: off by %v, %d flips of basic columns",
+			o.worst,
+			o.stale,
+		)
+		testing.expectf(
+			t,
+			o.checks > 300 && o.flips > 0,
+			"independent set: %d checks, %d flips: too few to test",
+			o.checks,
+			o.flips,
+		)
 	}
 	// the roster
 	{
 		lp := roster_lp(10, 30, 3, 10, 99)
 		defer lp_destroy(&lp)
-		o := LP_Oracle{lp = &lp, y = make([]f64, lp.m), rhs = make([]f64, lp.m)}
+		o := LP_Oracle {
+			lp  = &lp,
+			y   = make([]f64, lp.m),
+			rhs = make([]f64, lp.m),
+		}
 		defer delete(o.y)
 		defer delete(o.rhs)
 		lp.interrupt, lp.interrupt_data = lp_oracle_check, &o
@@ -1553,7 +1704,15 @@ lp_basis_solves :: proc(t: ^testing.T) {
 				lp_ftran(&lp, vec)
 				for r2 in 0 ..< m {
 					want := 1.0 if r2 == c else 0.0
-					if !testing.expectf(t, abs(vec[r2] - want) < 1e-7, "round %d: B^-1 B [%d][%d] = %v", round, r2, c, vec[r2]) {
+					if !testing.expectf(
+						t,
+						abs(vec[r2] - want) < 1e-7,
+						"round %d: B^-1 B [%d][%d] = %v",
+						round,
+						r2,
+						c,
+						vec[r2],
+					) {
 						return
 					}
 				}
@@ -1573,7 +1732,15 @@ lp_basis_solves :: proc(t: ^testing.T) {
 				for i in 0 ..< m {
 					dot += y[i] * vec[i]
 				}
-				if !testing.expectf(t, abs(dot - cost[c]) < 1e-7, "round %d: (y^T B)[%d] = %v, want %v", round, c, dot, cost[c]) {
+				if !testing.expectf(
+					t,
+					abs(dot - cost[c]) < 1e-7,
+					"round %d: (y^T B)[%d] = %v, want %v",
+					round,
+					c,
+					dot,
+					cost[c],
+				) {
 					return
 				}
 			}
@@ -1633,7 +1800,13 @@ lp_phase_guides_booleans :: proc(t: ^testing.T) {
 		s.lp_phase = on
 		solver_set_phase(&s, lit_not(a))
 		testing.expect_value(t, solve(&s), Result.Sat)
-		testing.expectf(t, (s.values[lit_var(a)] == .True) == on, "lp_phase %v: a = %v", on, s.values[lit_var(a)])
+		testing.expectf(
+			t,
+			(s.values[lit_var(a)] == .True) == on,
+			"lp_phase %v: a = %v",
+			on,
+			s.values[lit_var(a)],
+		)
 	}
 }
 
@@ -1722,20 +1895,49 @@ lp_root_policies :: proc(t: ^testing.T) {
 		case .Nearly_Spent:
 			testing.expect(t, !s.lp_has_solution) // stopped short of the optimum
 			// it stops at the allowance, give or take one pivot and setup
-			testing.expectf(t, s.lp_root_spent <= allowance + allowance / 100, "spent %d of %d", s.lp_root_spent, allowance)
+			testing.expectf(
+				t,
+				s.lp_root_spent <= allowance + allowance / 100,
+				"spent %d of %d",
+				s.lp_root_spent,
+				allowance,
+			)
 			testing.expect(t, s.lp_root_spent > spent_before)
 		case .Spent:
 			testing.expectf(t, pivots <= LP_ITERATIONS, "spent: %d pivots", pivots)
 		case .Short_Budget:
-			testing.expectf(t, abs(s.lp_root_allowance - short) <= short / 1000, "allowance %d, want %d", s.lp_root_allowance, short)
+			testing.expectf(
+				t,
+				abs(s.lp_root_allowance - short) <= short / 1000,
+				"allowance %d, want %d",
+				s.lp_root_allowance,
+				short,
+			)
 			testing.expect(t, !s.lp_has_solution) // stopped short of the optimum
-			testing.expectf(t, s.lp_root_spent >= short - short / 100 && s.lp_root_spent <= short + short / 100, "spent %d of %d", s.lp_root_spent, short)
+			testing.expectf(
+				t,
+				s.lp_root_spent >= short - short / 100 && s.lp_root_spent <= short + short / 100,
+				"spent %d of %d",
+				s.lp_root_spent,
+				short,
+			)
 			// fixed at the first call: a bigger budget later doesn't give more
 			s.work_end = deterministic_time(&s) + 1000
 			lp_propagate(&s)
-			testing.expectf(t, s.lp.iterations - pivots <= LP_ITERATIONS, "later: %d pivots", s.lp.iterations - pivots)
+			testing.expectf(
+				t,
+				s.lp.iterations - pivots <= LP_ITERATIONS,
+				"later: %d pivots",
+				s.lp.iterations - pivots,
+			)
 		case .Long_Budget:
-			testing.expectf(t, abs(s.lp_root_allowance - allowance) <= allowance / 1000, "allowance %d, want %d", s.lp_root_allowance, allowance)
+			testing.expectf(
+				t,
+				abs(s.lp_root_allowance - allowance) <= allowance / 1000,
+				"allowance %d, want %d",
+				s.lp_root_allowance,
+				allowance,
+			)
 			testing.expect(t, s.lp_has_solution)
 		}
 	}

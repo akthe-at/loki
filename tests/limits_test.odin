@@ -277,7 +277,12 @@ limits_stop_a_long_propagation :: proc(t: ^testing.T) {
 	defer loki.solver_destroy(&s3)
 	s3.linearization_level = 0
 	testing.expect_value(t, loki.solve(&s3), loki.Result.Unsat)
-	testing.expectf(t, loki.deterministic_time(&s3) > 0.0005, "the pass took only %v", loki.deterministic_time(&s3))
+	testing.expectf(
+		t,
+		loki.deterministic_time(&s3) > 0.0005,
+		"the pass took only %v",
+		loki.deterministic_time(&s3),
+	)
 }
 
 // The stop flag in the middle of one long propagation pass: x < y and y < x

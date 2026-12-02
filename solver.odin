@@ -214,6 +214,7 @@ Solver :: struct {
 	pick_time:              time.Duration,
 	analyze_time:           time.Duration,
 	lp_calls:               int, // LP solves
+	lp_cut_round_done:      bool, // root separation has already run
 	lp_rows_added:          int, // waiting rows moved into the LP
 	lp_root_loaded:         bool, // .Full root policies: the waiting rows are in
 	lp_root_spent:          int, // .Full root policies: LP work spent at level 0
@@ -706,7 +707,10 @@ solve :: proc(s: ^Solver) -> Result {
 @(private)
 lp_decision :: proc(s: ^Solver, v: Var) -> Literal {
 	positive := s.polarity[v]
-	if (s.lp_phase || s.lp_root == .Full_Guided) && s.has_lp && s.lp_has_solution && int(v) < len(s.lp_col_of_var) {
+	if (s.lp_phase || s.lp_root == .Full_Guided) &&
+	   s.has_lp &&
+	   s.lp_has_solution &&
+	   int(v) < len(s.lp_col_of_var) {
 		if col := s.lp_col_of_var[v]; col >= 0 {
 			x := s.lp.x[col]
 			if x > 0.5 + LP_TOL {

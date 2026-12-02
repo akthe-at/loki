@@ -400,7 +400,8 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 	s.lp_calls += 1
 	lp.work += LP_SPARSE_WORK * (n + len(s.lp_rows)) // setting the bounds above
 	// Solve; then, at an optimum, add the waiting rows it breaks and go on
-	// from the same basis while the pivot and search budgets allow it.
+	// from the same basis while the pivot and search budgets allow it. Once
+	// the level-2 root has settled, try one round of integer cuts.
 	status: LP_Status
 	left := LP_ITERATIONS
 	s.lp_root_end = 0
@@ -419,11 +420,19 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 		before := lp.iterations
 		status = lp_solve(lp, left)
 		left -= lp.iterations - before
-		if status != .Optimal || left <= 0 ||
-		   s.limits_armed && limit_reached(s) ||
-		   !lp_add_violated(s) {
+		if status != .Optimal || left <= 0 || s.limits_armed && limit_reached(s) {
 			break
 		}
+		if lp_add_violated(s) {
+			continue
+		}
+		if s.linearization_level >= 2 && decision_level(s) == 0 && !s.lp_cut_round_done {
+			s.lp_cut_round_done = true
+			if lp_cut_round(s) && lp_add_violated(s) {
+				continue
+			}
+		}
+		break
 	}
 	if full_root {
 		s.lp_root_spent += lp.work - root_work

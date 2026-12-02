@@ -63,46 +63,46 @@ LP_Status :: enum {
 // lp_make, set the bounds, b and cost, and call lp_solve as often as needed.
 @(private)
 LP :: struct {
-	m, n:       int,
+	m, n:           int,
 	// the matrix, by column (structural columns only) and by row
-	col_start:  []int,
-	col_row:    []int,
-	col_val:    []f64,
-	row_start:  []int,
-	row_col:    []int,
-	row_val:    []f64,
-	b:          []f64,
-	lo, hi:     []f64, // by column, slacks included
-	cost:       []f64, // by column, slacks included (0)
+	col_start:      []int,
+	col_row:        []int,
+	col_val:        []f64,
+	row_start:      []int,
+	row_col:        []int,
+	row_val:        []f64,
+	b:              []f64,
+	lo, hi:         []f64, // by column, slacks included
+	cost:           []f64, // by column, slacks included (0)
 	// the simplex state
-	head:       []int, // by row: the basic column
-	pos:        []int, // by column: its row in the basis, or -1
-	at_hi:      []bool, // by column: a nonbasic column sits at hi
-	x:          []f64, // by column: current value
-	basis:      LP_Basis, // the basis, factored (see lp_basis.odin)
-	y:          []f64, // by row: duals, the cost of the basis times its inverse
-	d:          []f64, // by column: reduced costs
-	rho:        []f64, // scratch: row r of the basis inverse, by row
-	alpha:      []f64, // scratch: the pivot row, by column
-	w:          []f64, // scratch: the basis inverse times the entering column, by basis position
-	dse:        bool, // dual steepest-edge pricing (see lp_dual); lp_make turns it on
-	dse_w:      []f64, // by basis position: the weight of its row of the basis inverse (see lp_dual)
-	tau:        []f64, // scratch: the basis inverse times the pivot row of the basis inverse
-	delta:      []f64, // scratch: the basic values' change from the columns a ratio test flipped, by row
-	flips:      [dynamic]int, // scratch: the columns the ratio test flipped to their other bound
-	solve_out:  []f64, // scratch for lp_ftran and lp_btran
-	pivots:     int, // since the last refactor
-	farkas_row: int,
-	iterations: int, // total, for statistics
-	refactors:  int, // total, for statistics
-	bland:      int, // pivots made under Bland's rule (stalled), total, for statistics
-	breaks:     [dynamic]LP_Break, // scratch for the ratio test
-	perturb:    bool, // perturb the costs while solving (see lp_solve); lp_make turns it on
-	true_cost:  [dynamic]f64, // scratch for lp_solve
-	work:       int, // multiply-adds, roughly: the LP's deterministic time
+	head:           []int, // by row: the basic column
+	pos:            []int, // by column: its row in the basis, or -1
+	at_hi:          []bool, // by column: a nonbasic column sits at hi
+	x:              []f64, // by column: current value
+	basis:          LP_Basis, // the basis, factored (see lp_basis.odin)
+	y:              []f64, // by row: duals, the cost of the basis times its inverse
+	d:              []f64, // by column: reduced costs
+	rho:            []f64, // scratch: row r of the basis inverse, by row
+	alpha:          []f64, // scratch: the pivot row, by column
+	w:              []f64, // scratch: the basis inverse times the entering column, by basis position
+	dse:            bool, // dual steepest-edge pricing (see lp_dual); lp_make turns it on
+	dse_w:          []f64, // by basis position: the weight of its row of the basis inverse (see lp_dual)
+	tau:            []f64, // scratch: the basis inverse times the pivot row of the basis inverse
+	delta:          []f64, // scratch: the basic values' change from the columns a ratio test flipped, by row
+	flips:          [dynamic]int, // scratch: the columns the ratio test flipped to their other bound
+	solve_out:      []f64, // scratch for lp_ftran and lp_btran
+	pivots:         int, // since the last refactor
+	farkas_row:     int,
+	iterations:     int, // total, for statistics
+	refactors:      int, // total, for statistics
+	bland:          int, // pivots made under Bland's rule (stalled), total, for statistics
+	breaks:         [dynamic]LP_Break, // scratch for the ratio test
+	perturb:        bool, // perturb the costs while solving (see lp_solve); lp_make turns it on
+	true_cost:      [dynamic]f64, // scratch for lp_solve
+	work:           int, // multiply-adds, roughly: the LP's deterministic time
 	// interrupt, if set, is asked before each pivot whether to stop there
 	// (with .Iteration_Limit): the search's limits reach inside a long solve.
-	interrupt:  proc(data: rawptr) -> bool,
+	interrupt:      proc(data: rawptr) -> bool,
 	interrupt_data: rawptr,
 }
 
@@ -275,7 +275,13 @@ lp_make :: proc(
 // structural columns, is the same, but more rows now have a basic slack.
 // The new rows' b and slack bounds start at 0, like lp_make's.
 @(private)
-lp_add_rows :: proc(lp: ^LP, k: int, rows, cols: []int, vals: []f64, allocator := context.allocator) {
+lp_add_rows :: proc(
+	lp: ^LP,
+	k: int,
+	rows, cols: []int,
+	vals: []f64,
+	allocator := context.allocator,
+) {
 	context.allocator = allocator
 	if k == 0 {
 		return

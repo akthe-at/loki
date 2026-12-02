@@ -204,7 +204,7 @@ lp_refactor :: proc(lp: ^LP) -> bool {
 	}
 
 	touched := nnz + k
-	for _ in 0 ..< k { // one pivot per step
+	for _ in 0 ..< k { 	// one pivot per step
 		// Markowitz: the sparsest columns first, and in them the entry with
 		// the least (row count - 1) * (column count - 1) among those at least
 		// LP_PIVOT_THRESHOLD of the column's largest

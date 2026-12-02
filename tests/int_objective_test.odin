@@ -514,9 +514,19 @@ int_objective_lp_matches_brute_force :: proc(t: ^testing.T) {
 		objective: [4]int,
 	}
 	cases := []Case {
-		{rows = {{-2, 3, -3, -2}, {-1, -2, 2, 2}, {3, -2, 0, 3}}, k = {-4, -4, 3}, objective = {1, -1, 0, -2}},
 		{
-			rows = {{-1, -3, -2, 2}, {2, 3, -1, -2}, {-3, 1, -2, -1}, {2, 1, -2, -3}, {-3, -3, -2, -2}},
+			rows = {{-2, 3, -3, -2}, {-1, -2, 2, 2}, {3, -2, 0, 3}},
+			k = {-4, -4, 3},
+			objective = {1, -1, 0, -2},
+		},
+		{
+			rows = {
+				{-1, -3, -2, 2},
+				{2, 3, -1, -2},
+				{-3, 1, -2, -1},
+				{2, 1, -2, -3},
+				{-3, -3, -2, -2},
+			},
 			k = {-5, -3, -2, 0, -2},
 			objective = {-2, 0, 2, -1},
 		},
@@ -562,9 +572,24 @@ int_objective_lp_matches_brute_force :: proc(t: ^testing.T) {
 				linearization_level = level,
 				max_conflicts       = 100_000, // backstop
 			}
-			result, cost, solution := loki.model_minimize(&m, {vars = v[:], coefs = objective[:]}, context.allocator, &search)
+			result, cost, solution := loki.model_minimize(
+				&m,
+				{vars = v[:], coefs = objective[:]},
+				context.allocator,
+				&search,
+			)
 			defer delete(solution)
-			testing.expectf(t, result == .Sat && search.optimal && cost == best, "case %d, LP level %d: %v, cost %d, optimal %v; brute force: %d", ci, level, result, cost, search.optimal, best)
+			testing.expectf(
+				t,
+				result == .Sat && search.optimal && cost == best,
+				"case %d, LP level %d: %v, cost %d, optimal %v; brute force: %d",
+				ci,
+				level,
+				result,
+				cost,
+				search.optimal,
+				best,
+			)
 		}
 	}
 }
@@ -623,25 +648,43 @@ int_objective_lp_random_matches_brute_force :: proc(t: ^testing.T) {
 			}
 		}
 
-		m: loki.Model
-		defer loki.model_destroy(&m)
-		v: [4]loki.Int_Var
-		for j in 0 ..< n {
-			v[j] = loki.new_int_var(&m, 0, 5)
-		}
-		for &row, i in rows {
-			loki.add_int_linear(&m, v[:n], row[:n], .Le, k[i])
-		}
-		search := loki.Search {
-			linearization_level = 1,
-			no_lns              = true,
-			max_conflicts       = 100_000, // backstop
-		}
-		result, cost, solution := loki.model_minimize(&m, {vars = v[:n], coefs = objective[:n]}, context.allocator, &search)
-		defer delete(solution)
-		ok := result == .Sat && search.optimal && cost == best if found else result == .Unsat
-		if !testing.expectf(t, ok, "round %d: %v, cost %d, optimal %v; brute force: found %v, best %d", round, result, cost, search.optimal, found, best) {
-			return
+		for level in 1 ..= 2 {
+			m: loki.Model
+			defer loki.model_destroy(&m)
+			v: [4]loki.Int_Var
+			for j in 0 ..< n {
+				v[j] = loki.new_int_var(&m, 0, 5)
+			}
+			for &row, i in rows {
+				loki.add_int_linear(&m, v[:n], row[:n], .Le, k[i])
+			}
+			search := loki.Search {
+				linearization_level = level,
+				no_lns              = true,
+				max_conflicts       = 100_000, // backstop
+			}
+			result, cost, solution := loki.model_minimize(
+				&m,
+				{vars = v[:n], coefs = objective[:n]},
+				context.allocator,
+				&search,
+			)
+			defer delete(solution)
+			ok := result == .Sat && search.optimal && cost == best if found else result == .Unsat
+			if !testing.expectf(
+				t,
+				ok,
+				"round %d, LP level %d: %v, cost %d, optimal %v; brute force: found %v, best %d",
+				round,
+				level,
+				result,
+				cost,
+				search.optimal,
+				found,
+				best,
+			) {
+				return
+			}
 		}
 	}
 }

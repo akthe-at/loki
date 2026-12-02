@@ -440,7 +440,12 @@ search_time_limit_counts_the_setup :: proc(t: ^testing.T) {
 	testing.expect_value(t, result, loki.Result.Unknown)
 	testing.expect_value(t, search.conflicts, 0)
 	// only the solver's first look at the goal's constraint: no search
-	testing.expectf(t, search.deterministic_time < 1e-6, "searched for %v", search.deterministic_time)
+	testing.expectf(
+		t,
+		search.deterministic_time < 1e-6,
+		"searched for %v",
+		search.deterministic_time,
+	)
 }
 
 // A limit while lowering the second goal: the first goal is done and stays

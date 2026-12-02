@@ -219,7 +219,13 @@ search_lp_phase :: proc(t: ^testing.T) {
 		testing.expect_value(t, result, loki.Result.Sat)
 		testing.expect_value(t, cost, 0)
 		if testing.expect(t, len(seen.costs) > 0) {
-			testing.expectf(t, (seen.costs[0] == 0) == on, "lp_phase %v: first solution costs %d", on, seen.costs[0])
+			testing.expectf(
+				t,
+				(seen.costs[0] == 0) == on,
+				"lp_phase %v: first solution costs %d",
+				on,
+				seen.costs[0],
+			)
 		}
 		delete(seen.costs)
 		delete(solution)
@@ -246,7 +252,12 @@ search_full_guided_root :: proc(t: ^testing.T) {
 		lp_root       = .Full_Guided,
 		no_lns        = true,
 	}
-	result, cost, solution := loki.model_minimize(&m, {lits = {loki.lit_not(a)}, weights = {5}}, context.allocator, &search)
+	result, cost, solution := loki.model_minimize(
+		&m,
+		{lits = {loki.lit_not(a)}, weights = {5}},
+		context.allocator,
+		&search,
+	)
 	defer delete(solution)
 	testing.expect_value(t, result, loki.Result.Sat)
 	testing.expect_value(t, cost, 0)

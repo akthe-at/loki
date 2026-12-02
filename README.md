@@ -33,6 +33,7 @@ what's in it, roughly in the order I built it:
 - search limits: a conflict budget, a time limit, a deterministic-time budget, and a stop flag. Hit one and you get `Unknown` back instead of waiting forever, and the solver's still good to use after. Deterministic time counts work instead of reading the clock (CP-SAT does the same), so a run with that budget does the exact same search every time, on any machine
 - integer variables: `new_int_var(&m, 0, 100)`, or a list of values with holes in it, and `add_int_linear` for things like `3x + 2y - z <= 12`. The solver keeps a lower and upper bound per integer and tightens them directly, explaining each step so it can still learn from conflicts (lazy clause generation). The yes/no literals like `[x >= 5]` only get made when something needs one, so `0..1_000_000_000_000` costs the same as `0..1`. Objectives can mix integers and Booleans now too
 - an LP relaxation, CP-SAT style: a dual simplex runs inside the search and bounds the objective, and since floating point can't be trusted, every conclusion it draws is redone exactly in integers (its multipliers add up the model's own constraints) before the solver learns from it. Knapsack-ish problems that took minutes take milliseconds. The LP also gets the at-most-one groups it finds in your clauses (and at level 2 the clauses themselves), added only when its solution breaks them
+  At level 2 the root also tries CG and MIR cuts from integer combinations of LP rows.
 - tests: unit tests for the internals, plus whole solves against the benchmark files
 
 ### how fast?
@@ -227,7 +228,7 @@ scripts/bench.sh                  # run them all and check every answer
 - [x] at-most-one groups found in the clauses, and clauses in the LP (as lazy rows), so it bounds problems written as clauses
 - [ ] the LP's solution as a search strategy for Booleans too
 - [x] a faster LP: bound flipping, cost perturbation, a sparse LU of its basis, dual steepest-edge pricing, and values updated after each pivot
-- [ ] cutting planes, so the LP bounds more
+- [x] root CG and MIR cuts at linearization level 2
 - [ ] a C API, so it can be used from other languages
 
 I've got a couple real-world use cases for this at work and in personal projects that I want an alternative to CP-SAT to use with.
