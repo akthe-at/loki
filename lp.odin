@@ -43,6 +43,12 @@ LP_STALL :: 30
 @(private)
 LP_REFACTOR :: 64
 
+// LP_DSE_MIN is the smallest a dual steepest-edge weight may get: the
+// updates are approximate, and a weight near 0 would make its row look far
+// more out of bounds than it is.
+@(private)
+LP_DSE_MIN :: 1e-6
+
 // LP_Status is how a call to lp_solve ended.
 @(private)
 LP_Status :: enum {
@@ -78,6 +84,9 @@ LP :: struct {
 	rho:        []f64, // scratch: row r of the basis inverse, by row
 	alpha:      []f64, // scratch: the pivot row, by column
 	w:          []f64, // scratch: the basis inverse times the entering column, by basis position
+	dse:        bool, // dual steepest-edge pricing (see lp_dual); lp_make turns it on
+	dse_w:      []f64, // by basis position: the weight of its row of the basis inverse (see lp_dual)
+	tau:        []f64, // scratch: the basis inverse times the pivot row of the basis inverse
 	solve_out:  []f64, // scratch for lp_ftran and lp_btran
 	pivots:     int, // since the last refactor
 	farkas_row: int,
@@ -243,6 +252,9 @@ lp_make :: proc(
 	lp.rho = make([]f64, m)
 	lp.alpha = make([]f64, total)
 	lp.w = make([]f64, m)
+	lp.dse_w = make([]f64, m)
+	lp.tau = make([]f64, m)
+	lp.dse = true
 	lp.breaks = make([dynamic]LP_Break)
 	lp.true_cost = make([dynamic]f64)
 	lp.perturb = true
@@ -339,10 +351,16 @@ lp_add_rows :: proc(lp: ^LP, k: int, rows, cols: []int, vals: []f64, allocator :
 	grow(&lp.rho, m2)
 	grow(&lp.alpha, total)
 	grow(&lp.w, m2)
+	grow(&lp.dse_w, m2)
+	grow(&lp.tau, m2)
 	grow(&lp.solve_out, m2)
 	for i in m ..< m2 {
 		lp.head[i] = n + i
 		lp.pos[n + i] = i
+		// The new rows of the basis inverse are at least the unit vectors,
+		// and the old rows don't change: 1 is a reference weight, as for a
+		// slack basis.
+		lp.dse_w[i] = 1
 	}
 	lp.m = m2
 	// The new rows' slacks are basic, so K is the same, but the rows in T
@@ -376,6 +394,8 @@ lp_destroy :: proc(lp: ^LP, allocator := context.allocator) {
 	delete(lp.rho)
 	delete(lp.alpha)
 	delete(lp.w)
+	delete(lp.dse_w)
+	delete(lp.tau)
 	delete(lp.breaks)
 	delete(lp.true_cost)
 }
@@ -389,6 +409,7 @@ lp_reset_basis :: proc(lp: ^LP) {
 	for i in 0 ..< lp.m {
 		lp.head[i] = lp.n + i
 		lp.pos[lp.n + i] = i
+		lp.dse_w[i] = 1 // the basis inverse is the identity: every row has norm 1
 	}
 	ok := lp_refactor(lp) // k = 0: nothing to factor
 	assert(ok)
@@ -545,9 +566,13 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 		}
 		bland := stalled > LP_STALL
 
-		// leaving row: the basic value furthest outside its bounds (under
-		// Bland's rule, the outside one with the smallest column index)
-		r, worst := -1, LP_TOL
+		// leaving row: under dual steepest-edge pricing (lp.dse, Forrest and
+		// Goldfarb's, as in Glop), the basic value furthest outside its
+		// bounds relative to the norm of its row of the basis inverse, which
+		// measures how far the dual moves along that edge: out^2 / dse_w[i].
+		// Without it, the basic value furthest outside its bounds. Under
+		// Bland's rule, the outside one with the smallest column index.
+		r, worst := -1, 0.0
 		for i in 0 ..< m {
 			c := lp.head[i]
 			v := lp.x[c]
@@ -555,9 +580,10 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 			if out <= LP_TOL {
 				continue
 			}
-			better := (r < 0 || c < lp.head[r]) if bland else out > worst
+			score := out * out / lp.dse_w[i] if lp.dse else out
+			better := (r < 0 || c < lp.head[r]) if bland else score > worst
 			if better {
-				r, worst = i, out
+				r, worst = i, score
 			}
 		}
 		if r < 0 {
@@ -691,6 +717,9 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 			}
 			continue
 		}
+		if lp.dse {
+			lp_dse_update(lp, r)
+		}
 		lp_eta_push(lp, r, lp.w[:m])
 		lp.pos[leaving] = -1
 		lp.at_hi[leaving] = !increase // it leaves at the bound it was pushed to
@@ -700,6 +729,38 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 		lp.iterations += 1
 		lp.bland += 1 if bland else 0
 	}
+}
+
+// lp_dse_update updates the dual steepest-edge weights for the pivot about
+// to be made on row r, with lp.rho row r of the basis inverse and lp.w the
+// entering column through it (Forrest and Goldfarb's update for the dual).
+// After the pivot, row r of the inverse is rho / w[r], and each other row i
+// loses w[i] / w[r] times rho, so its squared norm becomes
+//
+//     dse_w[i] - 2 (w[i] / w[r]) tau[i] + (w[i] / w[r])^2 |rho|^2,
+//
+// where tau = the basis inverse times rho holds the dot products of rho with
+// every row of the inverse: one more solve per pivot. |rho|^2 is exact; the
+// other weights carry the error of each update (and start from 1 for a slack
+// row that may not be one), so they are kept above LP_DSE_MIN.
+@(private)
+lp_dse_update :: proc(lp: ^LP, r: int) {
+	m := lp.m
+	rho := lp.rho[:m]
+	norm := lp_dot(rho, rho)
+	copy(lp.tau[:m], rho)
+	lp_ftran(lp, lp.tau[:m]) // with the basis before the pivot
+	piv := lp.w[r]
+	for i in 0 ..< m {
+		a := lp.w[i]
+		if a == 0 || i == r {
+			continue
+		}
+		ratio := a / piv
+		lp.dse_w[i] = max(lp.dse_w[i] + ratio * (ratio * norm - 2 * lp.tau[i]), LP_DSE_MIN)
+	}
+	lp.dse_w[r] = max(norm / (piv * piv), LP_DSE_MIN)
+	lp.work += m + LP_SPARSE_WORK * m // the norm, and the update
 }
 
 // lp_dual_objective is the objective's value at the current values, basic

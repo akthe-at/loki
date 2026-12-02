@@ -1194,6 +1194,128 @@ lp_without_costs_goes_low :: proc(t: ^testing.T) {
 	}
 }
 
+// Dual steepest-edge weights, from the slack basis of an LP that gains no
+// rows, are the squared norms of the rows of the basis inverse, exactly but
+// for rounding: on the roster LP (about 110 pivots), after every stretch of
+// 25 pivots, across refactors, each weight against row i of the inverse
+// from a fresh solve; and on random small LPs, with pivots other than 1, and
+// a row added after (lp_add_rows).
+@(test)
+lp_dse_weights_are_the_row_norms :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second) // it takes well under 1 s
+	lp := roster_lp(10, 30, 3, 10, 99)
+	defer lp_destroy(&lp)
+	built := lp.refactors // lp_make factors the slack basis once
+	row := make([]f64, lp.m)
+	defer delete(row)
+	checked := 0
+	for stretch in 0 ..< 8 {
+		status := lp_solve(&lp, 25 * (stretch + 1) - lp.iterations)
+		for i in 0 ..< lp.m {
+			slice.zero(row)
+			row[i] = 1
+			lp_btran(&lp, row)
+			exact := lp_dot(row, row)
+			if !testing.expectf(t, abs(lp.dse_w[i] - exact) <= 1e-6 * max(1, exact), "after %d pivots, row %d: weight %v, norm %v", lp.iterations, i, lp.dse_w[i], exact) {
+				return
+			}
+			checked += 1
+		}
+		if status != .Iteration_Limit {
+			break
+		}
+	}
+	testing.expectf(t, lp.iterations > LP_REFACTOR && lp.refactors > built, "%d pivots, %d refactors after %d: too few to test the updates across one", lp.iterations, lp.refactors, built)
+
+	// Random LPs, whose pivots aren't 1, stopped after a few pivots; then a
+	// random row added: the old rows of the inverse keep their norms, and a
+	// new row starts at the reference weight 1.
+	rand.reset(11)
+	for round in 0 ..< 500 {
+		p := random_small_lp()
+		small := lp_of(p)
+		defer lp_destroy(&small)
+		lp_solve(&small, 1 + rand.int_max(4))
+		k := 1 if p.n == 1 else 2 // terms in the new row: columns 0 and n - 1
+		rows := []int{0, 0}
+		cols := []int{0, p.n - 1}
+		vals := []f64{f64(1 + rand.int_max(3)), -1}
+		lp_add_rows(&small, 1, rows[:k], cols[:k], vals[:k])
+		small_row: [6]f64
+		for i in 0 ..< small.m {
+			slice.zero(small_row[:small.m])
+			small_row[i] = 1
+			lp_btran(&small, small_row[:small.m])
+			exact := lp_dot(small_row[:small.m], small_row[:small.m])
+			want := 1.0 if i == small.m - 1 else exact
+			if !testing.expectf(t, abs(small.dse_w[i] - want) <= 1e-6 * max(1, exact), "round %d, row %d of %d: weight %v, want %v", round, i, small.m, small.dse_w[i], want) {
+				return
+			}
+		}
+	}
+}
+
+// Dual steepest-edge pricing takes fewer pivots than the most infeasible
+// row: on the root LP of a 300-node independent set (its at-most-one rows
+// added as they're broken), about 600 against 880, to the same optimum.
+@(test)
+lp_dse_takes_fewer_pivots :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second) // it takes about 1 s
+	pivots: [2]int
+	value: [2]f64
+	for dse, run in ([2]bool{false, true}) {
+		m: Model
+		defer model_destroy(&m)
+		N :: 300
+		x: [N]Literal
+		for &l in x {
+			l = new_bool_var(&m)
+		}
+		state: u64 = 12345
+		for _ in 0 ..< 3 * N {
+			state = state * 6364136223846793005 + 1442695040888963407
+			a := int((state >> 33) % N)
+			state = state * 6364136223846793005 + 1442695040888963407
+			b := int((state >> 33) % N)
+			if a != b {
+				add_clause(&m, lit_not(x[a]), lit_not(x[b]))
+			}
+		}
+		w: [N]int
+		for &v in w {
+			v = -1
+		}
+		gb := goal_bound_make(&m, {lits = x[:], weights = w[:]})
+		s := solver_make(&m.formula)
+		defer solver_destroy(&s)
+		s.lp_objective = i32(gb.slack)
+		lp_init(&s)
+		s.lp_ready = true
+		lp := &s.lp
+		lp.dse = dse
+		for col in 0 ..< len(s.lp_cols) {
+			lo, hi := lp_col_bounds(&s, col)
+			lp.lo[col], lp.hi[col] = f64(lo), f64(hi)
+		}
+		lp.cost[s.lp_col_of_int[gb.slack]] = 1
+		for _, i in s.lp_rows {
+			lp_set_row(&s, i)
+		}
+		for {
+			status := lp_solve(lp, 20_000)
+			if !testing.expectf(t, status == .Optimal, "dse %v: %v", dse, status) {
+				return
+			}
+			if !lp_add_violated(&s) {
+				break
+			}
+		}
+		pivots[run], value[run] = lp.iterations, lp_objective(lp)
+	}
+	testing.expectf(t, abs(value[0] - value[1]) < 1e-6, "optima %v and %v", value[0], value[1])
+	testing.expectf(t, pivots[1] < pivots[0] * 3 / 4, "%d pivots with dual steepest edge, %d without", pivots[1], pivots[0])
+}
+
 // The factored basis solves with B and B^T, after any number of eta
 // updates: random sparse LPs, random bases of slack and structural columns,
 // then pivots. Every basis column solves to its unit vector (lp_ftran), and
@@ -1348,17 +1470,17 @@ lp_phase_guides_booleans :: proc(t: ^testing.T) {
 	}
 }
 
-// The root policies, on the root LP of a 1,000-node independent set (2,000
-// or so at-most-one rows, about 2,900 pivots to its optimum):
+// The root policies, on the root LP of a 2,000-node independent set (4,000
+// or so at-most-one rows, about 2,400 pivots and 1.4 units to its optimum):
 // .Capped stops at LP_ROOT_ITERATIONS; .Full loads every waiting row and runs
 // past the cap to the optimum within LP_ROOT_WORK; near the end of its
 // allowance it stops at the allowance; with it spent, level 0 gets what any
 // node gets. Under a deterministic budget the allowance is LP_ROOT_SHARE of
-// what's left, at most LP_ROOT_WORK: a 1-unit budget stops this root (about
-// 0.8 units) short, a 1,000-unit one doesn't.
+// what's left, at most LP_ROOT_WORK: a 1-unit budget stops this root short,
+// a 1,000-unit one doesn't.
 @(test)
 lp_root_policies :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second) // about 3 s
+	testing.set_fail_timeout(t, 30 * time.Second) // about 8 s
 	root_work := LP_ROOT_WORK
 	allowance := int(root_work / LP_WORK_SECONDS)
 	Case :: enum {
@@ -1372,7 +1494,7 @@ lp_root_policies :: proc(t: ^testing.T) {
 	for c in Case {
 		m: Model
 		defer model_destroy(&m)
-		N :: 1000
+		N :: 2000
 		x: [N]Literal
 		for &l in x {
 			l = new_bool_var(&m)
