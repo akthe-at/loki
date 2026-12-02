@@ -365,3 +365,41 @@ limits_stop_a_pass_of_few_literals :: proc(t: ^testing.T) {
 	testing.expectf(t, d2 > 0.0005, "the pass took only %v", d2)
 }
 
+// One long LP solve: 300 sums over 0..10 that the lower bounds break, about
+// 300 pivots of 300 x 300 at the root. The limits reach inside the simplex,
+// so a small budget stops it within a pivot or two.
+@(test)
+limits_stop_a_long_lp_solve :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	N :: 300
+	x: [N]loki.Int_Var
+	for &v in x {
+		v = loki.new_int_var(&m, 0, 10)
+	}
+	for i in 0 ..< N {
+		vars: [10]loki.Int_Var
+		for j in 0 ..< 10 {
+			vars[j] = x[(i * 7 + j * 31) % N]
+		}
+		loki.add_int_linear(&m, vars[:], nil, .Ge, 30)
+	}
+
+	s := loki.solver_make(&m.formula)
+	defer loki.solver_destroy(&s)
+	s.linearization_level = 1
+	s.max_deterministic_time = 0.00002
+	testing.expect_value(t, loki.solve(&s), loki.Result.Unknown)
+	d := loki.deterministic_time(&s)
+	testing.expectf(t, d < 0.0001, "stopped at %v", d)
+
+	// unstopped, the first LP solve alone is far more work than that
+	s2 := loki.solver_make(&m.formula)
+	defer loki.solver_destroy(&s2)
+	s2.linearization_level = 1
+	s2.max_conflicts = 1
+	loki.solve(&s2)
+	d2 := loki.deterministic_time(&s2)
+	testing.expectf(t, d2 > 0.0005, "the solve took only %v", d2)
+}

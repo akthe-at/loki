@@ -1,5 +1,7 @@
 package loki
 
+import "core:math/bits"
+
 // A linear program, solved with the bounded dual simplex method in floating
 // point: minimize the sum of cost[j] * x[j] subject to
 //
@@ -36,8 +38,8 @@ LP_PIVOT_TOL :: 1e-9
 @(private)
 LP_STALL :: 30
 
-// LP_REFACTOR is how many pivots the basis inverse takes before it's
-// computed again from scratch, so rounding errors don't pile up.
+// LP_REFACTOR is how many pivots the basis takes as eta updates before it's
+// factored again from scratch, so they don't pile up (see lp_basis.odin).
 @(private)
 LP_REFACTOR :: 64
 
@@ -70,15 +72,87 @@ LP :: struct {
 	pos:        []int, // by column: its row in the basis, or -1
 	at_hi:      []bool, // by column: a nonbasic column sits at hi
 	x:          []f64, // by column: current value
-	binv:       []f64, // basis inverse, m x m, row-major
-	y:          []f64, // by row: duals, cost of the basis times binv
+	basis:      LP_Basis, // the basis, factored (see lp_basis.odin)
+	y:          []f64, // by row: duals, the cost of the basis times its inverse
 	d:          []f64, // by column: reduced costs
-	rho:        []f64, // scratch: a row of binv
+	rho:        []f64, // scratch: row r of the basis inverse, by row
 	alpha:      []f64, // scratch: the pivot row, by column
-	w:          []f64, // scratch: binv times the entering column
+	w:          []f64, // scratch: the basis inverse times the entering column, by basis position
+	solve_out:  []f64, // scratch for lp_ftran and lp_btran
 	pivots:     int, // since the last refactor
 	farkas_row: int,
 	iterations: int, // total, for statistics
+	refactors:  int, // total, for statistics
+	bland:      int, // pivots made under Bland's rule (stalled), total, for statistics
+	breaks:     [dynamic]LP_Break, // scratch for the ratio test
+	perturb:    bool, // perturb the costs while solving (see lp_solve); lp_make turns it on
+	true_cost:  [dynamic]f64, // scratch for lp_solve
+	work:       int, // multiply-adds, roughly: the LP's deterministic time
+	// interrupt, if set, is asked before each pivot whether to stop there
+	// (with .Iteration_Limit): the search's limits reach inside a long solve.
+	interrupt:  proc(data: rawptr) -> bool,
+	interrupt_data: rawptr,
+}
+
+// LP_Break is a breakpoint of the ratio test: column col, the dual step
+// ratio at which its reduced cost reaches 0, and |alpha| there.
+@(private)
+LP_Break :: struct {
+	col:   int,
+	ratio: f64,
+	alpha: f64,
+}
+
+// lp_dot is the dot product of a and b (the same length), with four sums
+// so the additions don't wait on each other.
+@(private)
+lp_dot :: proc(a, b: []f64) -> f64 #no_bounds_check {
+	s0, s1, s2, s3: f64
+	n := len(a)
+	i := 0
+	for ; i + 4 <= n; i += 4 {
+		s0 += a[i] * b[i]
+		s1 += a[i + 1] * b[i + 1]
+		s2 += a[i + 2] * b[i + 2]
+		s3 += a[i + 3] * b[i + 3]
+	}
+	for ; i < n; i += 1 {
+		s0 += a[i] * b[i]
+	}
+	return (s0 + s1) + (s2 + s3)
+}
+
+// lp_axpy adds f times x to y (the same length).
+@(private)
+lp_axpy :: proc(y: []f64, f: f64, x: []f64) #no_bounds_check {
+	for i in 0 ..< len(y) {
+		y[i] += f * x[i]
+	}
+}
+
+// lp_break_sift restores the min-heap order (by ratio, then column) below
+// heap[i].
+@(private)
+lp_break_sift :: proc(heap: []LP_Break, i: int) {
+	less :: proc(a, b: LP_Break) -> bool {
+		return a.ratio < b.ratio || a.ratio == b.ratio && a.col < b.col
+	}
+	i := i
+	for {
+		least := i
+		l, r := 2 * i + 1, 2 * i + 2
+		if l < len(heap) && less(heap[l], heap[least]) {
+			least = l
+		}
+		if r < len(heap) && less(heap[r], heap[least]) {
+			least = r
+		}
+		if least == i {
+			return
+		}
+		heap[i], heap[least] = heap[least], heap[i]
+		i = least
+	}
 }
 
 // lp_make builds an LP with m rows and n structural columns from the
@@ -135,14 +209,147 @@ lp_make :: proc(
 	lp.pos = make([]int, total)
 	lp.at_hi = make([]bool, total)
 	lp.x = make([]f64, total)
-	lp.binv = make([]f64, m * m)
 	lp.y = make([]f64, m)
+	lp.solve_out = make([]f64, m)
+	lp.basis = LP_Basis {
+		head      = make([dynamic]int),
+		row_pos   = make([dynamic]int),
+		slack_of  = make([dynamic]int),
+		structs   = make([dynamic]int),
+		piv_row   = make([dynamic]int),
+		piv_col   = make([dynamic]int),
+		piv_val   = make([dynamic]f64),
+		l_start   = make([dynamic]int),
+		l_idx     = make([dynamic]int),
+		l_val     = make([dynamic]f64),
+		u_start   = make([dynamic]int),
+		u_idx     = make([dynamic]int),
+		u_val     = make([dynamic]f64),
+		act_rows  = make([dynamic][dynamic]LU_Entry),
+		act_cols  = make([dynamic][dynamic]int),
+		col_count = make([dynamic]int),
+		row_done  = make([dynamic]bool),
+		col_done  = make([dynamic]bool),
+		slot      = make([dynamic]int),
+		eta_r     = make([dynamic]int),
+		eta_piv   = make([dynamic]f64),
+		eta_start = make([dynamic]int),
+		eta_idx   = make([dynamic]int),
+		eta_val   = make([dynamic]f64),
+		scratch   = make([dynamic]f64),
+		scratch2  = make([dynamic]f64),
+	}
 	lp.d = make([]f64, total)
 	lp.rho = make([]f64, m)
 	lp.alpha = make([]f64, total)
 	lp.w = make([]f64, m)
+	lp.breaks = make([dynamic]LP_Break)
+	lp.true_cost = make([dynamic]f64)
+	lp.perturb = true
 	lp_reset_basis(&lp)
 	return lp
+}
+
+// lp_add_rows adds k rows, given like lp_make's (rows[t] from 0 to k - 1
+// for the new rows), and keeps the basis: each new row's slack becomes basic.
+// The duals of the new rows are 0, so a dual feasible basis stays dual
+// feasible, and the next lp_solve goes on from it (CP-SAT adds its lazy
+// constraints this way). The basis is factored again: K, the block of its
+// structural columns, is the same, but more rows now have a basic slack.
+// The new rows' b and slack bounds start at 0, like lp_make's.
+@(private)
+lp_add_rows :: proc(lp: ^LP, k: int, rows, cols: []int, vals: []f64, allocator := context.allocator) {
+	context.allocator = allocator
+	if k == 0 {
+		return
+	}
+	m, n := lp.m, lp.n
+	m2 := m + k
+	nnz := len(lp.row_col) + len(vals)
+
+	// rows by row: the old ones, then the new ones in order
+	row_start := make([]int, m2 + 1)
+	row_col := make([]int, nnz)
+	row_val := make([]f64, nnz)
+	copy(row_start, lp.row_start)
+	copy(row_col, lp.row_col)
+	copy(row_val, lp.row_val)
+	for t in 0 ..< len(vals) {
+		row_start[m + rows[t] + 1] += 1
+	}
+	for i in m ..< m2 {
+		row_start[i + 1] += row_start[i]
+	}
+	fill := make([]int, k)
+	defer delete(fill)
+	for t in 0 ..< len(vals) {
+		r := rows[t]
+		q := row_start[m + r] + fill[r]
+		fill[r] += 1
+		row_col[q], row_val[q] = cols[t], vals[t]
+	}
+	// and by column, rebuilt from the rows
+	col_start := make([]int, n + 1)
+	col_row := make([]int, nnz)
+	col_val := make([]f64, nnz)
+	for q in 0 ..< nnz {
+		col_start[row_col[q] + 1] += 1
+	}
+	for j in 0 ..< n {
+		col_start[j + 1] += col_start[j]
+	}
+	cfill := make([]int, n)
+	defer delete(cfill)
+	for i in 0 ..< m2 {
+		for q in row_start[i] ..< row_start[i + 1] {
+			c := row_col[q]
+			p := col_start[c] + cfill[c]
+			cfill[c] += 1
+			col_row[p], col_val[p] = i, row_val[q]
+		}
+	}
+
+	lp.work += LP_SPARSE_WORK * nnz // the new rows, and the matrix rebuilt
+
+	grow :: proc(a: ^[]$T, size: int) {
+		b := make([]T, size)
+		copy(b, a^)
+		delete(a^)
+		a^ = b
+	}
+	delete(lp.row_start)
+	delete(lp.row_col)
+	delete(lp.row_val)
+	delete(lp.col_start)
+	delete(lp.col_row)
+	delete(lp.col_val)
+	lp.row_start, lp.row_col, lp.row_val = row_start, row_col, row_val
+	lp.col_start, lp.col_row, lp.col_val = col_start, col_row, col_val
+	total := n + m2
+	grow(&lp.b, m2)
+	grow(&lp.lo, total)
+	grow(&lp.hi, total)
+	grow(&lp.cost, total)
+	grow(&lp.head, m2)
+	grow(&lp.pos, total)
+	grow(&lp.at_hi, total)
+	grow(&lp.x, total)
+	grow(&lp.y, m2)
+	grow(&lp.d, total)
+	grow(&lp.rho, m2)
+	grow(&lp.alpha, total)
+	grow(&lp.w, m2)
+	grow(&lp.solve_out, m2)
+	for i in m ..< m2 {
+		lp.head[i] = n + i
+		lp.pos[n + i] = i
+	}
+	lp.m = m2
+	// The new rows' slacks are basic, so K is the same, but the rows in T
+	// grew: factor again (k^3, with k the structural columns, not m^3).
+	if !lp_refactor(lp) {
+		lp_reset_basis(lp)
+	}
 }
 
 @(private)
@@ -162,15 +369,18 @@ lp_destroy :: proc(lp: ^LP, allocator := context.allocator) {
 	delete(lp.pos)
 	delete(lp.at_hi)
 	delete(lp.x)
-	delete(lp.binv)
+	lp_basis_destroy(&lp.basis)
 	delete(lp.y)
+	delete(lp.solve_out)
 	delete(lp.d)
 	delete(lp.rho)
 	delete(lp.alpha)
 	delete(lp.w)
+	delete(lp.breaks)
+	delete(lp.true_cost)
 }
 
-// lp_reset_basis makes every slack basic: binv is the identity.
+// lp_reset_basis makes every slack basic: the basis is the identity.
 @(private)
 lp_reset_basis :: proc(lp: ^LP) {
 	for &p in lp.pos {
@@ -180,97 +390,24 @@ lp_reset_basis :: proc(lp: ^LP) {
 		lp.head[i] = lp.n + i
 		lp.pos[lp.n + i] = i
 	}
-	for &v in lp.binv {
-		v = 0
-	}
-	for i in 0 ..< lp.m {
-		lp.binv[i * lp.m + i] = 1
-	}
-	lp.pivots = 0
-}
-
-// lp_refactor computes binv again from the basis columns, by Gauss-Jordan
-// elimination with partial pivoting. It reports false if the basis is
-// singular (then the caller falls back to the all-slack basis).
-@(private)
-lp_refactor :: proc(lp: ^LP) -> bool {
-	m := lp.m
-	if m == 0 {
-		return true
-	}
-	bm := make([]f64, m * m) // the basis matrix, row-major
-	defer delete(bm)
-	for r in 0 ..< m {
-		c := lp.head[r]
-		if c >= lp.n {
-			bm[(c - lp.n) * m + r] = 1
-		} else {
-			for p in lp.col_start[c] ..< lp.col_start[c + 1] {
-				bm[lp.col_row[p] * m + r] = lp.col_val[p]
-			}
-		}
-	}
-	inv := lp.binv
-	for &v in inv {
-		v = 0
-	}
-	for i in 0 ..< m {
-		inv[i * m + i] = 1
-	}
-	for col in 0 ..< m {
-		piv, best := -1, 1e-11
-		for r in col ..< m {
-			if abs(bm[r * m + col]) > best {
-				piv, best = r, abs(bm[r * m + col])
-			}
-		}
-		if piv < 0 {
-			return false
-		}
-		if piv != col {
-			for k in 0 ..< m {
-				bm[piv * m + k], bm[col * m + k] = bm[col * m + k], bm[piv * m + k]
-				inv[piv * m + k], inv[col * m + k] = inv[col * m + k], inv[piv * m + k]
-			}
-		}
-		f := 1 / bm[col * m + col]
-		for k in 0 ..< m {
-			bm[col * m + k] *= f
-			inv[col * m + k] *= f
-		}
-		for r in 0 ..< m {
-			if r == col || bm[r * m + col] == 0 {
-				continue
-			}
-			g := bm[r * m + col]
-			for k in 0 ..< m {
-				bm[r * m + k] -= g * bm[col * m + k]
-				inv[r * m + k] -= g * inv[col * m + k]
-			}
-		}
-	}
-	// inv now inverts the basis with its columns in head order.
-	lp.pivots = 0
-	return true
+	ok := lp_refactor(lp) // k = 0: nothing to factor
+	assert(ok)
 }
 
 // lp_compute fills in the nonbasic values (at the bound each reduced cost
-// asks for), the duals, the reduced costs and the basic values, from binv.
+// asks for), the duals, the reduced costs and the basic values, with solves
+// against the factored basis.
 @(private)
 lp_compute :: proc(lp: ^LP) {
 	m, n := lp.m, lp.n
-	// duals: y = cost of the basis times binv
-	for i in 0 ..< m {
-		lp.y[i] = 0
-	}
+	// duals: y^T B = the basic columns' costs (none: y = 0)
+	any_cost := false
 	for r in 0 ..< m {
-		cb := lp.cost[lp.head[r]]
-		if cb == 0 {
-			continue
-		}
-		for i in 0 ..< m {
-			lp.y[i] += cb * lp.binv[r * m + i]
-		}
+		lp.y[r] = lp.cost[lp.head[r]]
+		any_cost ||= lp.y[r] != 0
+	}
+	if any_cost {
+		lp_btran(lp, lp.y[:m])
 	}
 	// reduced costs, and nonbasic columns to the bound that keeps them dual
 	// feasible: lo when d > 0, hi when d < 0. At d = 0 either works, and the
@@ -297,7 +434,7 @@ lp_compute :: proc(lp: ^LP) {
 		}
 		lp.x[j] = lp.hi[j] if lp.at_hi[j] else lp.lo[j]
 	}
-	// basic values: binv times (b - the nonbasic columns at their values)
+	// basic values: B x_B = b - the nonbasic columns at their values
 	rhs := lp.w
 	copy(rhs, lp.b)
 	for j in 0 ..< n + m {
@@ -312,19 +449,70 @@ lp_compute :: proc(lp: ^LP) {
 			}
 		}
 	}
+	lp_ftran(lp, rhs[:m])
 	for r in 0 ..< m {
-		v: f64
-		for i in 0 ..< m {
-			v += lp.binv[r * m + i] * rhs[i]
-		}
-		lp.x[lp.head[r]] = v
+		lp.x[lp.head[r]] = rhs[r]
 	}
 }
 
+// LP_PERTURB is the size of the cost perturbation, relative to 1 + |cost|.
+@(private)
+LP_PERTURB :: 1e-6
+
 // lp_solve runs the dual simplex from the current basis until the LP is
-// optimal, proven infeasible, or max_iterations pivots have been made.
+// optimal, proven infeasible, or max_iterations pivots have been made, in
+// all.
+//
+// With lp.perturb (the default) and some cost that isn't 0, it first solves
+// with every cost moved a
+// little, as Glop's perturb_costs_in_dual_simplex does. With most costs 0, as
+// in the solver's LPs (only the objective has a cost), every reduced cost is
+// 0, every ratio test ties, and the dual objective can't move: the simplex
+// stalls into Bland's rule, which crawls. The moves differ from column to
+// column, so the ties break. Each goes the way the column's bound asks
+// (up at lo, down at hi), which keeps the basis dual feasible, and its size
+// comes from a hash of the column, so every run is the same. At that optimum
+// the true costs go back and the dual simplex goes on from the same basis:
+// lp_compute moves each column whose reduced cost now asks for its other
+// bound, and a few more pivots fix what that broke. So the answer, its duals
+// and its Farkas row are the true LP's.
 @(private)
 lp_solve :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
+	total := lp.n + lp.m
+	has_cost := false
+	for c in lp.cost[:total] {
+		has_cost ||= c != 0
+	}
+	if !lp.perturb || !has_cost {
+		// With no costs at all there's nothing to optimize, only bounds to
+		// meet, and moved costs would make up an objective of their own.
+		return lp_dual(lp, max_iterations)
+	}
+	resize(&lp.true_cost, total)
+	copy(lp.true_cost[:], lp.cost)
+	for j in 0 ..< total {
+		// splitmix64 of j: a fixed number in [0, 1) for each column
+		z := u64(j) + 0x9e3779b97f4a7c15
+		z = (z ~ (z >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ~ (z >> 27)) * 0x94d049bb133111eb
+		z ~= z >> 31
+		u := f64(z >> 11) / f64(u64(1) << 53)
+		size := LP_PERTURB * (1 + abs(lp.cost[j])) * (1 + u)
+		lp.cost[j] += -size if lp.at_hi[j] else size
+	}
+	lp.work += LP_SPARSE_WORK * total
+	before := lp.iterations
+	status := lp_dual(lp, max_iterations)
+	copy(lp.cost, lp.true_cost[:])
+	if status != .Optimal {
+		return status // a Farkas row doesn't depend on the costs
+	}
+	return lp_dual(lp, max_iterations - (lp.iterations - before))
+}
+
+// lp_dual is lp_solve's dual simplex, with the costs as they are.
+@(private)
+lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 	m, n := lp.m, lp.n
 	stalled, last := 0, min(f64)
 	for it := 0;; it += 1 {
@@ -364,16 +552,18 @@ lp_solve :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 		if r < 0 {
 			return .Optimal
 		}
-		if it >= max_iterations {
+		if it >= max_iterations || lp.interrupt != nil && lp.interrupt(lp.interrupt_data) {
 			return .Iteration_Limit
 		}
 		leaving := lp.head[r]
 		increase := lp.x[leaving] < lp.lo[leaving] // it must go up to lo
 
-		// pivot row: alpha[j] = row r of binv times column j
+		// pivot row: alpha[j] = row r of the basis inverse times column j
 		for i in 0 ..< m {
-			lp.rho[i] = lp.binv[r * m + i]
+			lp.rho[i] = 0
 		}
+		lp.rho[r] = 1
+		lp_btran(lp, lp.rho[:m])
 		for &a in lp.alpha {
 			a = 0
 		}
@@ -389,8 +579,10 @@ lp_solve :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 		}
 
 		// ratio test: x[leaving] = beta - sum of alpha[j] * x[j], so it goes
-		// up when a column with alpha < 0 rises or one with alpha > 0 falls
-		q, best_ratio, best_alpha := -1, max(f64), 0.0
+		// up when a column with alpha < 0 rises or one with alpha > 0 falls.
+		// Each eligible column j is a breakpoint at |d[j]| / |alpha[j]|: past
+		// it, j's reduced cost changes sign.
+		clear(&lp.breaks)
 		for j in 0 ..< n + m {
 			if lp.pos[j] >= 0 || lp.hi[j] - lp.lo[j] <= 0 {
 				continue
@@ -401,15 +593,65 @@ lp_solve :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 			}
 			can_rise := !lp.at_hi[j]
 			ok := (a < 0) == can_rise if increase else (a > 0) == can_rise
-			if !ok {
-				continue
+			if ok {
+				append(&lp.breaks, LP_Break{j, abs(lp.d[j]) / abs(a), abs(a)})
 			}
-			ratio := abs(lp.d[j]) / abs(a)
-			// ties: the largest pivot, for accuracy; under Bland's rule the
-			// smallest index (j only grows, so the first one found)
-			tie := ratio <= best_ratio + 1e-12
-			if ratio < best_ratio - 1e-12 || (tie && !bland && abs(a) > best_alpha) {
-				q, best_ratio, best_alpha = j, ratio, abs(a)
+		}
+		q := -1
+		if bland {
+			// the smallest ratio, ties to the smallest index: can't cycle
+			best := max(f64)
+			for b in lp.breaks {
+				if b.ratio < best - 1e-12 {
+					q, best = b.col, b.ratio
+				}
+			}
+		} else if len(lp.breaks) > 0 {
+			// Bound flipping (Glop's long-step ratio test): passing a
+			// breakpoint moves column j to its other bound, which changes
+			// x[leaving] by |alpha[j]| times j's range. While that still
+			// leaves x[leaving] outside its bound, the dual objective keeps
+			// rising, so go on to the next breakpoint, and move the column
+			// passed to its other bound. (Past its breakpoint its reduced cost
+			// has the other sign, or is 0, so either bound keeps it dual
+			// feasible; lp_compute only moves a column whose reduced cost
+			// isn't 0, so a step of 0 needs the flip done here.)
+			// In ratio order, but only as far as needed, usually a few: a heap,
+			// not a sort, as Glop's ratio test does.
+			heap := lp.breaks[:]
+			for i := len(heap) / 2 - 1; i >= 0; i -= 1 {
+				lp_break_sift(heap, i)
+			}
+			lp.work += LP_SPARSE_WORK * len(heap)
+			pop :: proc(lp: ^LP, heap: ^[]LP_Break) -> LP_Break {
+				h := heap^
+				top := h[0]
+				h[0] = h[len(h) - 1]
+				heap^ = h[:len(h) - 1]
+				lp_break_sift(heap^, 0)
+				lp.work += LP_SPARSE_WORK * (1 + int(bits.log2(uint(len(h)))))
+				return top
+			}
+			gap := lp.lo[leaving] - lp.x[leaving] if increase else lp.x[leaving] - lp.hi[leaving]
+			b := pop(lp, &heap)
+			for len(heap) > 0 {
+				step := b.alpha * (lp.hi[b.col] - lp.lo[b.col])
+				if step >= gap {
+					break
+				}
+				gap -= step
+				lp.at_hi[b.col] = !lp.at_hi[b.col]
+				b = pop(lp, &heap)
+			}
+			// among the breakpoints at about the same ratio, the largest
+			// pivot, for accuracy
+			q = b.col
+			best_alpha := b.alpha
+			for len(heap) > 0 && heap[0].ratio <= b.ratio + 1e-12 {
+				tie := pop(lp, &heap)
+				if tie.alpha > best_alpha {
+					q, best_alpha = tie.col, tie.alpha
+				}
 			}
 		}
 		if q < 0 {
@@ -417,48 +659,35 @@ lp_solve :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 			return .Infeasible
 		}
 
-		// w = binv times the entering column, then the product-form update
+		// w = the basis inverse times the entering column, then the update
+		for i in 0 ..< m {
+			lp.w[i] = 0
+		}
 		if q >= n {
-			for i in 0 ..< m {
-				lp.w[i] = lp.binv[i * m + (q - n)]
-			}
+			lp.w[q - n] = 1
 		} else {
-			for i in 0 ..< m {
-				lp.w[i] = 0
-			}
 			for p in lp.col_start[q] ..< lp.col_start[q + 1] {
-				row, v := lp.col_row[p], lp.col_val[p]
-				for i in 0 ..< m {
-					lp.w[i] += lp.binv[i * m + row] * v
-				}
+				lp.w[lp.col_row[p]] = lp.col_val[p]
 			}
 		}
+		lp_ftran(lp, lp.w[:m])
+		lp.work += LP_SPARSE_WORK * (2 * len(lp.col_row) + n + m) // pivot row and ratio test
 		piv := lp.w[r]
 		if abs(piv) < LP_PIVOT_TOL {
-			// the inverse has drifted: start again from a fresh one
+			// the factors have drifted: start again from fresh ones
 			if !lp_refactor(lp) {
 				lp_reset_basis(lp)
 			}
 			continue
 		}
-		for k in 0 ..< m {
-			lp.binv[r * m + k] /= piv
-		}
-		for i in 0 ..< m {
-			if i == r || lp.w[i] == 0 {
-				continue
-			}
-			f := lp.w[i]
-			for k in 0 ..< m {
-				lp.binv[i * m + k] -= f * lp.binv[r * m + k]
-			}
-		}
+		lp_eta_push(lp, r, lp.w[:m])
 		lp.pos[leaving] = -1
 		lp.at_hi[leaving] = !increase // it leaves at the bound it was pushed to
 		lp.head[r] = q
 		lp.pos[q] = r
 		lp.pivots += 1
 		lp.iterations += 1
+		lp.bland += 1 if bland else 0
 	}
 }
 

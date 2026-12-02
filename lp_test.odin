@@ -4,6 +4,7 @@ package loki
 import "core:math/rand"
 import "core:slice"
 import "core:testing"
+import "core:time"
 
 // Small_LP is a random LP kept as plain numbers: rows a[i] . x <= b[i].
 @(private = "file")
@@ -201,7 +202,8 @@ farkas_proves :: proc(p: Small_LP, mu: []f64) -> bool {
 	return least > bound + 1e-9
 }
 
-// The dual simplex against brute force on 3,000 random LPs: the same status
+// The dual simplex against brute force on 3,000 random LPs, half with the
+// costs perturbed while solving and half without: the same status
 // and optimum; at an optimum, the duals (as the propagator clips them) prove
 // the optimum is a lower bound; when infeasible, the Farkas row (with one of
 // its signs, negatives dropped) proves it. A second solve after tightening a
@@ -213,6 +215,7 @@ lp_dual_simplex_matches_brute_force :: proc(t: ^testing.T) {
 		p := random_small_lp()
 		lp := lp_of(p)
 		defer lp_destroy(&lp)
+		lp.perturb = round % 2 == 0 // both ways
 
 		for pass in 0 ..< 2 {
 			if pass == 1 {
@@ -823,6 +826,23 @@ lp_clause_rows :: proc(t: ^testing.T) {
 	testing.expect(t, cols[0] != cols[1] && cols[0] != cols[2] && cols[1] != cols[2])
 }
 
+// The LU pivots on rows: a basis with 0 where the first pivot would go,
+// [[0, 1], [1, 0]], factors, and solves.
+@(test)
+lp_basis_needs_row_swaps :: proc(t: ^testing.T) {
+	// two rows, two columns: column 0 on row 1, column 1 on row 0
+	lp := lp_make(2, 2, {1, 0}, {0, 1}, {1, 1})
+	defer lp_destroy(&lp)
+	lp.head[0], lp.head[1] = 0, 1
+	lp.pos[0], lp.pos[1], lp.pos[2], lp.pos[3] = 0, 1, -1, -1
+	if !testing.expect(t, lp_refactor(&lp)) {
+		return
+	}
+	v := []f64{3, 5} // B z = v: z[0] (column 0, on row 1) = 5, z[1] = 3
+	lp_ftran(&lp, v)
+	testing.expect(t, abs(v[0] - 5) < 1e-12 && abs(v[1] - 3) < 1e-12)
+}
+
 // find_cliques covers every binary clause, and each group it returns is
 // pairwise excluded: random graphs, checked against their clauses.
 @(test)
@@ -878,5 +898,238 @@ find_cliques_covers_every_pair :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+// Bound flipping: one row over 100 0/1 columns, sum >= 50, minimize the
+// sum. The plain ratio test brings the columns in one pivot at a time; with
+// bound flipping, the 49 passed on the way flip to 1 and one pivot does it.
+@(test)
+lp_bound_flipping_takes_one_pivot :: proc(t: ^testing.T) {
+	N :: 100
+	rows := make([]int, N)
+	cols := make([]int, N)
+	vals := make([]f64, N)
+	defer delete(rows)
+	defer delete(cols)
+	defer delete(vals)
+	for j in 0 ..< N {
+		rows[j], cols[j], vals[j] = 0, j, -1 // -sum <= -50
+	}
+	for perturb in ([2]bool{false, true}) {
+		lp := lp_make(1, N, rows, cols, vals)
+		defer lp_destroy(&lp)
+		lp.perturb = perturb
+		for j in 0 ..< N {
+			lp.lo[j], lp.hi[j], lp.cost[j] = 0, 1, 1
+		}
+		lp.b[0] = -50
+		lp.hi[N] = 50 // the slack: -50 minus the row's smallest value, -100
+		testing.expect_value(t, lp_solve(&lp, 1000), LP_Status.Optimal)
+		testing.expect(t, abs(lp_objective(&lp) - 50) < 1e-6)
+		testing.expectf(t, lp.iterations <= 2, "perturb %v: %d pivots", perturb, lp.iterations)
+	}
+}
+
+// The solver's LPs are degenerate (one cost, on the objective), and
+// perturbing the costs while solving is what keeps the simplex from stalling
+// into Bland's rule, which crawls: on the root LP of a 300-node independent
+// set (its at-most-one rows added as they're broken), no pivot stalls with
+// it, and about 140 do without, both to the same optimum. And however long a solve runs, the basis is factored again
+// every LP_REFACTOR pivots: the eta file never gets longer than that.
+@(test)
+lp_perturbation_and_refactors :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second) // it takes about 1 s
+	bland: [2]int
+	value: [2]f64
+	for perturb, run in ([2]bool{false, true}) {
+		m: Model
+		defer model_destroy(&m)
+		N :: 300
+		x: [N]Literal
+		for &l in x {
+			l = new_bool_var(&m)
+		}
+		state: u64 = 12345
+		for _ in 0 ..< 3 * N {
+			state = state * 6364136223846793005 + 1442695040888963407
+			a := int((state >> 33) % N)
+			state = state * 6364136223846793005 + 1442695040888963407
+			b := int((state >> 33) % N)
+			if a != b {
+				add_clause(&m, lit_not(x[a]), lit_not(x[b]))
+			}
+		}
+		w: [N]int
+		for &v in w {
+			v = -1
+		}
+		gb := goal_bound_make(&m, {lits = x[:], weights = w[:]})
+		s := solver_make(&m.formula)
+		defer solver_destroy(&s)
+		s.lp_objective = i32(gb.slack)
+		lp_init(&s)
+		s.lp_ready = true
+		if !perturb {
+			s.lp.perturb = false // on by default
+		}
+		lp := &s.lp
+		for col in 0 ..< len(s.lp_cols) {
+			lo, hi := lp_col_bounds(&s, col)
+			lp.lo[col], lp.hi[col] = f64(lo), f64(hi)
+		}
+		lp.cost[s.lp_col_of_int[gb.slack]] = 1
+		for _, i in s.lp_rows {
+			lp_set_row(&s, i)
+		}
+		lp.interrupt = proc(data: rawptr) -> bool {
+			lp := (^LP)(data)
+			return len(lp.basis.eta_r) > LP_REFACTOR // checked before every pivot
+		}
+		lp.interrupt_data = lp
+		for {
+			status := lp_solve(lp, 20_000) // about 1,000 are needed
+			if !testing.expectf(t, status == .Optimal, "perturb %v: %v with %d etas", perturb, status, len(lp.basis.eta_r)) {
+				return
+			}
+			if !lp_add_violated(&s) {
+				break
+			}
+		}
+		bland[run], value[run] = lp.bland, lp_objective(lp)
+	}
+	testing.expect(t, abs(value[0] - value[1]) < 1e-6)
+	testing.expectf(t, bland[0] > 0, "unperturbed, no pivot stalled: the test needs a degenerate LP")
+	testing.expectf(t, bland[1] == 0, "perturbed, %d pivots stalled into Bland's rule", bland[1])
+}
+
+// The factored basis solves with B and B^T, after any number of eta
+// updates: random sparse LPs, random bases of slack and structural columns,
+// then pivots. Every basis column solves to its unit vector (lp_ftran), and
+// lp_btran's y has y^T B = c.
+@(test)
+lp_basis_solves :: proc(t: ^testing.T) {
+	rand.reset(11)
+	for round in 0 ..< 300 {
+		m := 2 + rand.int_max(12)
+		n := 2 + rand.int_max(12)
+		rows, cols: [dynamic]int
+		vals: [dynamic]f64
+		defer delete(rows)
+		defer delete(cols)
+		defer delete(vals)
+		for i in 0 ..< m {
+			for j in 0 ..< n {
+				if rand.int_max(3) == 0 {
+					append(&rows, i)
+					append(&cols, j)
+					append(&vals, f64(rand.int_max(9) - 4) + 0.5)
+				}
+			}
+		}
+		lp := lp_make(m, n, rows[:], cols[:], vals[:])
+		defer lp_destroy(&lp)
+		vec := make([]f64, m)
+		defer delete(vec)
+		column :: proc(lp: ^LP, j: int, out: []f64) {
+			for &v in out {
+				v = 0
+			}
+			if j >= lp.n {
+				out[j - lp.n] = 1
+			} else {
+				for p in lp.col_start[j] ..< lp.col_start[j + 1] {
+					out[lp.col_row[p]] = lp.col_val[p]
+				}
+			}
+		}
+		// pivots: a random nonbasic column into a random position where it can go
+		for _ in 0 ..< 3 * m {
+			q := rand.int_max(n + m)
+			if lp.pos[q] >= 0 {
+				continue
+			}
+			column(&lp, q, vec)
+			lp_ftran(&lp, vec)
+			r := rand.int_max(m)
+			if abs(vec[r]) < 0.1 {
+				continue
+			}
+			if rand.int_max(4) == 0 {
+				// sometimes a refactor instead of an eta
+				lp.pos[lp.head[r]] = -1
+				lp.head[r], lp.pos[q] = q, r
+				if !lp_refactor(&lp) {
+					lp_reset_basis(&lp)
+				}
+			} else {
+				lp_eta_push(&lp, r, vec)
+				lp.pos[lp.head[r]] = -1
+				lp.head[r], lp.pos[q] = q, r
+			}
+
+			for c in 0 ..< m {
+				column(&lp, lp.head[c], vec)
+				lp_ftran(&lp, vec)
+				for r2 in 0 ..< m {
+					want := 1.0 if r2 == c else 0.0
+					if !testing.expectf(t, abs(vec[r2] - want) < 1e-7, "round %d: B^-1 B [%d][%d] = %v", round, r2, c, vec[r2]) {
+						return
+					}
+				}
+			}
+			cost := make([]f64, m)
+			defer delete(cost)
+			for &v in cost {
+				v = f64(rand.int_max(7) - 3)
+			}
+			y := make([]f64, m)
+			defer delete(y)
+			copy(y, cost)
+			lp_btran(&lp, y)
+			for c in 0 ..< m {
+				column(&lp, lp.head[c], vec)
+				dot := 0.0
+				for i in 0 ..< m {
+					dot += y[i] * vec[i]
+				}
+				if !testing.expectf(t, abs(dot - cost[c]) < 1e-7, "round %d: (y^T B)[%d] = %v, want %v", round, c, dot, cost[c]) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// Markowitz pivoting keeps the LU sparse: an arrowhead matrix (a full first
+// row and column, and the diagonal) fills in completely if the corner goes
+// first, and not at all if it goes last.
+@(test)
+lp_basis_keeps_the_lu_sparse :: proc(t: ^testing.T) {
+	K :: 60
+	rows, cols: [dynamic]int
+	vals: [dynamic]f64
+	defer delete(rows)
+	defer delete(cols)
+	defer delete(vals)
+	for i in 0 ..< K {
+		for j in 0 ..< K {
+			if i == j || i == 0 || j == 0 {
+				append(&rows, i)
+				append(&cols, j)
+				append(&vals, 4.0 if i == j else 1.0)
+			}
+		}
+	}
+	lp := lp_make(K, K, rows[:], cols[:], vals[:])
+	defer lp_destroy(&lp)
+	for c in 0 ..< K {
+		lp.pos[lp.head[c]] = -1
+		lp.head[c], lp.pos[c] = c, c
+	}
+	if !testing.expect(t, lp_refactor(&lp)) {
+		return
+	}
+	factor := len(lp.basis.l_idx) + len(lp.basis.u_idx) + lp.basis.k
+	testing.expectf(t, factor <= 3 * K, "the LU has %d nonzeros, the matrix %d", factor, 3 * K - 2)
 }
 
