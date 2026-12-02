@@ -593,3 +593,31 @@ lp_conflict_below_the_current_level :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(learnt, []Literal{lit_not(e)}))
 	testing.expect_value(t, level, 0)
 }
+
+// Propagation that uses up the budget without reaching a check inside it
+// (a few literals, far under PROPAGATE_CHECK) leaves the LP unstarted.
+@(test)
+lp_skipped_once_propagation_used_the_budget :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	b := new_bool_var(&m)
+	add_clause(&m, b)
+	x := new_int_var(&m, 0, 10)
+	y := new_int_var(&m, 0, 10)
+	add_int_linear(&m, {x, y}, nil, .Ge, 7)
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+	s.linearization_level = 1
+	s.max_deterministic_time = 1e-9 // less than one unit of search work
+	testing.expect_value(t, solve(&s), Result.Unknown)
+	testing.expect_value(t, s.lp_calls, 0)
+
+	// with the budget, the LP runs at the root
+	s2 := solver_make(&m.formula)
+	defer solver_destroy(&s2)
+	s2.linearization_level = 1
+	s2.max_conflicts = 1
+	solve(&s2)
+	testing.expect(t, s2.lp_calls > 0)
+}
+

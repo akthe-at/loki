@@ -316,6 +316,7 @@ int_destroy :: proc(s: ^Solver) {
 int_propagate :: proc(s: ^Solver, p: Literal) -> Cref {
 	clear(&s.int_woken)
 	v := lit_var(p)
+	s.search_work += len(s.int_lit_watches[p])
 
 	// First every count, before anything can return a conflict: once qhead
 	// has passed p, backtrack takes all of them back.
@@ -515,14 +516,17 @@ int_sum_check :: proc(
 	if slack < 0 {
 		return reason
 	}
+	checked := 0
 	for w, i in c.weights {
 		if w <= slack {
 			break // largest first: every later weight fits too
 		}
+		checked += 1
 		if lit_value(s, c.lits[i]) == .Undef {
 			assign(s, lit_not(c.lits[i]), reason)
 		}
 	}
+	s.search_work += checked + len(c.vars)
 	if max_range <= slack {
 		return NO_REASON // no integer term can move far enough to matter
 	}
@@ -566,6 +570,7 @@ int_linear_explain :: proc(s: ^Solver, con: u32, head: Literal, before: int) -> 
 	buf := &s.explain_buffer
 	clear(buf)
 	c := int_con(s, con)
+	s.search_work += (len(c.lits) + len(c.vars) + len(c.enforcement) + 7) / 8 // a quick scan: an eighth each
 
 	// Leave out the bounded variable only when the head is its new bound. A
 	// head that switched the constraint off, or held back a Boolean term,

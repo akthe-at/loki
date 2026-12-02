@@ -17,6 +17,8 @@ USAGE :: `usage: loki [options] <file.cnf | file.opb>
                          competition  the SAT / pseudo-Boolean competition format (s and v lines)
                          gophersat    exactly what gophersat 1.4 prints, to swap loki in for it
   --max-conflicts N    stop after N conflicts
+  --max-work S         stop after S seconds of deterministic time: counted work,
+                       about a second each on a typical machine, the same on every run
   --time-limit S       stop after S seconds (like 2 or 0.5)
 
 A .opb file is read as OPB, anything else as DIMACS CNF. An OPB file with a
@@ -62,6 +64,7 @@ main :: proc() {
 	path := ""
 	format := Format.Stats
 	max_conflicts := 0
+	max_work: f64
 	time_limit: time.Duration
 	for i := 1; i < len(os.args); i += 1 {
 		arg := os.args[i]
@@ -85,11 +88,14 @@ main :: proc() {
 				os.exit(2)
 			}
 			i += 1
-		case "--max-conflicts", "--time-limit":
+		case "--max-conflicts", "--max-work", "--time-limit":
 			ok := i + 1 < len(os.args)
 			if ok && arg == "--max-conflicts" {
 				max_conflicts, ok = strconv.parse_int(os.args[i + 1], 10)
 				ok &&= max_conflicts > 0
+			} else if ok && arg == "--max-work" {
+				max_work, ok = strconv.parse_f64(os.args[i + 1])
+				ok &&= max_work > 0 && max_work < 1e9
 			} else if ok {
 				seconds: f64
 				seconds, ok = strconv.parse_f64(os.args[i + 1])
@@ -155,6 +161,7 @@ main :: proc() {
 	s := loki.solver_make(&f)
 	defer loki.solver_destroy(&s)
 	s.max_conflicts = max_conflicts
+	s.max_deterministic_time = max_work
 	s.time_limit = time_limit
 	s.stop = &stop_requested
 	apply_env_settings(&s)
@@ -334,7 +341,11 @@ print_stats_run :: proc(s: ^loki.Solver, f: loki.Formula) {
 
 	// learnts holds the learned clauses still alive; reduce_db removed the rest.
 	learned := len(s.learnts) + s.clauses_deleted
-	fmt.printf("time:      %.2f ms\n", time.duration_milliseconds(elapsed))
+	fmt.printf(
+		"time:      %.2f ms (deterministic: %.2f)\n",
+		time.duration_milliseconds(elapsed),
+		loki.deterministic_time(s),
+	)
 	// Profile builds only: where the solve time went.
 	when loki.LOKI_PROFILE {
 		total := time.duration_milliseconds(elapsed)

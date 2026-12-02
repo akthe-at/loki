@@ -41,7 +41,7 @@ LP_ITERATIONS :: 200
 LP_TIME_SHARE :: 0.3
 
 @(private)
-LP_GRACE :: 20 * time.Millisecond
+LP_GRACE :: 0.02
 
 // LP_SCALE is roughly how big the smallest multiplier gets once scaled to an
 // integer, before lp_derive scales down to fit: about 20 bits of it kept.
@@ -257,7 +257,8 @@ lp_row_active :: proc(s: ^Solver, row: LP_Row) -> bool {
 // at a fixpoint of propagate, so every assigned literal has been processed.
 @(private)
 lp_propagate :: proc(s: ^Solver) -> Cref {
-	if s.lp_time > LP_GRACE && f64(s.lp_time) > LP_TIME_SHARE * f64(time.tick_since(s.solve_start)) {
+	lp_dtime := f64(s.lp.work) * LP_WORK_SECONDS
+	if lp_dtime > LP_GRACE && lp_dtime > LP_TIME_SHARE * deterministic_time(s) {
 		return NO_REASON // over budget: let the search catch up
 	}
 	t0 := time.tick_now()

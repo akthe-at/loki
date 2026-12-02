@@ -118,9 +118,11 @@ Victim_Candidate :: struct {
 // Settings (set after solver_make, before solve): phase_saving,
 // restart_schedule, restart_unit, reduce_first, reduce_inc, minimize, and
 // linearization_level (0 turns the LP relaxation off).
-// Limits (also settings, each 0 or nil for none): max_conflicts and time_limit
-// count from the start of each solve call, and stop is a flag another thread
-// can set to end the search. A solve that hits a limit returns .Unknown, and
+// Limits (also settings, each 0 or nil for none): max_conflicts,
+// max_deterministic_time and time_limit count from the start of each solve
+// call, and stop is a flag another thread can set to end the search. Only
+// time_limit and stop depend on the clock: the same solve with the other
+// limits does the same search every time. A solve that hits a limit returns .Unknown, and
 // the solver can be used again.
 // Statistics (read after solve): conflicts, decisions, restarts, clauses_deleted,
 // reductions, max_literals, and tot_literals; len(learnts) is the number of
@@ -220,9 +222,35 @@ Solver :: struct {
 	minimize:           Minimize_Mode,
 	linearization_level: int, // 0: no LP; 1 (default): an LP when there are integer constraints; 2: also over Boolean sums
 	// Limits
-	max_conflicts:      int, // per solve call; 0 for no limit
-	time_limit:         time.Duration, // per solve call; 0 for no limit
-	stop:               ^bool, // set to true (from any thread) to stop; read atomically
+	max_conflicts:          int, // per solve call; 0 for no limit
+	max_deterministic_time: f64, // per solve call, in deterministic_time's units; 0 for no limit
+	time_limit:             time.Duration, // per solve call; 0 for no limit
+	stop:                   ^bool, // set to true (from any thread) to stop; read atomically
+	// The current solve's limits, for propagate (see limit_reached)
+	limits_armed:           bool,
+	work_end:               f64, // deterministic time to stop at; 0 for none
+	deadline:               time.Tick, // zero for none
+}
+
+// PROPAGATE_CHECK is how much search work propagate does between looks at
+// the limits (about 7 µs of deterministic time). It looks between literals,
+// as CP-SAT does between propagation steps, so one literal's watch list can
+// run past a limit.
+@(private)
+PROPAGATE_CHECK :: 1024
+
+// limit_reached reports whether the current solve has used its deterministic
+// time or its time, or was asked to stop. (Conflicts can't run out inside
+// propagate.)
+@(private)
+limit_reached :: proc(s: ^Solver) -> bool {
+	if s.work_end > 0 && deterministic_time(s) >= s.work_end {
+		return true
+	}
+	if s.deadline != {} && time.tick_diff(s.deadline, time.tick_now()) >= 0 {
+		return true
+	}
+	return s.stop != nil && intrinsics.atomic_load(s.stop)
 }
 
 // solver_make creates a solver for f. The solver keeps a pointer to f, so f
@@ -478,15 +506,25 @@ assign :: proc(s: ^Solver, l: Literal, reason: Cref) {
 // conflicting clause, or NO_REASON if none was found.
 @(private)
 propagate :: proc(s: ^Solver) -> Cref {
+	next_check := s.search_work + PROPAGATE_CHECK
 	for s.qhead < len(s.trail) {
+		// By work, not by literals: one literal can have a long watch list.
+		if s.search_work >= next_check {
+			next_check = s.search_work + PROPAGATE_CHECK
+			if s.limits_armed && limit_reached(s) {
+				return NO_REASON // with qhead short of the trail's end
+			}
+		}
 		p := s.trail[s.qhead]
 		s.qhead += 1
 		false_lit := lit_not(p)
+		s.search_work += 1 + len(s.watches[false_lit])
 
 		// Linear constraints first. Take p's weight off every constraint
 		// before checking any: once qhead has passed p, backtrack gives all of
 		// p's weights back, even if we return a conflict halfway through.
 		if s.has_linears {
+			s.search_work += 2 * len(s.lin_watches[p])
 			for lw in s.lin_watches[p] {
 				s.slack[lw.con] -= lw.weight
 			}
@@ -543,7 +581,8 @@ propagate :: proc(s: ^Solver) -> Cref {
 			}
 			// Case 2: Look for replacement watch in c[2], c[3], ...
 			found := false
-			for k in 2 ..< len(c) {
+			k := 2
+			for k < len(c) {
 				if lit_value(s, c[k]) != .False {
 					c[1], c[k] = c[k], c[1] // literal goes to watch pos 1
 					append(&s.watches[c[1]], Watch{cref = cr, blocker = c[0], binary = false}) // register clause under new watch
@@ -551,7 +590,9 @@ propagate :: proc(s: ^Solver) -> Cref {
 					found = true
 					break
 				}
+				k += 1
 			}
+			s.search_work += k
 			if found {
 				continue
 			}
@@ -592,10 +633,12 @@ backtrack :: proc(s: ^Solver, level: int) {
 		return
 	}
 	target_trail_length := s.level_starts[level]
+	s.search_work += len(s.trail) - target_trail_length
 	for len(s.trail) > target_trail_length {
 		l := pop(&s.trail)
 		// Only entries propagate has passed (before qhead) had their weights taken.
 		if s.has_linears && len(s.trail) < s.qhead {
+			s.search_work += len(s.lin_watches[l])
 			for lw in s.lin_watches[l] {
 				s.slack[lw.con] += lw.weight
 			}
@@ -644,6 +687,26 @@ solve :: proc(s: ^Solver) -> Result {
 	return solve_with_assumptions(s, nil)
 }
 
+// SEARCH_WORK_SECONDS and LP_WORK_SECONDS turn counted work into
+// deterministic time: about how long one unit of search_work (a watch entry
+// or clause literal visited, a term checked, a reason literal read, a literal
+// or sum term undone on backtracking, eight terms scanned for an explanation)
+// and one of lp.work (a multiply-add in a dense loop; see LP_SPARSE_WORK for
+// the rest) take. Measured on CNF, OPB and integer models; a unit of search
+// work took 3 to 15 ns. The LP's was measured against it, so that a unit of
+// deterministic time costs the LP about what it costs the search: a dense
+// multiply-add took about 0.12 ns where a unit of search work took about 5.
+SEARCH_WORK_SECONDS :: 7e-9
+LP_WORK_SECONDS :: 1.7e-10
+
+// deterministic_time is the work s has done since it was made, in roughly
+// seconds (CP-SAT's deterministic time). Unlike the clock, it is the same on
+// every run and every machine, so budgets measured in it don't change the
+// search from one run to the next.
+deterministic_time :: proc(s: ^Solver) -> f64 {
+	return f64(s.search_work) * SEARCH_WORK_SECONDS + f64(s.lp.work) * LP_WORK_SECONDS
+}
+
 // solve_with_assumptions is solve, with each literal of assumptions made true
 // for this call only. On .Unsat, s.failed_assumptions holds a subset of the
 // assumptions that is already Unsat with the formula; if it is empty, the
@@ -658,6 +721,19 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 	backtrack(s, 0)
 	s.assumptions = assumptions
 	defer s.assumptions = nil
+	start_conflicts := s.conflicts
+	start_dtime := deterministic_time(s)
+
+	// propagate and the simplex check these too, every PROPAGATE_CHECK units
+	// of work or every pivot: one pass can run long (integer bounds that
+	// tighten each other a step at a time).
+	s.limits_armed = true
+	defer s.limits_armed = false
+	s.work_end = start_dtime + s.max_deterministic_time if s.max_deterministic_time > 0 else 0
+	s.deadline = time.tick_add(start, s.time_limit) if s.time_limit > 0 else {}
+	if limit_reached(s) {
+		return .Unknown // stopped before it began: don't build the LP
+	}
 	if !s.lp_ready {
 		lp_init(s) // here, not in solver_make: linearization_level is a setting
 		s.lp_ready = true
@@ -671,6 +747,8 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 	for {
 		// Limits: checked once per propagate, so between any two conflicts.
 		if s.max_conflicts > 0 && s.conflicts - start_conflicts >= s.max_conflicts ||
+		   s.max_deterministic_time > 0 &&
+			   deterministic_time(s) - start_dtime >= s.max_deterministic_time ||
 		   s.time_limit > 0 && time.tick_since(start) >= s.time_limit ||
 		   s.stop != nil && intrinsics.atomic_load(s.stop) {
 			backtrack(s, 0)
@@ -816,6 +894,7 @@ analyze :: proc(s: ^Solver, confl: Cref) -> (clause: []Literal, backjump_level: 
 	// first the conflict clause, then the reason clauses.
 	for {
 		c := reason_lits(s, lit_var(p)) if p_set else conflict_lits(s, confl)
+		s.search_work += len(c)
 		// skip c[0] once resolving reasons: it is p itself, the literal this
 		// clause propagated. the conflict clause asserts nothing, so the
 		// first pass scans every literal.
@@ -1253,14 +1332,17 @@ linear_check :: proc(s: ^Solver, con: u32) -> Cref {
 	if slack < 0 {
 		return Cref(con) | LINEAR_BIT
 	}
+	checked := 0
 	for w, i in c.weights {
 		if w <= slack {
 			break // largest first: every later weight fits too
 		}
+		checked += 1
 		if lit_value(s, c.lits[i]) == .Undef {
 			assign(s, lit_not(c.lits[i]), Cref(con) | LINEAR_BIT)
 		}
 	}
+	s.search_work += checked
 	return NO_REASON
 }
 
@@ -1324,6 +1406,7 @@ linear_explain :: proc(s: ^Solver, con: u32, head: Literal, before: int) -> []Li
 	}
 
 	c := &s.formula.linears[con]
+	s.search_work += (len(c.lits) + len(c.enforcement) + 7) / 8 // a quick scan: an eighth each
 	// Every true enforcement literal was true before anything the constraint
 	// did, so these need no trail cutoff. (A literal forced false by
 	// .Last_Open is the head, and false, so it's skipped here.)

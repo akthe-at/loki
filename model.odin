@@ -457,6 +457,10 @@ minimize_lex :: proc(
 	if len(bounds) > 0 {
 		s.lp_objective = i32(bounds[0].slack)
 	}
+	defer {
+		search.conflicts = s.conflicts
+		search.deterministic_time = deterministic_time(&s)
+	}
 
 	reported := make([]int, len(goals))
 	defer delete(reported)
@@ -527,6 +531,57 @@ minimize_lex :: proc(
 	}
 	solution = model_solution(m, snap, allocator)
 	return result, costs, solution
+}
+
+// search_round solves s with the assumptions, within what is left of the
+// search's limits, which count from start (the clock) and from s being made
+// (conflicts and deterministic time), and within budget (deterministic time
+// for this round alone; 0 for none). It returns .Unknown without solving once
+// the search's limits are used up.
+@(private)
+search_round :: proc(
+	s: ^Solver,
+	search: ^Search,
+	start: time.Tick,
+	assumptions: []Literal,
+	budget: f64,
+) -> Result {
+	if search.time_limit > 0 {
+		left := search.time_limit - time.tick_since(start)
+		if left <= 0 {
+			return .Unknown
+		}
+		s.time_limit = left
+	}
+	if search.max_conflicts > 0 {
+		left := search.max_conflicts - s.conflicts
+		if left <= 0 {
+			return .Unknown
+		}
+		s.max_conflicts = left
+	}
+	work := budget
+	if search.max_deterministic_time > 0 {
+		left := search.max_deterministic_time - deterministic_time(s)
+		if left <= 0 {
+			return .Unknown
+		}
+		work = min(left, budget) if budget > 0 else left
+	}
+	s.max_deterministic_time = work
+	return solve_with_assumptions(s, assumptions)
+}
+
+// search_used_up reports whether one of the search's own limits (not a
+// round's budget) has run out, or the stop flag is set.
+@(private)
+search_used_up :: proc(s: ^Solver, search: ^Search, start: time.Tick) -> bool {
+	stopped := search.stop != nil && intrinsics.atomic_load(search.stop)
+	timed_out := search.time_limit > 0 && time.tick_since(start) >= search.time_limit
+	out_of_conflicts := search.max_conflicts > 0 && s.conflicts >= search.max_conflicts
+	out_of_work :=
+		search.max_deterministic_time > 0 && deterministic_time(s) >= search.max_deterministic_time
+	return stopped || timed_out || out_of_conflicts || out_of_work
 }
 
 // model_minimize finds a solution of m with the smallest cost of goal, and

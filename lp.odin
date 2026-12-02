@@ -20,6 +20,13 @@ package loki
 @(private)
 LP_TOL :: 1e-7
 
+// LP_SPARSE_WORK is what lp.work counts for one step of a sparse or branchy
+// loop (a column, a nonzero, a row looked at), against 1 for a multiply-add
+// in a dense loop, which runs many times faster. Measured: see
+// LP_WORK_SECONDS.
+@(private)
+LP_SPARSE_WORK :: 16
+
 // LP_PIVOT_TOL is the smallest pivot the ratio test accepts.
 @(private)
 LP_PIVOT_TOL :: 1e-9
@@ -326,7 +333,8 @@ lp_solve :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 				lp_reset_basis(lp)
 			}
 		}
-		lp_compute(lp)
+		lp_compute(lp) // the solves count their own work
+		lp.work += LP_SPARSE_WORK * (2 * len(lp.col_row) + n + m)
 
 		// The dual objective never goes down; a pivot that doesn't raise it
 		// is degenerate, and a run of them can cycle.
