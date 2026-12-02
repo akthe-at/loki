@@ -391,7 +391,8 @@ lp_derived_constraints_hold_in_every_solution :: proc(t: ^testing.T) {
 }
 
 // The relaxation's rows, exactly: a Boolean ¬b is 1 - b, so 3a + 2¬b <= 4 is
-// 3a - 2b <= 2; an integer sum is copied as it is.
+// 3a - 2b <= 2; an integer sum is copied as it is. At level 2 both are rows
+// from the start; at level 1 the Boolean one waits.
 @(test)
 lp_rows_are_written_exactly :: proc(t: ^testing.T) {
 	m: Model
@@ -403,8 +404,21 @@ lp_rows_are_written_exactly :: proc(t: ^testing.T) {
 	add_linear(&m, {a, lit_not(b)}, {3, 2}, .Le, 4)
 	add_int_linear(&m, {x, y}, {2, -1}, .Le, 5)
 
+	{
+		s := solver_make(&m.formula)
+		defer solver_destroy(&s)
+		lp_init(&s)
+		s.lp_ready = true
+		testing.expect_value(t, len(s.lp_rows), 1)
+		if testing.expect_value(t, len(s.lp_waiting), 1) {
+			w := s.lp_waiting[0]
+			testing.expect(t, slice.equal(s.lp_row_coefs[w.start:w.end], []int{3, -2}))
+		}
+	}
+
 	s := solver_make(&m.formula)
 	defer solver_destroy(&s)
+	s.linearization_level = 2
 	lp_init(&s)
 	s.lp_ready = true
 	if !testing.expect_value(t, len(s.lp_rows), 2) {
@@ -619,5 +633,250 @@ lp_skipped_once_propagation_used_the_budget :: proc(t: ^testing.T) {
 	s2.max_conflicts = 1
 	solve(&s2)
 	testing.expect(t, s2.lp_calls > 0)
+}
+
+// The first relaxation can reach an optimum after using up the budget. In
+// that case keep its result and leave the violated rows for a later solve.
+@(test)
+lp_leaves_waiting_rows_after_budget :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	a := new_bool_var(&m)
+	b := new_bool_var(&m)
+	c := new_bool_var(&m)
+	add_linear(&m, {a, b, c}, nil, .Le, 2)
+	add_clause(&m, a, b, c) // the first relaxation's all-false optimum violates it
+
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+	s.linearization_level = 2
+	lp_init(&s)
+	s.lp_ready = true
+	testing.expect_value(t, len(s.lp_waiting), 1)
+
+	// Allow the first LP to start. It spends more than this setting up and
+	// computing its optimum, without taking a pivot.
+	setup := LP_SPARSE_WORK * (len(s.lp_cols) + len(s.lp_rows))
+	s.max_deterministic_time = f64(setup + 1) * LP_WORK_SECONDS
+	testing.expect_value(t, solve(&s), Result.Unknown)
+	testing.expect_value(t, s.lp_calls, 1)
+	testing.expect(t, s.lp_has_solution)
+	testing.expect_value(t, s.lp_rows_added, 0)
+	testing.expect_value(t, len(s.lp_waiting), 1)
+
+	s.max_deterministic_time = 0
+	testing.expect_value(t, solve(&s), Result.Sat)
+	testing.expect_value(t, s.lp_rows_added, 1)
+}
+
+// Rows added to a solved LP (lp_add_rows): solve with some of the rows, add
+// the rest, and solve again from the same basis. The answer must match brute
+// force over all the rows, on 3,000 random LPs, and the factored basis must
+// still solve with the basis.
+@(test)
+lp_added_rows_match_brute_force :: proc(t: ^testing.T) {
+	rand.reset(7)
+	for round in 0 ..< 3000 {
+		p := random_small_lp()
+		first := p
+		first.m = 1 + rand.int_max(p.m)
+		lp := lp_of(first)
+		defer lp_destroy(&lp)
+		lp.perturb = round % 2 == 0 // both ways
+		lp_solve(&lp, 1000)
+
+		k := p.m - first.m
+		rows, cols: [dynamic]int
+		vals: [dynamic]f64
+		defer delete(rows)
+		defer delete(cols)
+		defer delete(vals)
+		for i in first.m ..< p.m {
+			for j in 0 ..< p.n {
+				if p.a[i][j] != 0 {
+					append(&rows, i - first.m)
+					append(&cols, j)
+					append(&vals, p.a[i][j])
+				}
+			}
+		}
+		lp_add_rows(&lp, k, rows[:], cols[:], vals[:])
+		for i in first.m ..< p.m {
+			lp.b[i] = p.b[i]
+			least: f64
+			for j in 0 ..< p.n {
+				least += min(p.a[i][j] * p.lo[j], p.a[i][j] * p.hi[j])
+			}
+			lp.hi[p.n + i] = max(0, p.b[i] - least)
+		}
+
+		// the factored basis solves B z = (each basis column) to a unit vector
+		col_vec := make([]f64, lp.m)
+		defer delete(col_vec)
+		for c in 0 ..< lp.m {
+			for &v in col_vec {
+				v = 0
+			}
+			head := lp.head[c]
+			if head >= lp.n {
+				col_vec[head - lp.n] = 1
+			} else {
+				for q in lp.col_start[head] ..< lp.col_start[head + 1] {
+					col_vec[lp.col_row[q]] = lp.col_val[q]
+				}
+			}
+			lp_ftran(&lp, col_vec)
+			for r in 0 ..< lp.m {
+				want := 1.0 if r == c else 0.0
+				if !testing.expectf(t, abs(col_vec[r] - want) < 1e-6, "round %d: B^-1 B [%d][%d] = %v", round, r, c, col_vec[r]) {
+					return
+				}
+			}
+		}
+
+		feasible, best := brute_lp(p)
+		status := lp_solve(&lp, 1000)
+		if !testing.expectf(
+			t,
+			status != .Iteration_Limit && (status == .Optimal) == feasible,
+			"round %d: %v, brute force feasible %v",
+			round,
+			status,
+			feasible,
+		) {
+			return
+		}
+		if feasible {
+			got := lp_objective(&lp)
+			if !testing.expectf(t, abs(got - best) < 1e-6, "round %d: optimum %v, want %v", round, got, best) {
+				return
+			}
+		}
+	}
+}
+
+// At-most-one groups make the LP's bound exact where rows per pair can't:
+// two groups of 4 Booleans, every pair in a group excluded by a binary
+// clause, maximize the sum. The best is 2, one per group. Pairwise rows
+// allow 1/2 each, a sum of 4, and rounding doesn't help (the six rows of a
+// group add up to 3 * sum <= 6); one row per group gives 2 exactly. The
+// solutions are the same either way: each group row follows from its clauses.
+@(test)
+lp_cliques_give_the_exact_bound :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	x: [2][4]Literal
+	for &group in x {
+		for &l in group {
+			l = new_bool_var(&m)
+		}
+		for i in 0 ..< 4 {
+			for j in i + 1 ..< 4 {
+				add_clause(&m, lit_not(group[i]), lit_not(group[j]))
+			}
+		}
+	}
+	lits := []Literal{x[0][0], x[0][1], x[0][2], x[0][3], x[1][0], x[1][1], x[1][2], x[1][3]}
+	weights := []int{-1, -1, -1, -1, -1, -1, -1, -1}
+	gb := goal_bound_make(&m, {lits = lits, weights = weights})
+
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+	s.lp_objective = i32(gb.slack)
+	lp_init(&s)
+	s.lp_ready = true
+	testing.expect_value(t, len(s.lp_waiting), 2) // the two groups, one row each
+	testing.expect_value(t, propagate(&s), NO_REASON)
+	testing.expect_value(t, lp_propagate(&s), NO_REASON)
+	testing.expect_value(t, propagate(&s), NO_REASON)
+	testing.expect_value(t, s.lp_rows_added, 2)
+	// the LP itself, with the rows as added (bounds and all): the slack is
+	// the cost less its lowest, -2 - -8
+	testing.expect(t, abs(lp_objective(&s.lp) - 6) < 1e-6)
+	testing.expect_value(t, gb.low + s.int_lb[gb.slack], -2) // the cost can't go below -2
+}
+
+// At level 2, a clause waits as the row "sum of its literals >= 1": a literal
+// that's in it twice counts once, and a clause with x and ¬x is no row.
+@(test)
+lp_clause_rows :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	a := new_bool_var(&m)
+	b := new_bool_var(&m)
+	c := new_bool_var(&m)
+	add_clause(&m, a, lit_not(b), a, c) // a twice
+	add_clause(&m, a, lit_not(a), c) // always true
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+	s.linearization_level = 2
+	lp_init(&s)
+	s.lp_ready = true
+	if !testing.expect_value(t, len(s.lp_waiting), 1) {
+		return
+	}
+	row := s.lp_waiting[0]
+	// -a - (1 - b) - c <= -1, so -a + b - c <= 0
+	testing.expect(t, slice.equal(s.lp_row_coefs[row.start:row.end], []int{-1, 1, -1}))
+	testing.expect_value(t, row.rhs, 0)
+	cols := s.lp_row_cols[row.start:row.end]
+	testing.expect(t, cols[0] != cols[1] && cols[0] != cols[2] && cols[1] != cols[2])
+}
+
+// find_cliques covers every binary clause, and each group it returns is
+// pairwise excluded: random graphs, checked against their clauses.
+@(test)
+find_cliques_covers_every_pair :: proc(t: ^testing.T) {
+	state: u64 = 99
+	next :: proc(state: ^u64, below: int) -> int {
+		state^ = state^ * 6364136223846793005 + 1442695040888963407
+		return int((state^ >> 33) % u64(below))
+	}
+	for round in 0 ..< 50 {
+		f: Formula
+		defer formula_destroy(&f)
+		n := 5 + next(&state, 30)
+		f.num_vars = u32(n)
+		excluded := make(map[[2]Literal]bool)
+		defer delete(excluded)
+		for _ in 0 ..< 3 * n {
+			a := Literal(next(&state, 2 * n))
+			b := Literal(next(&state, 2 * n))
+			if lit_var(a) == lit_var(b) {
+				continue
+			}
+			c := make([]Literal, 2, clause_allocator(&f))
+			c[0], c[1] = a, b
+			append(&f.clauses, c)
+			// (a or b): not a and not b can't both be true
+			excluded[{lit_not(a), lit_not(b)}] = true
+			excluded[{lit_not(b), lit_not(a)}] = true
+		}
+		cl, _ := find_cliques(&f)
+		defer cliques_destroy(&cl)
+		for i in 0 ..< len(cl.start) - 1 {
+			group := cl.lits[cl.start[i]:cl.start[i + 1]]
+			for a, p in group {
+				for b in group[p + 1:] {
+					if !testing.expectf(t, excluded[{a, b}], "round %d: %v and %v aren't excluded", round, a, b) {
+						return
+					}
+				}
+			}
+		}
+		for c, ci in f.clauses {
+			if !testing.expectf(t, cl.covered[ci], "round %d: clause %d not covered", round, ci) {
+				return
+			}
+			in_one := false
+			for i in 0 ..< len(cl.start) - 1 {
+				group := cl.lits[cl.start[i]:cl.start[i + 1]]
+				in_one ||= slice.contains(group, lit_not(c[0])) && slice.contains(group, lit_not(c[1]))
+			}
+			if !testing.expectf(t, in_one, "round %d: no group has both of clause %d", round, ci) {
+				return
+			}
+		}
+	}
 }
 

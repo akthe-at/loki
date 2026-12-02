@@ -8,9 +8,9 @@ import "core:time"
 // does it.
 //
 // The relaxation has a column for every Boolean and integer variable that
-// appears in a linear or integer linear constraint, and a row for each of
-// those constraints, written over the columns: a Boolean literal x is the
-// column x, and ¬x is 1 - x. A row whose enforcement literals aren't all
+// appears in one of its rows, and a row for each constraint it has taken in
+// (see lp_init for which, and when), written over the columns: a Boolean
+// literal x is the column x, and ¬x is 1 - x. A row whose enforcement literals aren't all
 // true gets the bound its sum can never pass, so it cuts nothing off.
 //
 // At each fixpoint of propagate, lp_propagate gives the LP the current
@@ -30,13 +30,47 @@ import "core:time"
 @(private)
 LP_CONFLICT :: Cref(max(u32) - 3)
 
-// LP_ITERATIONS is how many pivots one call of lp_propagate may make.
+// LP_ITERATIONS is how many pivots one call of lp_propagate may make, and
+// LP_ROOT_ITERATIONS how many at level 0, where what the LP proves holds for
+// the whole search (CP-SAT's root_lp_iterations).
 @(private)
 LP_ITERATIONS :: 200
 
-// LP_TIME_SHARE is the most of a solve's time the LP may take: past it,
-// lp_propagate skips nodes until the search has caught up. LP_GRACE is time
-// it may always use, so a short solve still gets its LP.
+@(private)
+LP_ROOT_ITERATIONS :: 2000
+
+// LP_Root_Policy is how the LP is run at level 0, where what it proves holds
+// for the whole search.
+//
+// .Capped (the default): like anywhere else, with waiting rows added as the
+// LP breaks them, but up to LP_ROOT_ITERATIONS pivots a call.
+//
+// .Full: every waiting row joins the LP at the first level-0 call (adding
+// them in batches, re-solving after each, takes two to three times the
+// pivots), and the root gets LP_ROOT_WORK of deterministic time instead of a
+// pivot cap, across as many level-0 calls as it takes. That work is LP work
+// like any other: it counts against LP_TIME_SHARE, so later LP calls wait
+// until the search has caught up. Once it's spent, level 0 is like any other
+// node.
+//
+// .Full_Guided: .Full, and Booleans tried at the LP's values (lp_phase). A
+// tight LP at the root and its values to steer by go together: either alone
+// did little on a rotation where both found and proved the optimum.
+LP_Root_Policy :: enum {
+	Capped,
+	Full,
+	Full_Guided,
+}
+
+// LP_ROOT_WORK is the deterministic time the .Full root policies give the LP
+// at level 0.
+@(private)
+LP_ROOT_WORK :: 12.0
+
+// LP_TIME_SHARE is the most of the solver's deterministic time the LP may
+// take: past it, lp_propagate skips nodes until the search has caught up.
+// LP_GRACE is deterministic time it may always use, so a short solve still
+// gets its LP.
 @(private)
 LP_TIME_SHARE :: 0.3
 
@@ -69,10 +103,16 @@ LP_Row :: struct {
 
 // lp_init builds the relaxation if linearization_level asks for one: at
 // level 1 (the default) when the formula has integer constraints, which every
-// objective is; at level 2 also over sums of Booleans alone. The simplex
-// keeps a dense basis inverse, so a big Boolean model (a year of shifts:
-// 14,600 columns, 800 rows) pays about 200 ms per solve for little; that's
-// why level 1 leaves those out.
+// objective is; at level 2 also over sums of Booleans alone. A big Boolean
+// model (a year of shifts: 14,600 columns, 800 rows) pays a lot per solve for
+// little; that's why level 1 leaves those out.
+//
+// The integer constraints are rows from the start. The rest wait in
+// lp_waiting until the LP's solution breaks them (lp_add_violated), as
+// CP-SAT's lazy constraints do: most never get in, and the basis stays
+// small. At level 1 those are the sums of Booleans and the at-most-one groups
+// the binary clauses make (see find_cliques); at level 2 the sums of Booleans
+// are rows from the start, and every other clause waits too.
 @(private)
 lp_init :: proc(s: ^Solver) {
 	f := s.formula
@@ -84,7 +124,7 @@ lp_init :: proc(s: ^Solver) {
 			return
 		}
 	case:
-		if len(f.linears) + len(f.int_linears) == 0 {
+		if len(f.linears) + len(f.int_linears) == 0 && len(f.clauses) == 0 {
 			return
 		}
 	}
@@ -96,12 +136,15 @@ lp_init :: proc(s: ^Solver) {
 	slice.fill(s.lp_col_of_int, -1)
 	s.lp_cols = make([dynamic]LP_Col, a)
 	s.lp_rows = make([dynamic]LP_Row, a)
+	s.lp_waiting = make([dynamic]LP_Row, a)
 	s.lp_row_cols = make([dynamic]int, a)
 	s.lp_row_coefs = make([dynamic]int, a)
 	s.lp_pool = make([dynamic]Int_Linear, a)
 	s.lp_pool_level = make([dynamic]int, a)
 	s.lp_conflict = make([dynamic]Literal, a)
 	s.lp_touched = make([dynamic]int, a)
+	s.lp_violated = make([dynamic]LP_Violated, a)
+	level2 := s.linearization_level >= 2
 
 	for c in f.linears {
 		row := LP_Row {
@@ -113,7 +156,7 @@ lp_init :: proc(s: ^Solver) {
 			lp_add_bool_term(s, l, c.weights[i], &row.rhs)
 		}
 		row.end = len(s.lp_row_cols)
-		append(&s.lp_rows, row)
+		append(&s.lp_rows if level2 else &s.lp_waiting, row)
 	}
 	for c in f.int_linears {
 		row := LP_Row {
@@ -132,30 +175,92 @@ lp_init :: proc(s: ^Solver) {
 		append(&s.lp_rows, row)
 	}
 
+	// at-most-one groups: sum of the literals <= 1
+	cliques, clique_work := find_cliques(f, a)
+	defer cliques_destroy(&cliques)
+	s.search_work += clique_work
+	for i in 0 ..< len(cliques.start) - 1 {
+		row := LP_Row {
+			start = len(s.lp_row_cols),
+			rhs   = 1,
+		}
+		for l in cliques.lits[cliques.start[i]:cliques.start[i + 1]] {
+			lp_add_bool_term(s, l, 1, &row.rhs)
+		}
+		row.end = len(s.lp_row_cols)
+		append(&s.lp_waiting, row)
+	}
+	// the other clauses, at level 2: sum of the literals >= 1, as
+	// -sum <= -1. A clause with a literal twice counts it once; one with x
+	// and ¬x always holds.
+	if level2 {
+		clause: for c, ci in f.clauses {
+			if cliques.covered[ci] || len(c) < 2 {
+				continue
+			}
+			for l, i in c {
+				for l2 in c[:i] {
+					if l2 == lit_not(l) {
+						continue clause
+					}
+				}
+			}
+			row := LP_Row {
+				start = len(s.lp_row_cols),
+				rhs   = -1,
+			}
+			each: for l, i in c {
+				for l2 in c[:i] {
+					if l2 == l {
+						continue each
+					}
+				}
+				lp_add_bool_term(s, l, -1, &row.rhs)
+			}
+			row.end = len(s.lp_row_cols)
+			append(&s.lp_waiting, row)
+		}
+	}
+
 	// each row's range over the domains, for the bound of a row that's off
 	for &row in s.lp_rows {
-		least, most: i128
-		for p in row.start ..< row.end {
-			lo, hi := lp_col_domain(s, s.lp_row_cols[p])
-			coef := i128(s.lp_row_coefs[p])
-			least += min(coef * i128(lo), coef * i128(hi))
-			most += max(coef * i128(lo), coef * i128(hi))
-		}
-		row.least, row.most = int(least), int(most)
+		lp_row_range(s, &row)
+	}
+	for &row in s.lp_waiting {
+		lp_row_range(s, &row)
 	}
 
 	rows := make([]int, len(s.lp_row_cols))
+	cols := make([]int, len(s.lp_row_cols))
 	vals := make([]f64, len(s.lp_row_cols))
 	defer delete(rows)
+	defer delete(cols)
 	defer delete(vals)
+	nnz := 0
 	for row, i in s.lp_rows {
 		for p in row.start ..< row.end {
-			rows[p] = i
-			vals[p] = f64(s.lp_row_coefs[p])
+			rows[nnz] = i
+			vals[nnz] = f64(s.lp_row_coefs[p])
+			cols[nnz] = s.lp_row_cols[p]
+			nnz += 1
 		}
 	}
-	s.lp = lp_make(len(s.lp_rows), len(s.lp_cols), rows, s.lp_row_cols[:], vals, a)
+	s.lp = lp_make(len(s.lp_rows), len(s.lp_cols), rows[:nnz], cols[:nnz], vals[:nnz], a)
 	s.lp_acc = make([]i128, len(s.lp_cols), a)
+}
+
+// lp_row_range sets row's least and most: the smallest and largest values
+// its sum takes over the domains.
+@(private)
+lp_row_range :: proc(s: ^Solver, row: ^LP_Row) {
+	least, most: i128
+	for p in row.start ..< row.end {
+		lo, hi := lp_col_domain(s, s.lp_row_cols[p])
+		coef := i128(s.lp_row_coefs[p])
+		least += min(coef * i128(lo), coef * i128(hi))
+		most += max(coef * i128(lo), coef * i128(hi))
+	}
+	row.least, row.most = int(least), int(most)
 }
 
 // lp_bool_col and lp_int_col return a variable's column, adding it if it has
@@ -230,6 +335,8 @@ lp_destroy_state :: proc(s: ^Solver) {
 	delete(s.lp_col_of_int, a)
 	delete(s.lp_cols)
 	delete(s.lp_rows)
+	delete(s.lp_waiting)
+	delete(s.lp_violated)
 	delete(s.lp_row_cols)
 	delete(s.lp_row_coefs)
 	lp_pool_pop(s, -1)
@@ -273,11 +380,8 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 	if s.lp_objective >= 0 && s.lp_col_of_int[s.lp_objective] >= 0 {
 		lp.cost[s.lp_col_of_int[s.lp_objective]] = 1
 	}
-	for row, i in s.lp_rows {
-		b := row.rhs if lp_row_active(s, row) else row.most
-		lp.b[i] = f64(b)
-		lp.lo[n + i] = 0
-		lp.hi[n + i] = f64(max(0, b - row.least))
+	for _, i in s.lp_rows {
+		lp_set_row(s, i)
 	}
 
 	s.lp_calls += 1
@@ -307,6 +411,95 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 		return lp_derive(s, lp.y)
 	}
 	return NO_REASON
+}
+
+// lp_set_row sets row i's b and slack bounds in the LP: the row's own bound
+// while it's on, the largest value its sum can take while it's off.
+@(private)
+lp_set_row :: proc(s: ^Solver, i: int) {
+	row := s.lp_rows[i]
+	n := s.lp.n
+	b := row.rhs if lp_row_active(s, row) else row.most
+	s.lp.b[i] = f64(b)
+	s.lp.lo[n + i] = 0
+	s.lp.hi[n + i] = f64(max(0, b - row.least))
+}
+
+// LP_ADD_ROWS is the most waiting rows one round of lp_add_violated adds.
+@(private)
+LP_ADD_ROWS :: 64
+
+// LP_VIOLATION is how far past its bound a waiting row must be, at the LP's
+// solution, to be added.
+@(private)
+LP_VIOLATION :: 1e-6
+
+// LP_Violated is a waiting row the LP's solution breaks, and by how much: the
+// violation over the length of the row's coefficients (how far the solution
+// is from the row's hyperplane, CP-SAT's efficacy).
+@(private)
+LP_Violated :: struct {
+	index:    int, // into lp_waiting
+	efficacy: f64,
+}
+
+// lp_add_violated moves the waiting rows the LP's current solution breaks
+// most, up to LP_ADD_ROWS of them, into the LP, and reports whether it moved
+// any. Only rows that are on can be broken: an off row's bound is the
+// largest value its sum can take.
+@(private)
+lp_add_violated :: proc(s: ^Solver) -> bool {
+	lp := &s.lp
+	clear(&s.lp_violated)
+	scanned := 0
+	for row, i in s.lp_waiting {
+		scanned += row.end - row.start
+		activity, norm: f64
+		for p in row.start ..< row.end {
+			coef := f64(s.lp_row_coefs[p])
+			activity += coef * lp.x[s.lp_row_cols[p]]
+			norm += coef * coef
+		}
+		over := activity - f64(row.rhs)
+		if over > LP_VIOLATION && lp_row_active(s, row) {
+			append(&s.lp_violated, LP_Violated{i, over / math.sqrt(norm)})
+		}
+	}
+	lp.work += LP_SPARSE_WORK * scanned
+	if len(s.lp_violated) == 0 {
+		return false
+	}
+	slice.sort_by(s.lp_violated[:], proc(a, b: LP_Violated) -> bool {
+		return a.efficacy > b.efficacy || a.efficacy == b.efficacy && a.index < b.index
+	})
+	chosen := s.lp_violated[:min(len(s.lp_violated), LP_ADD_ROWS)]
+
+	rows, cols: [dynamic]int
+	vals: [dynamic]f64
+	defer delete(rows)
+	defer delete(cols)
+	defer delete(vals)
+	first := len(s.lp_rows)
+	for v, k in chosen {
+		row := s.lp_waiting[v.index]
+		for p in row.start ..< row.end {
+			append(&rows, k)
+			append(&cols, s.lp_row_cols[p])
+			append(&vals, f64(s.lp_row_coefs[p]))
+		}
+		append(&s.lp_rows, row)
+	}
+	lp_add_rows(lp, len(chosen), rows[:], cols[:], vals[:], s.allocator)
+	for i in first ..< len(s.lp_rows) {
+		lp_set_row(s, i)
+	}
+	// out of the waiting list, last index first so the others stay put
+	slice.sort_by(chosen, proc(a, b: LP_Violated) -> bool {return a.index > b.index})
+	for v in chosen {
+		unordered_remove(&s.lp_waiting, v.index)
+	}
+	s.lp_rows_added += len(chosen)
+	return true
 }
 
 // lp_derive adds up the rows with the multipliers mu (>= 0), scaled and
