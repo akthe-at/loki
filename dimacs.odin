@@ -20,7 +20,8 @@ Parse_Error :: enum {
 	Bad_Term, // a weight or literal that isn't one, or a product of literals
 	Bad_Operator, // not >= or =
 	Missing_Semicolon,
-	Objective_Not_Supported, // a min: line; loki reads decision problems only
+	Objective_Not_Supported, // a min: line, which parse_opb_string doesn't read (parse_opb_model_string does)
+	Duplicate_Objective, // a second min: line
 	Weight_Too_Large, // over SUM_LIMIT, alone or added up
 	Wrong_Constraint_Count,
 }

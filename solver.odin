@@ -649,6 +649,7 @@ solve :: proc(s: ^Solver) -> Result {
 // assumptions that is already Unsat with the formula; if it is empty, the
 // formula is Unsat on its own, and every later solve returns .Unsat.
 solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
+	start := time.tick_now() // the time limit counts the LP's setup too
 	clear(&s.failed_assumptions)
 	if s.proven_unsat {
 		return .Unsat
@@ -666,11 +667,6 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 	interval := s.reduce_first
 	next_reduce := s.conflicts + s.reduce_first
 	conflicts_since_restart := 0
-	start := time.tick_now()
-	start_conflicts := s.conflicts
-	if s.lp_time == 0 {
-		s.solve_start = start // the LP's budget counts from the first solve
-	}
 
 	for {
 		// Limits: checked once per propagate, so between any two conflicts.
@@ -684,6 +680,9 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 		when LOKI_PROFILE {t0 := time.tick_now()}
 		confl := propagate(s)
 		when LOKI_PROFILE {s.prop_time += time.tick_since(t0)}
+		if confl == NO_REASON && s.qhead < len(s.trail) {
+			continue // propagate stopped at a limit: the check above ends the search
+		}
 
 		// At a fixpoint, the LP gets a look before the next decision. What it
 		// assigns needs propagating, so go round again.

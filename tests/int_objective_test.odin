@@ -253,7 +253,13 @@ int_objective_brute_force :: proc(t: ^testing.T) {
 			defer loki.model_destroy(&m)
 			b: Obj_Built
 			build_obj(&m, r, &b)
-			result, cost, solution := loki.model_minimize(&m, goal_of(r, &b, 0))
+			search: loki.Search
+			result, cost, solution := loki.model_minimize(
+				&m,
+				goal_of(r, &b, 0),
+				context.allocator,
+				&search,
+			)
 			defer delete(solution)
 			if !testing.expectf(
 				t,
@@ -284,7 +290,13 @@ int_objective_brute_force :: proc(t: ^testing.T) {
 			defer loki.model_destroy(&m)
 			b: Obj_Built
 			build_obj(&m, r, &b)
-			result, value, solution := loki.model_maximize(&m, goal_of(r, &b, 0))
+			search: loki.Search
+			result, value, solution := loki.model_maximize(
+				&m,
+				goal_of(r, &b, 0),
+				context.allocator,
+				&search,
+			)
 			defer delete(solution)
 			testing.expectf(t, result == want, "round %d maximize: %v, want %v", round, result, want)
 			if result == .Sat {
@@ -307,7 +319,13 @@ int_objective_brute_force :: proc(t: ^testing.T) {
 			b: Obj_Built
 			build_obj(&m, r, &b)
 			goals := [2]loki.Goal{goal_of(r, &b, 0), goal_of(r, &b, 1)}
-			result, costs, solution := loki.model_minimize_lex(&m, goals[:])
+			search: loki.Search
+			result, costs, solution := loki.model_minimize_lex(
+				&m,
+				goals[:],
+				context.allocator,
+				&search,
+			)
 			defer delete(costs)
 			defer delete(solution)
 			testing.expectf(t, result == want, "round %d lex: %v, want %v", round, result, want)

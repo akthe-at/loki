@@ -2,6 +2,7 @@ package tests
 
 import loki ".."
 import "base:intrinsics"
+import "core:log"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -132,3 +133,48 @@ solver_works_after_a_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, s2.conflicts, 100)
 	testing.expect_value(t, len(s2.failed_assumptions), 0)
 }
+// The stop flag in the middle of one long propagation pass: x < y and y < x
+// over 0..60,000, about 120,000 bound changes in a single pass, stopped by
+// another thread 20 ms in.
+@(test)
+stop_flag_stops_a_long_propagation :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	x := loki.new_int_var(&m, 0, 60_000)
+	y := loki.new_int_var(&m, 0, 60_000)
+	loki.add_int_linear(&m, {x, y}, {1, -1}, .Le, -1)
+	loki.add_int_linear(&m, {y, x}, {1, -1}, .Le, -1)
+
+	// First how long the whole pass takes, to know the stop came early.
+	whole: time.Duration
+	{
+		s := loki.solver_make(&m.formula)
+		defer loki.solver_destroy(&s)
+		s.linearization_level = 0
+		start := time.tick_now()
+		testing.expect_value(t, loki.solve(&s), loki.Result.Unsat)
+		whole = time.tick_since(start)
+	}
+	if whole < 200 * time.Millisecond {
+		log.infof("the pass took %v: too fast for this test to tell", whole)
+		return
+	}
+
+	s := loki.solver_make(&m.formula)
+	defer loki.solver_destroy(&s)
+	s.linearization_level = 0
+	stop := false
+	s.stop = &stop
+	stopper := thread.create_and_start_with_data(&stop, proc(data: rawptr) {
+		time.sleep(20 * time.Millisecond)
+		intrinsics.atomic_store((^bool)(data), true)
+	})
+	defer thread.destroy(stopper)
+	start := time.tick_now()
+	testing.expect_value(t, loki.solve(&s), loki.Result.Unknown)
+	took := time.tick_since(start)
+	thread.join(stopper)
+	testing.expectf(t, took < whole / 2, "stopped after %v of a %v pass", took, whole)
+}
+

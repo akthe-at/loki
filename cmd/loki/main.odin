@@ -19,8 +19,11 @@ USAGE :: `usage: loki [options] <file.cnf | file.opb>
   --max-conflicts N    stop after N conflicts
   --time-limit S       stop after S seconds (like 2 or 0.5)
 
-A .opb file is read as OPB, anything else as DIMACS CNF. A solve that hits a
-limit, or gets Ctrl-C or SIGTERM, stops cleanly and reports Unknown.
+A .opb file is read as OPB, anything else as DIMACS CNF. An OPB file with a
+min: line is optimized: each better solution prints "o <cost>", and the
+answer is OPTIMUM FOUND once no better one exists. A solve that hits a limit,
+or gets Ctrl-C or SIGTERM, stops cleanly and reports Unknown, or for an
+objective the best solution so far (SATISFIABLE).
 
 Solver settings come from the environment: LOKI_RESTARTS=luby|geometric,
 LOKI_MINIMIZE=none|local|recursive, LOKI_PHASE_SAVING=0.
@@ -121,7 +124,21 @@ main :: proc() {
 	f: loki.Formula
 	err: loki.Parse_Error
 	if opb {
-		f, err = loki.parse_opb(path)
+		m: loki.Model
+		objective: loki.Goal
+		has_objective: bool
+		m, objective, has_objective, err = loki.parse_opb_model(path)
+		defer delete(objective.lits)
+		defer delete(objective.weights)
+		if err == nil && has_objective {
+			defer loki.model_destroy(&m)
+			libc.signal(libc.SIGINT, on_signal)
+			libc.signal(libc.SIGTERM, on_signal)
+			optimize(&m, objective, max_conflicts, max_work, time_limit, format)
+			return
+		}
+		f = m.formula
+		delete(m.rules)
 	} else {
 		f, err = loki.parse_dimacs(path)
 	}
@@ -150,6 +167,73 @@ main :: proc() {
 	case .Competition, .Gophersat:
 		print_answer(loki.solve(&s), s.values[:], opb, format)
 	}
+}
+
+// optimize minimizes an OPB file's objective and prints the answer. The
+// solver settings from the environment don't apply here.
+optimize :: proc(
+	m: ^loki.Model,
+	objective: loki.Goal,
+	max_conflicts: int,
+	max_work: f64,
+	time_limit: time.Duration,
+	format: Format,
+) {
+	print_cost :: proc(data: rawptr, costs: []int) {
+		fmt.printf("o %d\n", costs[0])
+	}
+	search := loki.Search {
+		time_limit             = time_limit,
+		max_conflicts          = max_conflicts,
+		max_deterministic_time = max_work,
+		stop                   = &stop_requested,
+		on_solution            = print_cost,
+	}
+	n := int(m.formula.num_vars) // the file's variables; the solve adds its own
+	start := time.now()
+	result, cost, solution := loki.model_minimize(m, objective, context.allocator, &search)
+	defer delete(solution)
+	elapsed := time.since(start)
+
+	if format == .Stats {
+		fmt.println("result:   ", result)
+		if result == .Sat {
+			fmt.println("cost:     ", cost)
+			fmt.println("optimal:  ", search.optimal)
+			fmt.println("bound:    ", search.bound)
+			check := loki.formula_satisfied(m.formula, solution)
+			fmt.println("check:    ", "ok" if check else "FAILED")
+		}
+		fmt.println("solutions:", search.solutions)
+		fmt.println("conflicts:", search.conflicts)
+		fmt.printf(
+			"time:      %.2f ms (deterministic: %.2f)\n",
+			time.duration_milliseconds(elapsed),
+			search.deterministic_time,
+		)
+		return
+	}
+
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	switch result {
+	case .Unsat:
+		strings.write_string(&b, "s UNSATISFIABLE\n")
+	case .Unknown:
+		strings.write_string(&b, "s UNKNOWN\n")
+	case .Sat:
+		strings.write_string(&b, "s OPTIMUM FOUND\nv " if search.optimal else "s SATISFIABLE\nv ")
+		for i in 0 ..< n {
+			if !solution[i] {
+				strings.write_byte(&b, '-')
+			}
+			strings.write_byte(&b, 'x')
+			strings.write_int(&b, i + 1)
+			strings.write_byte(&b, ' ')
+		}
+		strings.write_byte(&b, '\n')
+	}
+	fmt.print(strings.to_string(b))
 }
 
 // apply_env_settings reads the solver settings from the environment (CLI only;
