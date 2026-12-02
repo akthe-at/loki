@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:math/rand"
 import "core:slice"
 import "core:testing"
+import "core:time"
 
 // Obj_Model is a small random model with a random goal, kept as plain numbers
 // so the test can find the optimum without loki.
@@ -497,4 +498,150 @@ objective_accepts_a_span_of_a_quarter :: proc(t: ^testing.T) {
 	defer delete(solution)
 	testing.expect_value(t, result, loki.Result.Sat)
 	testing.expect_value(t, value, loki.SUM_LIMIT / 4)
+}
+
+// Two small models where a sum the LP derived once dropped a variable it
+// still had (a variable whose terms cancelled and came back was divided
+// twice by the gcd): the LP then reported the first infeasible and stopped
+// the second short of its optimum. With the LP on and off, each must reach
+// the optimum brute force finds. Four variables in 0..5, rows "sum <= k".
+@(test)
+int_objective_lp_matches_brute_force :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second) // if a search ran away
+	Case :: struct {
+		rows:      [][4]int,
+		k:         []int,
+		objective: [4]int,
+	}
+	cases := []Case {
+		{rows = {{-2, 3, -3, -2}, {-1, -2, 2, 2}, {3, -2, 0, 3}}, k = {-4, -4, 3}, objective = {1, -1, 0, -2}},
+		{
+			rows = {{-1, -3, -2, 2}, {2, 3, -1, -2}, {-3, 1, -2, -1}, {2, 1, -2, -3}, {-3, -3, -2, -2}},
+			k = {-5, -3, -2, 0, -2},
+			objective = {-2, 0, 2, -1},
+		},
+	}
+	for c, ci in cases {
+		// brute force
+		best, found := 0, false
+		for a in 0 ..< 6 * 6 * 6 * 6 {
+			x := [4]int{a % 6, a / 6 % 6, a / 36 % 6, a / 216}
+			ok := true
+			for row, i in c.rows {
+				sum := 0
+				for j in 0 ..< 4 {
+					sum += row[j] * x[j]
+				}
+				ok &&= sum <= c.k[i]
+			}
+			if !ok {
+				continue
+			}
+			cost := 0
+			for j in 0 ..< 4 {
+				cost += c.objective[j] * x[j]
+			}
+			if !found || cost < best {
+				best, found = cost, true
+			}
+		}
+		testing.expectf(t, found, "case %d: brute force found no solution", ci)
+
+		for level in 0 ..= 1 {
+			m: loki.Model
+			defer loki.model_destroy(&m)
+			v: [4]loki.Int_Var
+			for &x in v {
+				x = loki.new_int_var(&m, 0, 5)
+			}
+			for &row, i in c.rows {
+				loki.add_int_linear(&m, v[:], row[:], .Le, c.k[i])
+			}
+			objective := c.objective
+			search := loki.Search {
+				linearization_level = level,
+				max_conflicts       = 100_000, // backstop
+			}
+			result, cost, solution := loki.model_minimize(&m, {vars = v[:], coefs = objective[:]}, context.allocator, &search)
+			defer delete(solution)
+			testing.expectf(t, result == .Sat && search.optimal && cost == best, "case %d, LP level %d: %v, cost %d, optimal %v; brute force: %d", ci, level, result, cost, search.optimal, best)
+		}
+	}
+}
+
+// The same against brute force, on 1,000 random models with enough rows over
+// the same few variables for the LP's sums to cancel terms and bring them
+// back (the models above came from this): three or four variables in 0..5,
+// three to five rows, a random goal, the LP on.
+@(test)
+int_objective_lp_random_matches_brute_force :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second) // well under 1 s
+	rand.reset(1)
+	for round in 0 ..< 1000 {
+		n := 3 + rand.int_max(2)
+		rows := make([][4]int, 3 + rand.int_max(3))
+		defer delete(rows)
+		k := make([]int, len(rows))
+		defer delete(k)
+		for &row, i in rows {
+			for j in 0 ..< n {
+				row[j] = rand.int_max(7) - 3
+			}
+			k[i] = rand.int_max(11) - 5
+		}
+		objective: [4]int
+		for j in 0 ..< n {
+			objective[j] = rand.int_max(5) - 2
+		}
+
+		best, found := 0, false
+		size := 1
+		for _ in 0 ..< n {
+			size *= 6
+		}
+		for a in 0 ..< size {
+			x: [4]int
+			rest := a
+			for j in 0 ..< n {
+				x[j] = rest % 6
+				rest /= 6
+			}
+			ok := true
+			for row, i in rows {
+				sum := 0
+				for j in 0 ..< n {
+					sum += row[j] * x[j]
+				}
+				ok &&= sum <= k[i]
+			}
+			cost := 0
+			for j in 0 ..< n {
+				cost += objective[j] * x[j]
+			}
+			if ok && (!found || cost < best) {
+				best, found = cost, true
+			}
+		}
+
+		m: loki.Model
+		defer loki.model_destroy(&m)
+		v: [4]loki.Int_Var
+		for j in 0 ..< n {
+			v[j] = loki.new_int_var(&m, 0, 5)
+		}
+		for &row, i in rows {
+			loki.add_int_linear(&m, v[:n], row[:n], .Le, k[i])
+		}
+		search := loki.Search {
+			linearization_level = 1,
+			no_lns              = true,
+			max_conflicts       = 100_000, // backstop
+		}
+		result, cost, solution := loki.model_minimize(&m, {vars = v[:n], coefs = objective[:n]}, context.allocator, &search)
+		defer delete(solution)
+		ok := result == .Sat && search.optimal && cost == best if found else result == .Unsat
+		if !testing.expectf(t, ok, "round %d: %v, cost %d, optimal %v; brute force: found %v, best %d", round, result, cost, search.optimal, found, best) {
+			return
+		}
+	}
 }

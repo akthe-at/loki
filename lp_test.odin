@@ -543,6 +543,37 @@ lp_combine_rounds_down :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.k, 1)
 }
 
+// A column whose sum cancels to 0 and then comes back counts once: x + y <=
+// 3, -x - z <= -1 and -2x - y + z <= -4 add up to -2x <= -2, which is x >= 1
+// (x = 2, y = 1, z = 0 meets all three). x cancels after the second row and
+// the third brings it back; counted twice, the gcd division would hit it
+// twice and leave 0 <= -1, a conflict in a model with solutions.
+@(test)
+lp_combine_counts_a_column_once :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	x := new_int_var(&m, 0, 5)
+	y := new_int_var(&m, 0, 5)
+	z := new_int_var(&m, 0, 5)
+	add_int_linear(&m, {x, y}, {1, 1}, .Le, 3)
+	add_int_linear(&m, {x, z}, {-1, -1}, .Le, -1)
+	add_int_linear(&m, {x, y, z}, {-2, -1, 1}, .Le, -4)
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+	lp_init(&s)
+	s.lp_ready = true
+
+	c, ok := lp_combine(&s, {1, 1, 1}, 1)
+	testing.expect(t, ok)
+	append(&s.lp_pool, c)
+	append(&s.lp_pool_level, 0)
+	testing.expectf(t, slice.equal(c.vars, []Int_Var{x}) && slice.equal(c.coefs, []int{-1}), "vars %v, coefs %v", c.vars, c.coefs)
+	testing.expect_value(t, c.k, -1)
+	for a in s.lp_acc {
+		testing.expect_value(t, a, 0) // left clean for the next sum
+	}
+}
+
 // a + b, b + c, a + c each at most 1, and a + b + c at least 2, all only while
 // e holds: bounds alone see nothing wrong, but the LP adds the first three
 // (2(a + b + c) <= 3) and finds a conflict whose clause is just ¬e. The

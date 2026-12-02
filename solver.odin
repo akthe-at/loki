@@ -197,6 +197,7 @@ Solver :: struct {
 	lp_pool_level:          [dynamic]int, // by pool entry: the level it was made at
 	lp_conflict:            [dynamic]Literal,
 	lp_acc:                 []i128, // scratch, by column
+	lp_marked:              []bool, // scratch, by column: in lp_touched (see lp_combine)
 	lp_touched:             [dynamic]int,
 	var_inc:                f64,
 	// Result of the last solve

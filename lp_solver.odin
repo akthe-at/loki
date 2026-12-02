@@ -251,6 +251,7 @@ lp_init :: proc(s: ^Solver) {
 	}
 	s.lp = lp_make(len(s.lp_rows), len(s.lp_cols), rows[:nnz], cols[:nnz], vals[:nnz], a)
 	s.lp_acc = make([]i128, len(s.lp_cols), a)
+	s.lp_marked = make([]bool, len(s.lp_cols), a)
 }
 
 // lp_row_range sets row's least and most: the smallest and largest values
@@ -349,6 +350,7 @@ lp_destroy_state :: proc(s: ^Solver) {
 	delete(s.lp_conflict)
 	delete(s.lp_touched)
 	delete(s.lp_acc, a)
+	delete(s.lp_marked, a)
 }
 
 // lp_row_active reports whether every enforcement literal of row is true.
@@ -601,11 +603,18 @@ lp_combine :: proc(s: ^Solver, mu: []f64, scale: f64) -> (c: Int_Linear, ok: boo
 		}
 		for p in row.start ..< row.end {
 			col := s.lp_row_cols[p]
-			if acc[col] == 0 {
+			// Marked, not "acc[col] == 0": a sum can cancel to 0 and come
+			// back, and a column listed twice would be divided by the gcd
+			// twice below.
+			if !s.lp_marked[col] {
+				s.lp_marked[col] = true
 				append(&s.lp_touched, col)
 			}
 			acc[col] += m * i128(s.lp_row_coefs[p])
 		}
+	}
+	for col in s.lp_touched {
+		s.lp_marked[col] = false
 	}
 
 	// Chvatal-Gomory rounding: every column is an integer, so dividing by the
