@@ -30,6 +30,7 @@ what's in it, roughly in the order I built it:
 - OPB files: the standard text format for pseudo-Boolean problems (clauses plus weighted sums), so you can hand loki a problem written by some other program. The CLI can print its answer in the standard competition format too, which is what scripts that call solvers usually expect
 - search limits: a conflict budget, a time limit, and a stop flag. Hit one and you get `Unknown` back instead of waiting forever, and the solver's still good to use after
 - integer variables: `new_int_var(&m, 0, 100)`, or a list of values with holes in it, and `add_int_linear` for things like `3x + 2y - z <= 12`. The solver keeps a lower and upper bound per integer and tightens them directly, explaining each step so it can still learn from conflicts (lazy clause generation). The yes/no literals like `[x >= 5]` only get made when something needs one, so `0..1_000_000_000_000` costs the same as `0..1`. Objectives can mix integers and Booleans now too
+- an LP relaxation, CP-SAT style: a dual simplex runs inside the search and bounds the objective, and since floating point can't be trusted, every conclusion it draws is redone exactly in integers (its multipliers add up the model's own constraints) before the solver learns from it. Knapsack-ish problems that took minutes take milliseconds
 - tests: unit tests for the internals, plus whole solves against the benchmark files
 
 ### how fast?
@@ -204,7 +205,8 @@ scripts/bench.sh                  # run them all and check every answer
 - [x] native linear constraints (weighted sums, with on/off switches)
 - [x] OPB files, competition-format output, and search limits
 - [x] integer variables with lazy clause generation (bounds propagation, literals made on demand)
-- [ ] an LP relaxation, CP-SAT style, for the knapsack-ish problems that bounds alone can't prove fast
+- [x] an LP relaxation, CP-SAT style (dual simplex inside the search, exact integer explanations)
+- [ ] cutting planes and a sparse LP, so big models get the LP too
 - [ ] a C API, so it can be used from other languages
 
 I've got a couple real-world use cases for this at work and in personal projects that I want an alternative to CP-SAT to use with.
