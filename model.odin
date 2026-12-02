@@ -504,6 +504,13 @@ minimize_lex :: proc(
 	defer snapshot_destroy(&snap)
 	s := solver_make(&m.formula)
 	defer solver_destroy(&s)
+	hints_apply(m, &s)
+	if level, ok := search.linearization_level.?; ok {
+		s.linearization_level = level
+	}
+	s.lp_phase = search.lp_phase
+	s.lp_root = search.lp_root
+	s.stop = search.stop
 	if len(bounds) > 0 {
 		s.lp_objective = i32(bounds[0].slack)
 	}

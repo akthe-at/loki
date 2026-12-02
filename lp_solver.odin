@@ -371,6 +371,12 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 	t0 := time.tick_now()
 	defer s.lp_time += time.tick_since(t0)
 	lp := &s.lp
+	full_root := s.lp_root != .Capped && decision_level(s) == 0
+	if full_root && !s.lp_root_loaded {
+		lp_load_waiting(s)
+		s.lp_root_loaded = true
+	}
+	root_work := lp.work
 	n := len(s.lp_cols)
 	for col in 0 ..< n {
 		lo, hi := lp_col_bounds(s, col)
@@ -385,7 +391,36 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 	}
 
 	s.lp_calls += 1
-	status := lp_solve(lp, LP_ITERATIONS)
+	lp.work += LP_SPARSE_WORK * (n + len(s.lp_rows)) // setting the bounds above
+	// Solve; then, at an optimum, add the waiting rows it breaks and go on
+	// from the same basis while the pivot and search budgets allow it.
+	status: LP_Status
+	left := LP_ITERATIONS
+	s.lp_root_end = 0
+	if decision_level(s) == 0 {
+		if s.lp_root == .Capped {
+			left = LP_ROOT_ITERATIONS
+		} else if allowance := LP_ROOT_WORK / LP_WORK_SECONDS - f64(s.lp_root_spent); allowance >= 1 {
+			left = max(int) // the work allowance stops it instead
+			s.lp_root_end = lp.work + int(allowance)
+		}
+	}
+	defer s.lp_root_end = 0
+	lp.interrupt = lp_interrupt if s.limits_armed || s.lp_root_end > 0 else nil
+	lp.interrupt_data = s
+	for {
+		before := lp.iterations
+		status = lp_solve(lp, left)
+		left -= lp.iterations - before
+		if status != .Optimal || left <= 0 ||
+		   s.limits_armed && limit_reached(s) ||
+		   !lp_add_violated(s) {
+			break
+		}
+	}
+	if full_root {
+		s.lp_root_spent += lp.work - root_work
+	}
 	s.lp_has_solution = status == .Optimal // its values guide the next integer decision
 	switch status {
 	case .Iteration_Limit:
@@ -748,4 +783,43 @@ lp_backtrack :: proc(s: ^Solver, level: int) {
 		i -= 1
 	}
 	lp_pool_pop(s, i)
+}
+
+// lp_interrupt stops the simplex at the search's limits (see limit_reached).
+@(private)
+lp_interrupt :: proc(data: rawptr) -> bool {
+	s := (^Solver)(data)
+	if s.lp_root_end > 0 && s.lp.work >= s.lp_root_end {
+		return true // the root's allowance is spent
+	}
+	return s.limits_armed && limit_reached(s)
+}
+
+// lp_load_waiting moves every waiting row into the LP, for the .Full root
+// policies.
+@(private)
+lp_load_waiting :: proc(s: ^Solver) {
+	if len(s.lp_waiting) == 0 {
+		return
+	}
+	rows, cols: [dynamic]int
+	vals: [dynamic]f64
+	defer delete(rows)
+	defer delete(cols)
+	defer delete(vals)
+	first := len(s.lp_rows)
+	for row, k in s.lp_waiting {
+		for p in row.start ..< row.end {
+			append(&rows, k)
+			append(&cols, s.lp_row_cols[p])
+			append(&vals, f64(s.lp_row_coefs[p]))
+		}
+		append(&s.lp_rows, row)
+	}
+	lp_add_rows(&s.lp, len(s.lp_waiting), rows[:], cols[:], vals[:], s.allocator)
+	for i in first ..< len(s.lp_rows) {
+		lp_set_row(s, i)
+	}
+	s.lp_rows_added += len(s.lp_waiting)
+	clear(&s.lp_waiting)
 }

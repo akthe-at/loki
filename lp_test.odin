@@ -1133,3 +1133,102 @@ lp_basis_keeps_the_lu_sparse :: proc(t: ^testing.T) {
 	testing.expectf(t, factor <= 3 * K, "the LU has %d nonzeros, the matrix %d", factor, 3 * K - 2)
 }
 
+// lp_phase: a Boolean is tried first at the side of 1/2 the LP's optimum puts
+// it on, over its saved phase. Minimizing 5 * ¬a, the LP has a = 1; a's saved
+// phase says false. With lp_phase the first solution has a, without it the
+// phase wins.
+@(test)
+lp_phase_guides_booleans :: proc(t: ^testing.T) {
+	for on in ([2]bool{false, true}) {
+		m: Model
+		defer model_destroy(&m)
+		a := new_bool_var(&m)
+		b := new_bool_var(&m)
+		add_clause(&m, a, b) // something to search
+		gb := goal_bound_make(&m, {lits = {lit_not(a)}, weights = {5}})
+		s := solver_make(&m.formula)
+		defer solver_destroy(&s)
+		s.lp_objective = i32(gb.slack)
+		s.lp_phase = on
+		solver_set_phase(&s, lit_not(a))
+		testing.expect_value(t, solve(&s), Result.Sat)
+		testing.expectf(t, (s.values[lit_var(a)] == .True) == on, "lp_phase %v: a = %v", on, s.values[lit_var(a)])
+	}
+}
+
+// The root policies, on the root LP of a 1,000-node independent set (2,000
+// or so at-most-one rows, about 2,900 pivots to its optimum):
+// .Capped stops at LP_ROOT_ITERATIONS; .Full loads every waiting row and runs
+// past the cap to the optimum within LP_ROOT_WORK; near the end of its
+// allowance it stops at the allowance; with it spent, level 0 gets what any
+// node gets.
+@(test)
+lp_root_policies :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second) // about 3 s
+	root_work := LP_ROOT_WORK
+	allowance := int(root_work / LP_WORK_SECONDS)
+	Case :: enum {
+		Capped,
+		Full,
+		Nearly_Spent,
+		Spent,
+	}
+	for c in Case {
+		m: Model
+		defer model_destroy(&m)
+		N :: 1000
+		x: [N]Literal
+		for &l in x {
+			l = new_bool_var(&m)
+		}
+		state: u64 = 12345
+		for _ in 0 ..< 3 * N {
+			state = state * 6364136223846793005 + 1442695040888963407
+			a := int((state >> 33) % N)
+			state = state * 6364136223846793005 + 1442695040888963407
+			b := int((state >> 33) % N)
+			if a != b {
+				add_clause(&m, lit_not(x[a]), lit_not(x[b]))
+			}
+		}
+		w: [N]int
+		for &v in w {
+			v = -1
+		}
+		gb := goal_bound_make(&m, {lits = x[:], weights = w[:]})
+		s := solver_make(&m.formula)
+		defer solver_destroy(&s)
+		s.lp_objective = i32(gb.slack)
+		s.lp_root = .Capped if c == .Capped else .Full
+		lp_init(&s)
+		s.lp_ready = true
+		switch c {
+		case .Capped, .Full:
+		case .Nearly_Spent:
+			s.lp_root_spent = allowance - allowance / 1000 // about 0.012 left
+		case .Spent:
+			s.lp_root_spent = allowance
+		}
+		spent_before := s.lp_root_spent
+		testing.expect_value(t, propagate(&s), NO_REASON)
+		lp_propagate(&s)
+		pivots := s.lp.iterations
+		switch c {
+		case .Capped:
+			testing.expectf(t, pivots <= LP_ROOT_ITERATIONS, "capped: %d pivots", pivots)
+			testing.expect(t, len(s.lp_waiting) > 0)
+		case .Full:
+			testing.expect_value(t, len(s.lp_waiting), 0)
+			testing.expectf(t, pivots > LP_ROOT_ITERATIONS, "full: %d pivots", pivots)
+			testing.expect(t, s.lp_has_solution) // it reached the optimum
+			testing.expect(t, s.lp_root_spent > 0 && s.lp_root_spent < allowance)
+		case .Nearly_Spent:
+			testing.expect(t, !s.lp_has_solution) // stopped short of the optimum
+			// it stops at the allowance, give or take one pivot and setup
+			testing.expectf(t, s.lp_root_spent <= allowance + allowance / 100, "spent %d of %d", s.lp_root_spent, allowance)
+			testing.expect(t, s.lp_root_spent > spent_before)
+		case .Spent:
+			testing.expectf(t, pivots <= LP_ITERATIONS, "spent: %d pivots", pivots)
+		}
+	}
+}

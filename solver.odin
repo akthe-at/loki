@@ -180,48 +180,56 @@ Solver :: struct {
 	pair_conflict:          [2]Literal,
 	chain_buffer:           [2]Literal,
 	// The LP relaxation (see lp_solver.odin)
-	has_lp:             bool,
-	lp_ready:           bool, // lp_init has run
-	lp_objective:       i32, // the integer variable the LP minimizes, or -1
-	lp_has_solution:    bool, // the last LP solve ended at an optimum: lp.x guides decisions
-	lp:                 LP,
-	lp_cols:            [dynamic]LP_Col,
-	lp_col_of_var:      []i32, // by variable: its column, or -1
-	lp_col_of_int:      []i32, // by Int_Var: its column, or -1
-	lp_rows:            [dynamic]LP_Row,
-	lp_row_cols:        [dynamic]int,
-	lp_row_coefs:       [dynamic]int,
-	lp_pool:            [dynamic]Int_Linear, // constraints the LP derived, reasons for now
-	lp_pool_level:      [dynamic]int, // by pool entry: the level it was made at
-	lp_conflict:        [dynamic]Literal,
-	lp_acc:             []i128, // scratch, by column
-	lp_touched:         [dynamic]int,
-	var_inc:            f64,
+	has_lp:                 bool,
+	lp_ready:               bool, // lp_init has run
+	lp_objective:           i32, // the integer variable the LP minimizes, or -1
+	lp_has_solution:        bool, // the last LP solve ended at an optimum: lp.x guides decisions
+	lp:                     LP,
+	lp_cols:                [dynamic]LP_Col,
+	lp_col_of_var:          []i32, // by variable: its column, or -1
+	lp_col_of_int:          []i32, // by Int_Var: its column, or -1
+	lp_rows:                [dynamic]LP_Row,
+	lp_waiting:             [dynamic]LP_Row, // rows not in the LP until its solution breaks them
+	lp_violated:            [dynamic]LP_Violated, // scratch for lp_add_violated
+	lp_row_cols:            [dynamic]int,
+	lp_row_coefs:           [dynamic]int,
+	lp_pool:                [dynamic]Int_Linear, // constraints the LP derived, reasons for now
+	lp_pool_level:          [dynamic]int, // by pool entry: the level it was made at
+	lp_conflict:            [dynamic]Literal,
+	lp_acc:                 []i128, // scratch, by column
+	lp_touched:             [dynamic]int,
+	var_inc:                f64,
 	// Result of the last solve
 	failed_assumptions:     [dynamic]Literal,
 	//Statistics
-	conflicts:          int,
-	decisions:          int,
-	restarts:           int,
-	clauses_deleted:    int,
-	reductions:         int,
-	max_literals:       int,
-	tot_literals:       int,
-	prop_time:          time.Duration,
-	pick_time:          time.Duration,
-	analyze_time:       time.Duration,
-	lp_calls:           int, // LP solves
-	lp_time:            time.Duration, // spent in the LP since the solver was made
-	solve_start:        time.Tick, // when the current solve call started
-	lp_prunes:          int, // LP solves that found a conflict or tightened a bound
+	conflicts:              int,
+	decisions:              int,
+	restarts:               int,
+	clauses_deleted:        int,
+	reductions:             int,
+	max_literals:           int,
+	tot_literals:           int,
+	prop_time:              time.Duration,
+	pick_time:              time.Duration,
+	analyze_time:           time.Duration,
+	lp_calls:               int, // LP solves
+	lp_rows_added:          int, // waiting rows moved into the LP
+	lp_root_loaded:         bool, // .Full root policies: the waiting rows are in
+	lp_root_spent:          int, // .Full root policies: LP work spent at level 0
+	lp_root_end:            int, // the LP work this level-0 call stops at, or 0
+	lp_time:                time.Duration, // spent in the LP since the solver was made (wall clock; only reported)
+	lp_prunes:              int, // LP solves that found a conflict or tightened a bound
+	search_work:            int, // work counted for deterministic_time (see SEARCH_WORK_SECONDS)
 	// Settings
-	phase_saving:       bool,
-	restart_schedule:   Restart_Schedule,
-	restart_unit:       int,
-	reduce_first:       int,
-	reduce_inc:         int,
-	minimize:           Minimize_Mode,
-	linearization_level: int, // 0: no LP; 1 (default): an LP when there are integer constraints; 2: also over Boolean sums
+	phase_saving:           bool,
+	restart_schedule:       Restart_Schedule,
+	restart_unit:           int,
+	reduce_first:           int,
+	reduce_inc:             int,
+	minimize:               Minimize_Mode,
+	linearization_level:    int, // 0: no LP; 1 (default): an LP over every sum when there are integer constraints (an objective is one); 2: also when every sum is Boolean
+	lp_phase:               bool, // try each Boolean first at the value the LP's last optimum gives it (see lp_decision); off by default
+	lp_root:                LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy); .Capped by default
 	// Limits
 	max_conflicts:          int, // per solve call; 0 for no limit
 	max_deterministic_time: f64, // per solve call, in deterministic_time's units; 0 for no limit
@@ -688,6 +696,27 @@ solve :: proc(s: ^Solver) -> Result {
 	return solve_with_assumptions(s, nil)
 }
 
+// lp_decision is the literal to decide for v: its saved phase, or with
+// lp_phase, the side of 1/2 the LP's last optimum puts it on, when v has an
+// LP column and the last LP solve reached an optimum (CP-SAT's LP-guided
+// search; integers always take the LP's value, see int_pick_unfixed). At
+// 1/2, or without an LP value, the saved phase decides.
+@(private)
+lp_decision :: proc(s: ^Solver, v: Var) -> Literal {
+	positive := s.polarity[v]
+	if (s.lp_phase || s.lp_root == .Full_Guided) && s.has_lp && s.lp_has_solution && int(v) < len(s.lp_col_of_var) {
+		if col := s.lp_col_of_var[v]; col >= 0 {
+			x := s.lp.x[col]
+			if x > 0.5 + LP_TOL {
+				positive = true
+			} else if x < 0.5 - LP_TOL {
+				positive = false
+			}
+		}
+	}
+	return lit_pos(v) if positive else lit_not(lit_pos(v))
+}
+
 // solver_set_phase makes l the value the solver tries first for its variable,
 // until phase saving replaces it (CP-SAT's hint for one variable). It first
 // returns the solver to level 0, so read any solution before calling it:
@@ -844,7 +873,7 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 				v, ok := pick_unassigned(s)
 				when LOKI_PROFILE {s.pick_time += time.tick_since(t1)}
 				if ok {
-					decision = lit_pos(v) if s.polarity[v] else lit_not(lit_pos(v))
+					decision = lp_decision(s, v)
 				} else {
 					// Every Boolean is set: fix the integers still open.
 					decision, ok = int_pick_unfixed(s)
