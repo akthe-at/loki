@@ -156,7 +156,14 @@ goal_of :: proc(r: Obj_Model, b: ^Obj_Built, k: int) -> loki.Goal {
 // the two goals (goals[1] only breaks ties of goals[0]). best_max is the
 // largest cost of goals[0]. feasible is false when nothing satisfies r.
 @(private = "file")
-obj_brute_force :: proc(r: Obj_Model) -> (feasible: bool, best_min: int, lex: [2]int, best_max: int) {
+obj_brute_force :: proc(
+	r: Obj_Model,
+) -> (
+	feasible: bool,
+	best_min: int,
+	lex: [2]int,
+	best_max: int,
+) {
 	idx: [3]int
 	values: [3]int
 	bools: [2]bool
@@ -202,7 +209,15 @@ obj_brute_force :: proc(r: Obj_Model) -> (feasible: bool, best_min: int, lex: [2
 
 // solution_costs reads both goals' costs from a solution with plain arithmetic.
 @(private = "file")
-solution_costs :: proc(m: ^loki.Model, r: Obj_Model, b: ^Obj_Built, solution: []bool) -> (costs: [2]int, ok: bool) {
+solution_costs :: proc(
+	m: ^loki.Model,
+	r: Obj_Model,
+	b: ^Obj_Built,
+	solution: []bool,
+) -> (
+	costs: [2]int,
+	ok: bool,
+) {
 	values: [3]int
 	bools: [2]bool
 	for i in 0 ..< r.n_ints {
@@ -240,13 +255,28 @@ int_objective_brute_force :: proc(t: ^testing.T) {
 			build_obj(&m, r, &b)
 			result, cost, solution := loki.model_minimize(&m, goal_of(r, &b, 0))
 			defer delete(solution)
-			if !testing.expectf(t, result == want, "round %d minimize: %v, want %v", round, result, want) {
+			if !testing.expectf(
+				t,
+				result == want,
+				"round %d minimize: %v, want %v",
+				round,
+				result,
+				want,
+			) {
 				return
 			}
 			if result == .Sat {
 				got, ok := solution_costs(&m, r, &b, solution)
 				testing.expectf(t, ok, "round %d minimize: solution breaks the model", round)
-				testing.expectf(t, cost == want_min && got[0] == cost, "round %d minimize: cost %d (solution %d), want %d", round, cost, got[0], want_min)
+				testing.expectf(
+					t,
+					cost == want_min && got[0] == cost,
+					"round %d minimize: cost %d (solution %d), want %d",
+					round,
+					cost,
+					got[0],
+					want_min,
+				)
 			}
 		}
 		{
@@ -260,7 +290,15 @@ int_objective_brute_force :: proc(t: ^testing.T) {
 			if result == .Sat {
 				got, ok := solution_costs(&m, r, &b, solution)
 				testing.expectf(t, ok, "round %d maximize: solution breaks the model", round)
-				testing.expectf(t, value == want_max && got[0] == value, "round %d maximize: value %d (solution %d), want %d", round, value, got[0], want_max)
+				testing.expectf(
+					t,
+					value == want_max && got[0] == value,
+					"round %d maximize: value %d (solution %d), want %d",
+					round,
+					value,
+					got[0],
+					want_max,
+				)
 			}
 		}
 		{
@@ -276,8 +314,22 @@ int_objective_brute_force :: proc(t: ^testing.T) {
 			if result == .Sat {
 				got, ok := solution_costs(&m, r, &b, solution)
 				testing.expectf(t, ok, "round %d lex: solution breaks the model", round)
-				testing.expectf(t, costs[0] == want_lex[0] && costs[1] == want_lex[1], "round %d lex: costs %v, want %v", round, costs, want_lex)
-				testing.expectf(t, got[0] == costs[0] && got[1] == costs[1], "round %d lex: solution costs %v, reported %v", round, got, costs)
+				testing.expectf(
+					t,
+					costs[0] == want_lex[0] && costs[1] == want_lex[1],
+					"round %d lex: costs %v, want %v",
+					round,
+					costs,
+					want_lex,
+				)
+				testing.expectf(
+					t,
+					got[0] == costs[0] && got[1] == costs[1],
+					"round %d lex: solution costs %v, reported %v",
+					round,
+					got,
+					costs,
+				)
 			}
 		}
 	}

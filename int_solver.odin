@@ -169,7 +169,10 @@ int_lit_get :: proc(s: ^Solver, x: Int_Var, value: int) -> Literal {
 		return enc[i].lit
 	}
 	l := lit_pos(solver_new_var(s))
-	s.bound_of[lit_var(l)] = Bound_Ref{x = i32(x), value = value}
+	s.bound_of[lit_var(l)] = Bound_Ref {
+		x     = i32(x),
+		value = value,
+	}
 	inject_at(enc, i, Value_Lit{value = value, lit = l})
 	return l
 }
@@ -239,7 +242,10 @@ int_init :: proc(s: ^Solver) -> bool {
 	}
 	for il in f.int_lits {
 		assert(!lit_is_neg(il.lit), "loki: internal error: a negative bound literal")
-		s.bound_of[lit_var(il.lit)] = Bound_Ref{x = i32(il.x), value = il.value}
+		s.bound_of[lit_var(il.lit)] = Bound_Ref {
+			x     = i32(il.x),
+			value = il.value,
+		}
 		append(&s.int_enc[il.x], Value_Lit{value = il.value, lit = il.lit})
 	}
 	for &enc in s.int_enc {
@@ -327,7 +333,15 @@ int_propagate :: proc(s: ^Solver, p: Literal) -> Cref {
 		// [x >= value] is true
 		if br.value > s.int_lb[x] {
 			delta := br.value - s.int_lb[x]
-			append(&s.int_trail, Int_Entry{x = x, old = s.int_lb[x], prev = s.int_lb_entry[x], pos = i32(s.trail_pos[v])})
+			append(
+				&s.int_trail,
+				Int_Entry {
+					x = x,
+					old = s.int_lb[x],
+					prev = s.int_lb_entry[x],
+					pos = i32(s.trail_pos[v]),
+				},
+			)
 			s.int_lb_entry[x] = i32(len(s.int_trail) - 1)
 			s.int_lb[x] = br.value
 			for w in s.int_var_watches[x] {
@@ -342,7 +356,16 @@ int_propagate :: proc(s: ^Solver, p: Literal) -> Cref {
 		below, _ := dom_prev_le(d, br.value - 1)
 		if below < s.int_ub[x] {
 			delta := below - s.int_ub[x]
-			append(&s.int_trail, Int_Entry{x = x, upper = true, old = s.int_ub[x], prev = s.int_ub_entry[x], pos = i32(s.trail_pos[v])})
+			append(
+				&s.int_trail,
+				Int_Entry {
+					x = x,
+					upper = true,
+					old = s.int_ub[x],
+					prev = s.int_ub_entry[x],
+					pos = i32(s.trail_pos[v]),
+				},
+			)
 			s.int_ub_entry[x] = i32(len(s.int_trail) - 1)
 			s.int_ub[x] = below
 			for w in s.int_var_watches[x] {
@@ -471,7 +494,13 @@ int_con :: proc(s: ^Solver, con: u32) -> ^Int_Linear {
 // does this, and one with a single open enforcement literal forces that
 // literal false when it's over k. reason names c.
 @(private)
-int_sum_check :: proc(s: ^Solver, c: ^Int_Linear, slack: int, max_range: int, reason: Cref) -> Cref {
+int_sum_check :: proc(
+	s: ^Solver,
+	c: ^Int_Linear,
+	slack: int,
+	max_range: int,
+	reason: Cref,
+) -> Cref {
 	status, open := enforcement_status(s, c.enforcement)
 	switch status {
 	case .Off, .Open:
@@ -545,7 +574,8 @@ int_linear_explain :: proc(s: ^Solver, con: u32, head: Literal, before: int) -> 
 	head_x := i32(-1)
 	if head != NO_LITERAL {
 		append(buf, head)
-		if !slice.contains(c.enforcement, lit_not(head)) && !slice.contains(c.lits, lit_not(head)) {
+		if !slice.contains(c.enforcement, lit_not(head)) &&
+		   !slice.contains(c.lits, lit_not(head)) {
 			head_x = s.bound_of[lit_var(head)].x
 		}
 	}
@@ -654,7 +684,10 @@ int_pick_unfixed :: proc(s: ^Solver) -> (Literal, bool) {
 		l := int_lit_get(s, Int_Var(x), value)
 		// Inside the bounds, a bound literal is open. If it weren't, the
 		// bounds would be wrong, and deciding it would corrupt the trail.
-		ensure(lit_value(s, l) == .Undef, "loki: internal error: deciding a bound literal that is set")
+		ensure(
+			lit_value(s, l) == .Undef,
+			"loki: internal error: deciding a bound literal that is set",
+		)
 		return lit_not(l) if target < ub else l, true
 	}
 	return NO_LITERAL, false

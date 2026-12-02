@@ -76,7 +76,12 @@ opb_rejects_bad_files :: proc(t: ^testing.T) {
 	for c in cases {
 		f, err := loki.parse_opb_string(c.text)
 		testing.expectf(t, err == c.want, "%q: got %v, want %v", c.text, err, c.want)
-		testing.expectf(t, len(f.clauses) == 0 && len(f.linears) == 0, "%q: formula not empty", c.text)
+		testing.expectf(
+			t,
+			len(f.clauses) == 0 && len(f.linears) == 0,
+			"%q: formula not empty",
+			c.text,
+		)
 		loki.formula_destroy(&f)
 	}
 }
@@ -192,7 +197,15 @@ opb_matches_brute_force :: proc(t: ^testing.T) {
 		s := loki.solver_make(&f)
 		defer loki.solver_destroy(&s)
 		got := loki.solve(&s)
-		if !testing.expectf(t, got == want, "case %d: got %v, want %v\n%s", case_i, got, want, text) {
+		if !testing.expectf(
+			t,
+			got == want,
+			"case %d: got %v, want %v\n%s",
+			case_i,
+			got,
+			want,
+			text,
+		) {
 			continue
 		}
 		if got == .Sat {
@@ -203,7 +216,13 @@ opb_matches_brute_force :: proc(t: ^testing.T) {
 					bits |= 1 << uint(i)
 				}
 			}
-			testing.expectf(t, holds(cons, bits), "case %d: the answer breaks a constraint\n%s", case_i, text)
+			testing.expectf(
+				t,
+				holds(cons, bits),
+				"case %d: the answer breaks a constraint\n%s",
+				case_i,
+				text,
+			)
 		} else {
 			unsat += 1
 		}

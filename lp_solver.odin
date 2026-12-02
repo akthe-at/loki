@@ -1,8 +1,8 @@
 package loki
 
 import "core:math"
-import "core:time"
 import "core:slice"
+import "core:time"
 
 // The LP relaxation as a propagator, as CP-SAT's LinearProgrammingConstraint
 // does it.
@@ -104,7 +104,11 @@ lp_init :: proc(s: ^Solver) {
 	s.lp_touched = make([dynamic]int, a)
 
 	for c in f.linears {
-		row := LP_Row{start = len(s.lp_row_cols), rhs = c.k, enforcement = c.enforcement}
+		row := LP_Row {
+			start       = len(s.lp_row_cols),
+			rhs         = c.k,
+			enforcement = c.enforcement,
+		}
 		for l, i in c.lits {
 			lp_add_bool_term(s, l, c.weights[i], &row.rhs)
 		}
@@ -112,7 +116,11 @@ lp_init :: proc(s: ^Solver) {
 		append(&s.lp_rows, row)
 	}
 	for c in f.int_linears {
-		row := LP_Row{start = len(s.lp_row_cols), rhs = c.k, enforcement = c.enforcement}
+		row := LP_Row {
+			start       = len(s.lp_row_cols),
+			rhs         = c.k,
+			enforcement = c.enforcement,
+		}
 		for l, i in c.lits {
 			lp_add_bool_term(s, l, c.weights[i], &row.rhs)
 		}
@@ -481,7 +489,13 @@ lp_use :: proc(s: ^Solver, c: ^Int_Linear) -> Cref {
 	append(&s.lp_pool, c^)
 	append(&s.lp_pool_level, decision_level(s))
 	trail_len := len(s.trail)
-	confl := int_sum_check(s, &s.lp_pool[len(s.lp_pool) - 1], c.k - int(minact), int(max_range), int_reason(con))
+	confl := int_sum_check(
+		s,
+		&s.lp_pool[len(s.lp_pool) - 1],
+		c.k - int(minact),
+		int(max_range),
+		int_reason(con),
+	)
 	if confl != NO_REASON {
 		// Explain it now, with every bound it used, then let it go: the
 		// solver may backjump below this level before analyzing.

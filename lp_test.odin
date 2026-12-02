@@ -225,23 +225,53 @@ lp_dual_simplex_matches_brute_force :: proc(t: ^testing.T) {
 			}
 			feasible, best := brute_lp(p)
 			status := lp_solve(&lp, 1000)
-			if !testing.expectf(t, status != .Iteration_Limit, "round %d pass %d: iteration limit", round, pass) {
+			if !testing.expectf(
+				t,
+				status != .Iteration_Limit,
+				"round %d pass %d: iteration limit",
+				round,
+				pass,
+			) {
 				return
 			}
-			if !testing.expectf(t, (status == .Optimal) == feasible, "round %d pass %d: %v, brute force feasible %v", round, pass, status, feasible) {
+			if !testing.expectf(
+				t,
+				(status == .Optimal) == feasible,
+				"round %d pass %d: %v, brute force feasible %v",
+				round,
+				pass,
+				status,
+				feasible,
+			) {
 				return
 			}
 			mu: [5]f64
 			if feasible {
 				got := lp_objective(&lp)
-				if !testing.expectf(t, abs(got - best) < 1e-6, "round %d pass %d: optimum %v, want %v", round, pass, got, best) {
+				if !testing.expectf(
+					t,
+					abs(got - best) < 1e-6,
+					"round %d pass %d: optimum %v, want %v",
+					round,
+					pass,
+					got,
+					best,
+				) {
 					return
 				}
 				for i in 0 ..< p.m {
 					mu[i] = max(0, -lp.y[i])
 				}
 				bound := lagrangian(p, mu[:p.m])
-				testing.expectf(t, abs(bound - best) < 1e-6, "round %d pass %d: dual bound %v, optimum %v", round, pass, bound, best)
+				testing.expectf(
+					t,
+					abs(bound - best) < 1e-6,
+					"round %d pass %d: dual bound %v, optimum %v",
+					round,
+					pass,
+					bound,
+					best,
+				)
 			} else {
 				proved := false
 				for sign in ([2]f64{1, -1}) {
@@ -250,7 +280,13 @@ lp_dual_simplex_matches_brute_force :: proc(t: ^testing.T) {
 					}
 					proved ||= farkas_proves(p, mu[:p.m])
 				}
-				testing.expectf(t, proved, "round %d pass %d: the Farkas row proves nothing", round, pass)
+				testing.expectf(
+					t,
+					proved,
+					"round %d pass %d: the Farkas row proves nothing",
+					round,
+					pass,
+				)
 			}
 		}
 	}
@@ -280,7 +316,16 @@ lp_derived_constraints_hold_in_every_solution :: proc(t: ^testing.T) {
 		}
 		la := a if rand.int_max(2) == 0 else lit_not(a)
 		add_linear(&m, {la, b}, {rand.int_max(5) + 1, rand.int_max(5) - 2}, .Le, rand.int_max(4))
-		add_int_sum(&m, {lit_not(b)}, {rand.int_max(5) - 2}, {y}, {rand.int_max(5) - 2}, .Le, rand.int_max(5) - 1, nil)
+		add_int_sum(
+			&m,
+			{lit_not(b)},
+			{rand.int_max(5) - 2},
+			{y},
+			{rand.int_max(5) - 2},
+			.Le,
+			rand.int_max(5) - 1,
+			nil,
+		)
 
 		s := solver_make(&m.formula)
 		defer solver_destroy(&s)
@@ -327,7 +372,16 @@ lp_derived_constraints_hold_in_every_solution :: proc(t: ^testing.T) {
 						holds &&= int_linear_satisfied(il, asg, values)
 					}
 					if holds && !int_linear_satisfied(c, asg, values) {
-						testing.expectf(t, false, "round %d: x=%d y=%d mask %b breaks the derived %v", round, xv, yv, mask, c)
+						testing.expectf(
+							t,
+							false,
+							"round %d: x=%d y=%d mask %b breaks the derived %v",
+							round,
+							xv,
+							yv,
+							mask,
+							c,
+						)
 						return
 					}
 				}
@@ -446,7 +500,10 @@ lp_pool_outlives_deeper_levels :: proc(t: ^testing.T) {
 	new_decision_level(&s)
 	backtrack(&s, 1)
 	testing.expect_value(t, len(s.lp_pool), 1)
-	testing.expect(t, slice.equal(reason_lits(&s, lit_var(x4)), []Literal{lit_not(x4), lit_not(y5)}))
+	testing.expect(
+		t,
+		slice.equal(reason_lits(&s, lit_var(x4)), []Literal{lit_not(x4), lit_not(y5)}),
+	)
 	backtrack(&s, 0)
 	testing.expect_value(t, len(s.lp_pool), 0)
 }

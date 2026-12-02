@@ -117,7 +117,13 @@ parse_dimacs_string :: proc(
 // parse_dimacs reads a DIMACS CNF file. The clauses are allocated with allocator.
 // On success the caller owns the returned formula and frees it with
 // formula_destroy. On error the returned formula is empty.
-parse_dimacs :: proc(path: string, allocator := context.allocator) -> (f: Formula, err: Parse_Error) {
+parse_dimacs :: proc(
+	path: string,
+	allocator := context.allocator,
+) -> (
+	f: Formula,
+	err: Parse_Error,
+) {
 	data, read_error := os.read_entire_file(path, context.allocator)
 	if read_error != nil {
 		return {}, .File_Read

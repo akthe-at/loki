@@ -74,7 +74,10 @@ int_linear_tightens_a_bound_and_explains_it :: proc(t: ^testing.T) {
 	x4 := s.int_enc[x][0].lit
 	testing.expect_value(t, s.int_enc[x][0].value, 4)
 	testing.expect_value(t, lit_value(&s, x4), LBool.False)
-	testing.expect(t, slice.equal(reason_lits(&s, lit_var(x4)), []Literal{lit_not(x4), lit_not(y7)}))
+	testing.expect(
+		t,
+		slice.equal(reason_lits(&s, lit_var(x4)), []Literal{lit_not(x4), lit_not(y7)}),
+	)
 
 	backtrack(&s, 0)
 	testing.expect_value(t, s.int_minact[0], 0)

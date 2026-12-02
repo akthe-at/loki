@@ -81,7 +81,11 @@ rules_bind_in_every_solve :: proc(t: ^testing.T) {
 	testing.expect(t, loki.lit_is_true(x, solution2), "model_explain: x is off")
 	testing.expect(t, loki.formula_satisfied(m.formula, solution2))
 	for rule in m.rules {
-		testing.expect(t, loki.lit_is_true(rule.label, solution2), "a rule's label is false in the solution")
+		testing.expect(
+			t,
+			loki.lit_is_true(rule.label, solution2),
+			"a rule's label is false in the solution",
+		)
 	}
 }
 

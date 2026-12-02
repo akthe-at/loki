@@ -132,33 +132,33 @@ Victim_Candidate :: struct {
 // All other fields are internal.
 Solver :: struct {
 	// Internal
-	formula:            ^Formula,
-	allocator:          runtime.Allocator, // for the solver's own state
-	values:             [dynamic]LBool,
-	analyze_stack:      [dynamic]Literal,
-	arena:              [dynamic]u32,
-	seen_to_clear:      [dynamic]Literal,
-	trail:              [dynamic]Literal,
-	level_starts:       [dynamic]int,
-	watches:            [dynamic][dynamic]Watch,
-	learnts:            [dynamic]Cref,
-	learnt_buffer:      [dynamic]Literal,
-	wasted:             int,
-	qhead:              int,
-	levels:             [dynamic]int,
-	reasons:            [dynamic]Cref,
-	seen:               [dynamic]bool,
-	lbd_levels:         [dynamic]bool,
-	polarity:           [dynamic]bool,
-	activity:           [dynamic]f64,
-	order:              Var_Heap, // unassigned variables by activity; see heap.odin
-	proven_unsat:       bool, // Unsat without assumptions: every later solve is Unsat too
-	assumptions:        []Literal, // current solve's assumptions
-	slack:              []int, // per linear: k minus the weights of its true terms before qhead
-	lin_watches:        [dynamic][dynamic]Lin_Watch, // by literal: the linear terms on it
-	trail_pos:          [dynamic]int, // by variable: where it sits on the trail
-	explain_buffer:     [dynamic]Literal, // the last linear explanation
-	has_linears:        bool,
+	formula:                ^Formula,
+	allocator:              runtime.Allocator, // for the solver's own state
+	values:                 [dynamic]LBool,
+	analyze_stack:          [dynamic]Literal,
+	arena:                  [dynamic]u32,
+	seen_to_clear:          [dynamic]Literal,
+	trail:                  [dynamic]Literal,
+	level_starts:           [dynamic]int,
+	watches:                [dynamic][dynamic]Watch,
+	learnts:                [dynamic]Cref,
+	learnt_buffer:          [dynamic]Literal,
+	wasted:                 int,
+	qhead:                  int,
+	levels:                 [dynamic]int,
+	reasons:                [dynamic]Cref,
+	seen:                   [dynamic]bool,
+	lbd_levels:             [dynamic]bool,
+	polarity:               [dynamic]bool,
+	activity:               [dynamic]f64,
+	order:                  Var_Heap, // unassigned variables by activity; see heap.odin
+	proven_unsat:           bool, // Unsat without assumptions: every later solve is Unsat too
+	assumptions:            []Literal, // current solve's assumptions
+	slack:                  []int, // per linear: k minus the weights of its true terms before qhead
+	lin_watches:            [dynamic][dynamic]Lin_Watch, // by literal: the linear terms on it
+	trail_pos:              [dynamic]int, // by variable: where it sits on the trail
+	explain_buffer:         [dynamic]Literal, // the last linear explanation
+	has_linears:            bool,
 	// Integers (see int_solver.odin)
 	has_ints:           bool,
 	int_lb:             []int, // by Int_Var: bounds, counting the trail before qhead
@@ -195,7 +195,7 @@ Solver :: struct {
 	lp_touched:         [dynamic]int,
 	var_inc:            f64,
 	// Result of the last solve
-	failed_assumptions: [dynamic]Literal,
+	failed_assumptions:     [dynamic]Literal,
 	//Statistics
 	conflicts:          int,
 	decisions:          int,
@@ -231,42 +231,42 @@ Solver :: struct {
 // and every learned clause, uses allocator. solve never changes f.
 solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 	s := Solver {
-		formula            = f,
-		allocator          = allocator,
-		var_inc            = 1.0,
-		reduce_first       = 2000,
-		reduce_inc         = 300,
-		restart_schedule   = .Luby if len(f.linears) > 0 else .Geometric,
-		minimize           = .Recursive,
-		restart_unit       = 100,
+		formula             = f,
+		allocator           = allocator,
+		var_inc             = 1.0,
+		reduce_first        = 2000,
+		reduce_inc          = 300,
+		restart_schedule    = .Luby if len(f.linears) > 0 else .Geometric,
+		minimize            = .Recursive,
+		restart_unit        = 100,
 		linearization_level = 1,
-		lp_objective       = -1,
-		phase_saving       = true,
-		watches            = make([dynamic][dynamic]Watch, 2 * f.num_vars, allocator),
-		values             = make([dynamic]LBool, f.num_vars, allocator),
-		seen               = make([dynamic]bool, f.num_vars, allocator),
-		lbd_levels         = make([dynamic]bool, f.num_vars + 1, allocator),
-		levels             = make([dynamic]int, f.num_vars, allocator),
-		reasons            = make([dynamic]Cref, f.num_vars, allocator),
-		activity           = make([dynamic]f64, f.num_vars, allocator),
-		polarity           = make([dynamic]bool, f.num_vars, allocator),
-		arena              = make([dynamic]u32, allocator),
-		analyze_stack      = make([dynamic]Literal, allocator),
-		seen_to_clear      = make([dynamic]Literal, allocator),
-		trail              = make([dynamic]Literal, allocator),
-		level_starts       = make([dynamic]int, allocator),
-		learnts            = make([dynamic]Cref, allocator),
-		learnt_buffer      = make([dynamic]Literal, allocator),
-		failed_assumptions = make([dynamic]Literal, allocator),
-		slack              = make([]int, len(f.linears), allocator),
-		lin_watches        = make([dynamic][dynamic]Lin_Watch, 2 * f.num_vars, allocator),
-		trail_pos          = make([dynamic]int, f.num_vars, allocator),
-		explain_buffer     = make([dynamic]Literal, allocator),
-		has_linears        = len(f.linears) > 0,
-		has_ints           = len(f.int_domains) > 0,
-		int_lit_watches    = make([dynamic][dynamic]Int_Watch, 2 * f.num_vars, allocator),
-		bound_of           = make([dynamic]Bound_Ref, f.num_vars, allocator),
-		chain_from         = make([dynamic]Literal, f.num_vars, allocator),
+		lp_objective        = -1,
+		phase_saving        = true,
+		watches             = make([dynamic][dynamic]Watch, 2 * f.num_vars, allocator),
+		values              = make([dynamic]LBool, f.num_vars, allocator),
+		seen                = make([dynamic]bool, f.num_vars, allocator),
+		lbd_levels          = make([dynamic]bool, f.num_vars + 1, allocator),
+		levels              = make([dynamic]int, f.num_vars, allocator),
+		reasons             = make([dynamic]Cref, f.num_vars, allocator),
+		activity            = make([dynamic]f64, f.num_vars, allocator),
+		polarity            = make([dynamic]bool, f.num_vars, allocator),
+		arena               = make([dynamic]u32, allocator),
+		analyze_stack       = make([dynamic]Literal, allocator),
+		seen_to_clear       = make([dynamic]Literal, allocator),
+		trail               = make([dynamic]Literal, allocator),
+		level_starts        = make([dynamic]int, allocator),
+		learnts             = make([dynamic]Cref, allocator),
+		learnt_buffer       = make([dynamic]Literal, allocator),
+		failed_assumptions  = make([dynamic]Literal, allocator),
+		slack               = make([]int, len(f.linears), allocator),
+		lin_watches         = make([dynamic][dynamic]Lin_Watch, 2 * f.num_vars, allocator),
+		trail_pos           = make([dynamic]int, f.num_vars, allocator),
+		explain_buffer      = make([dynamic]Literal, allocator),
+		has_linears         = len(f.linears) > 0,
+		has_ints            = len(f.int_domains) > 0,
+		int_lit_watches     = make([dynamic][dynamic]Int_Watch, 2 * f.num_vars, allocator),
+		bound_of            = make([dynamic]Bound_Ref, f.num_vars, allocator),
+		chain_from          = make([dynamic]Literal, f.num_vars, allocator),
 	}
 	for &w in s.int_lit_watches {
 		w = make([dynamic]Int_Watch, allocator)

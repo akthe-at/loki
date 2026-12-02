@@ -294,7 +294,10 @@ goal_bound_make :: proc(m: ^Model, g: Goal) -> (gb: Goal_Bound) {
 	}
 	vars[len(g.vars)] = gb.slack
 	coefs[len(g.vars)] = -1
-	assert(int_sum_fits(m, g.lits, g.weights, vars, coefs, gb.low), "loki: internal error: a goal that fits has a bound that doesn't")
+	assert(
+		int_sum_fits(m, g.lits, g.weights, vars, coefs, gb.low),
+		"loki: internal error: a goal that fits has a bound that doesn't",
+	)
 
 	in_rule := m.in_rule
 	m.in_rule = false
@@ -322,7 +325,12 @@ goal_cost :: proc(g: Goal, snap: Snapshot) -> int {
 // slack <= cost - low, unless it holds anyway. It returns false if it can't
 // hold at all. It returns the solver to level 0 (see solver_bound_lit).
 @(private)
-assume_at_most :: proc(s: ^Solver, gb: Goal_Bound, cost: int, assumptions: ^[dynamic]Literal) -> bool {
+assume_at_most :: proc(
+	s: ^Solver,
+	gb: Goal_Bound,
+	cost: int,
+	assumptions: ^[dynamic]Literal,
+) -> bool {
 	l, fixed := solver_bound_lit(s, gb.slack, cost - gb.low + 1)
 	switch fixed {
 	case .True:

@@ -78,7 +78,14 @@ LP :: struct {
 // coefficient triples rows[k], cols[k], vals[k] (no repeats). Bounds, b and
 // cost start at 0; the basis is all slacks.
 @(private)
-lp_make :: proc(m, n: int, rows, cols: []int, vals: []f64, allocator := context.allocator) -> (lp: LP) {
+lp_make :: proc(
+	m, n: int,
+	rows, cols: []int,
+	vals: []f64,
+	allocator := context.allocator,
+) -> (
+	lp: LP,
+) {
 	context.allocator = allocator
 	lp.m, lp.n = m, n
 	nnz := len(vals)
@@ -313,7 +320,7 @@ lp_compute :: proc(lp: ^LP) {
 lp_solve :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 	m, n := lp.m, lp.n
 	stalled, last := 0, min(f64)
-	for it := 0; ; it += 1 {
+	for it := 0;; it += 1 {
 		if lp.pivots >= LP_REFACTOR {
 			if !lp_refactor(lp) {
 				lp_reset_basis(lp)

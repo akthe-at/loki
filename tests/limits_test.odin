@@ -65,7 +65,12 @@ time_limit_stops_the_search :: proc(t: ^testing.T) {
 	testing.expect_value(t, loki.solve(&s), loki.Result.Unknown)
 	took := time.tick_since(start)
 	testing.expectf(t, took >= 50 * time.Millisecond, "stopped after %v, before the limit", took)
-	testing.expectf(t, took < 500 * time.Millisecond, "stopped after %v, long past the limit", took)
+	testing.expectf(
+		t,
+		took < 500 * time.Millisecond,
+		"stopped after %v, long past the limit",
+		took,
+	)
 }
 
 // Another thread sets the stop flag 30 ms in.
