@@ -24,13 +24,15 @@ what's in it, roughly in the order I built it:
 - a model API on top: make variables, add clauses, and say things like "at most k of these are true". Small groups get the plain pairwise encoding, bigger ones use Sinz's sequential counter. There's at least / exactly too
 - all the clauses live in one big block of memory now (MiniSat-style arena) instead of each one being its own allocation. Watch entries got packed down to 8 bytes, and the arena squeezes out deleted clauses once they pile up. Same search as before, just faster
 - assumptions: solve again on the same solver with "what if these are true?", keeping everything it learned. If the answer is no, it tells you which assumptions were to blame
-- optimization: `model_minimize` / `model_maximize` find the best answer and prove nothing beats it, weights (and negative weights) included. `model_minimize_lex` does several goals in priority order, like "cover every shift first, then keep it cheap"
+- optimization: `model_minimize` / `model_maximize` find the best answer and prove nothing beats it, weights (and negative weights) included. `model_minimize_lex` does several goals in priority order, like "cover every shift first, then keep it cheap". Give it a time limit and it hands back the best answer it found so far, says whether that's proven best, and how far off it could be (CP-SAT's feasible vs optimal, and its objective bound)
+- large neighbourhood search (LNS), CP-SAT's main trick for scheduling: while it optimizes, loki keeps the best answer, frees a slice of the model (random variables, a patch of the constraint graph, or a few random constraints), holds the rest still, and looks for something better in the slice. The slice grows when the tries finish and shrinks when they don't. On a 32-person roster it's the difference between stalling at 431–435 covered slots and reaching 470–478 in a minute
+- hints: `add_hint(&m, x, true)` or `add_hint(&m, shifts, 3)` say where to start looking, like CP-SAT's `AddHint`. Last week's roster makes a good starting point for this week's
 - named rules: wrap constraints in `begin_rule` / `end_rule`, and when the model is Unsat, `model_explain` tells you which rules clash instead of just shrugging
 - native linear constraints: `add_linear` takes weighted sums like `3a + 2b + c <= 4` (or `>=`, `=`) and the solver reasons about the sum directly instead of turning it into piles of clauses. They can have on/off switches too (CP-SAT calls these enforcement literals). For a year-long roster that's 14.6k variables instead of 1M
-- OPB files: the standard text format for pseudo-Boolean problems (clauses plus weighted sums), so you can hand loki a problem written by some other program. The CLI can print its answer in the standard competition format too, which is what scripts that call solvers usually expect
-- search limits: a conflict budget, a time limit, and a stop flag. Hit one and you get `Unknown` back instead of waiting forever, and the solver's still good to use after
+- OPB files: the standard text format for pseudo-Boolean problems (clauses plus weighted sums, and a `min:` objective), so you can hand loki a problem written by some other program. The CLI can print its answer in the standard competition format too, which is what scripts that call solvers usually expect
+- search limits: a conflict budget, a time limit, a deterministic-time budget, and a stop flag. Hit one and you get `Unknown` back instead of waiting forever, and the solver's still good to use after. Deterministic time counts work instead of reading the clock (CP-SAT does the same), so a run with that budget does the exact same search every time, on any machine
 - integer variables: `new_int_var(&m, 0, 100)`, or a list of values with holes in it, and `add_int_linear` for things like `3x + 2y - z <= 12`. The solver keeps a lower and upper bound per integer and tightens them directly, explaining each step so it can still learn from conflicts (lazy clause generation). The yes/no literals like `[x >= 5]` only get made when something needs one, so `0..1_000_000_000_000` costs the same as `0..1`. Objectives can mix integers and Booleans now too
-- an LP relaxation, CP-SAT style: a dual simplex runs inside the search and bounds the objective, and since floating point can't be trusted, every conclusion it draws is redone exactly in integers (its multipliers add up the model's own constraints) before the solver learns from it. Knapsack-ish problems that took minutes take milliseconds
+- an LP relaxation, CP-SAT style: a dual simplex runs inside the search and bounds the objective, and since floating point can't be trusted, every conclusion it draws is redone exactly in integers (its multipliers add up the model's own constraints) before the solver learns from it. Knapsack-ish problems that took minutes take milliseconds. The LP also gets the at-most-one groups it finds in your clauses (and at level 2 the clauses themselves), added only when its solution breaks them
 - tests: unit tests for the internals, plus whole solves against the benchmark files
 
 ### how fast?
@@ -65,7 +67,10 @@ A file ending in `.opb` gets read as OPB. A few flags:
 ./loki --format competition problem.opb  # just the answer: "s SATISFIABLE" + a "v" line, like other solvers print
 ./loki --time-limit 2 problem.cnf        # give up after 2 seconds (prints Unknown)
 ./loki --max-conflicts 100000 problem.cnf
+./loki --max-work 10 problem.opb         # about 10 seconds of counted work: the same search on every run
 ```
+
+An OPB file with a `min:` line gets optimized: each better answer prints `o <cost>` as it's found, and the end says `OPTIMUM FOUND`, or `SATISFIABLE` with the best one so far if a limit (or Ctrl-C) stopped it first.
 
 Ctrl-C (or a `docker stop`) stops the solve cleanly too. Swapping loki in for [gophersat](https://github.com/crillab/gophersat)? `--format gophersat` copies its output exactly, quirks and all.
 
@@ -137,6 +142,18 @@ defer delete(solution)
 // total is the cheapest pizza that follows the rules, and loki has proven nothing's cheaper
 ```
 
+On a big problem, set limits with a `Search` and take the best answer found in time. It also tells you what it found along the way:
+
+```odin
+on_solution :: proc(data: rawptr, costs: []int) {fmt.println("found one costing", costs[0])}
+search := loki.Search{time_limit = 60 * time.Second, on_solution = on_solution}
+result, total, solution := loki.model_minimize(&m, {lits = toppings[:], weights = cost[:]}, context.allocator, &search)
+// result is .Sat once anything was found; search.optimal says whether total is proven best,
+// and search.bound is the lowest cost that could still exist
+```
+
+LNS is on by default (`no_lns = true` turns it off, and `seed` picks its random choices). It takes most of the time, which finds good answers much sooner but makes proving the very best slower; for a small model that's quick either way.
+
 And if a model turns out Unsat, name your rules so loki can tell you why:
 
 ```odin
@@ -206,7 +223,11 @@ scripts/bench.sh                  # run them all and check every answer
 - [x] OPB files, competition-format output, and search limits
 - [x] integer variables with lazy clause generation (bounds propagation, literals made on demand)
 - [x] an LP relaxation, CP-SAT style (dual simplex inside the search, exact integer explanations)
-- [ ] cutting planes and a sparse LP, so big models get the LP too
+- [x] deterministic time, solution hints, and large neighbourhood search while optimizing
+- [x] at-most-one groups found in the clauses, and clauses in the LP (as lazy rows), so it bounds problems written as clauses
+- [ ] the LP's solution as a search strategy for Booleans too
+- [x] a faster LP: bound flipping, cost perturbation, and a sparse LU of its basis
+- [ ] cutting planes, so the LP bounds more
 - [ ] a C API, so it can be used from other languages
 
 I've got a couple real-world use cases for this at work and in personal projects that I want an alternative to CP-SAT to use with.
