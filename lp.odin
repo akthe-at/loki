@@ -463,34 +463,45 @@ LP_PERTURB :: 1e-6
 // optimal, proven infeasible, or max_iterations pivots have been made, in
 // all.
 //
-// With lp.perturb (the default) and some cost that isn't 0, it first solves
-// with every cost moved a
+// With lp.perturb (the default), it first solves with the costs moved a
 // little, as Glop's perturb_costs_in_dual_simplex does. With most costs 0, as
-// in the solver's LPs (only the objective has a cost), every reduced cost is
-// 0, every ratio test ties, and the dual objective can't move: the simplex
-// stalls into Bland's rule, which crawls. The moves differ from column to
-// column, so the ties break. Each goes the way the column's bound asks
+// in the solver's LPs (only the objective has a cost, and a model without one
+// has none), every reduced cost is 0, every ratio test ties, and the dual
+// objective can't move: the simplex stalls into Bland's rule, which crawls.
+// (A feasibility LP of a year of shifts made no headway in 150 units that
+// way; perturbed, it is solved in under 3 units.) The moves differ from
+// column to column, so the ties break. Each goes the way the column's bound asks
 // (up at lo, down at hi), which keeps the basis dual feasible, and its size
 // comes from a hash of the column, so every run is the same. At that optimum
 // the true costs go back and the dual simplex goes on from the same basis:
 // lp_compute moves each column whose reduced cost now asks for its other
 // bound, and a few more pivots fix what that broke. So the answer, its duals
-// and its Farkas row are the true LP's.
+// and its Farkas row are the true LP's. With no costs at all, the moved ones
+// are an objective of their own, but every point that meets the rows is
+// optimal for the true ones, so the second solve has nothing left to do.
+// However the solve ends, even stopped early, the true costs are back.
 @(private)
 lp_solve :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 	total := lp.n + lp.m
+	if !lp.perturb {
+		return lp_dual(lp, max_iterations)
+	}
 	has_cost := false
 	for c in lp.cost[:total] {
 		has_cost ||= c != 0
 	}
-	if !lp.perturb || !has_cost {
-		// With no costs at all there's nothing to optimize, only bounds to
-		// meet, and moved costs would make up an objective of their own.
-		return lp_dual(lp, max_iterations)
-	}
 	resize(&lp.true_cost, total)
 	copy(lp.true_cost[:], lp.cost)
-	for j in 0 ..< total {
+	// With no costs, only the structural columns move, and all of them up:
+	// the moved costs then mean "each column as low as the rows allow", which
+	// is how the search tries values, and the solution guides it (see
+	// int_pick_unfixed). Moving the slacks too would make the duals nonzero
+	// and send columns to their upper bounds before any pivot; moving a
+	// column that sits at hi down would keep it there. Either way the LP's
+	// solution would be some other corner: on small random integer models,
+	// the search then took twice as long.
+	moved := total if has_cost else lp.n
+	for j in 0 ..< moved {
 		// splitmix64 of j: a fixed number in [0, 1) for each column
 		z := u64(j) + 0x9e3779b97f4a7c15
 		z = (z ~ (z >> 30)) * 0xbf58476d1ce4e5b9
@@ -498,7 +509,7 @@ lp_solve :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 		z ~= z >> 31
 		u := f64(z >> 11) / f64(u64(1) << 53)
 		size := LP_PERTURB * (1 + abs(lp.cost[j])) * (1 + u)
-		lp.cost[j] += -size if lp.at_hi[j] else size
+		lp.cost[j] += -size if lp.at_hi[j] && has_cost else size
 	}
 	lp.work += LP_SPARSE_WORK * total
 	before := lp.iterations

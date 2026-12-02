@@ -295,6 +295,91 @@ lp_dual_simplex_matches_brute_force :: proc(t: ^testing.T) {
 	}
 }
 
+// LP_Stop stops a solve once the LP has made at pivots in all.
+@(private = "file")
+LP_Stop :: struct {
+	lp: ^LP,
+	at: int,
+}
+
+// Zero costs and solves stopped early, on 2,000 random LPs, every other one
+// with all its costs 0 (the cost perturbation is then an objective of its
+// own). Each is first stopped after 0 to 2 pivots, by the interrupt or by
+// the pivot cap, inside the perturbed solve: the true costs must be back.
+// Then a solve without a cap goes on from there, and must agree with brute
+// force and with an unperturbed solve of the same LP: the same status, the
+// optimum (or, without costs, a point inside every row and bound), or a
+// Farkas row that proves it infeasible.
+@(test)
+lp_zero_costs_and_stopped_solves :: proc(t: ^testing.T) {
+	rand.reset(7)
+	stopped := 0
+	for round in 0 ..< 2000 {
+		p := random_small_lp()
+		if round % 2 == 0 {
+			p.cost = {}
+		}
+		feasible, best := brute_lp(p)
+		plain := lp_of(p)
+		plain.perturb = false
+		plain_status := lp_solve(&plain, 1000)
+		lp_destroy(&plain)
+
+		lp := lp_of(p)
+		defer lp_destroy(&lp)
+		at := rand.int_max(3)
+		first: LP_Status
+		if round % 4 < 2 {
+			stop := LP_Stop{&lp, at}
+			lp.interrupt = proc(data: rawptr) -> bool {
+				stop := (^LP_Stop)(data)
+				return stop.lp.iterations >= stop.at
+			}
+			lp.interrupt_data = &stop
+			first = lp_solve(&lp, 1000)
+			lp.interrupt = nil
+		} else {
+			first = lp_solve(&lp, at)
+		}
+		stopped += 1 if first == .Iteration_Limit else 0
+		for j in 0 ..< p.n + p.m {
+			want := p.cost[j] if j < p.n else 0
+			if !testing.expectf(t, lp.cost[j] == want, "round %d: cost[%d] = %v after a stop, want %v", round, j, lp.cost[j], want) {
+				return
+			}
+		}
+
+		status := lp_solve(&lp, 1000)
+		if !testing.expectf(t, status != .Iteration_Limit && status == plain_status && (status == .Optimal) == feasible, "round %d: %v, unperturbed %v, brute force feasible %v", round, status, plain_status, feasible) {
+			return
+		}
+		if feasible {
+			testing.expectf(t, abs(lp_objective(&lp) - best) < 1e-6, "round %d: optimum %v, want %v", round, lp_objective(&lp), best)
+			for j in 0 ..< p.n {
+				testing.expectf(t, p.lo[j] - 1e-6 <= lp.x[j] && lp.x[j] <= p.hi[j] + 1e-6, "round %d: x[%d] = %v", round, j, lp.x[j])
+			}
+			for i in 0 ..< p.m {
+				row: f64
+				for j in 0 ..< p.n {
+					row += p.a[i][j] * lp.x[j]
+				}
+				testing.expectf(t, row <= p.b[i] + 1e-6, "round %d: row %d at %v, over %v", round, i, row, p.b[i])
+			}
+		} else {
+			mu: [5]f64
+			proved := false
+			for sign in ([2]f64{1, -1}) {
+				for i in 0 ..< p.m {
+					mu[i] = max(0, sign * lp.rho[i])
+				}
+				proved ||= farkas_proves(p, mu[:p.m])
+			}
+			testing.expectf(t, proved, "round %d: the Farkas row proves nothing", round)
+		}
+	}
+	testing.expectf(t, stopped > 200, "only %d solves stopped early", stopped)
+}
+
 // Every constraint lp_combine derives holds in every solution of the model,
 // whatever multipliers it's given: random models over two integers (with
 // holes) and two Booleans, with negative literals, enforcement switched on or
@@ -1000,6 +1085,113 @@ lp_perturbation_and_refactors :: proc(t: ^testing.T) {
 	testing.expect(t, abs(value[0] - value[1]) < 1e-6)
 	testing.expectf(t, bland[0] > 0, "unperturbed, no pivot stalled: the test needs a degenerate LP")
 	testing.expectf(t, bland[1] == 0, "perturbed, %d pivots stalled into Bland's rule", bland[1])
+}
+
+// roster_lp is a feasibility LP (no costs) shaped like a rotation: people
+// by days, each day exactly cover people on, each person on at most cap
+// days and never two days running, and one in five person-days off, from
+// seed. Every row ties with many others, which is what makes it degenerate.
+@(private = "file")
+roster_lp :: proc(people, days, cover, cap: int, seed: u64) -> LP {
+	rows, cols: [dynamic]int
+	vals: [dynamic]f64
+	b, least: [dynamic]f64 // by row: its bound, and its smallest value
+	defer delete(rows)
+	defer delete(cols)
+	defer delete(vals)
+	defer delete(b)
+	defer delete(least)
+	term :: proc(rows, cols: ^[dynamic]int, vals: ^[dynamic]f64, r, c: int, v: f64) {
+		append(rows, r)
+		append(cols, c)
+		append(vals, v)
+	}
+	r := 0
+	for d in 0 ..< days {
+		for p in 0 ..< people {
+			term(&rows, &cols, &vals, r, p * days + d, -1) // at least cover
+			term(&rows, &cols, &vals, r + 1, p * days + d, 1) // at most cover
+		}
+		append(&b, f64(-cover), f64(cover))
+		append(&least, f64(-people), 0)
+		r += 2
+	}
+	for p in 0 ..< people {
+		for d in 0 ..< days {
+			term(&rows, &cols, &vals, r, p * days + d, 1)
+		}
+		append(&b, f64(cap))
+		append(&least, 0)
+		r += 1
+		for d in 0 ..< days - 1 {
+			term(&rows, &cols, &vals, r, p * days + d, 1)
+			term(&rows, &cols, &vals, r, p * days + d + 1, 1)
+			append(&b, 1)
+			append(&least, 0)
+			r += 1
+		}
+	}
+	n := people * days
+	lp := lp_make(r, n, rows[:], cols[:], vals[:])
+	state := seed
+	for j in 0 ..< n {
+		state = state * 6364136223846793005 + 1442695040888963407
+		lp.hi[j] = 0 if (state >> 33) % 5 == 0 else 1
+	}
+	for i in 0 ..< r {
+		lp.b[i] = b[i]
+		lp.hi[n + i] = b[i] - least[i]
+	}
+	return lp
+}
+
+// A feasibility LP has no costs at all, and without moved costs every ratio
+// test ties: on a 10-person, 30-day roster, the plain dual simplex stalls
+// into Bland's rule and takes about 1,900 pivots; perturbed, about 140, none
+// stalled. With 500 allowed, only the perturbed solve gets there.
+@(test)
+lp_perturbation_without_costs :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second) // it takes well under 1 s
+	for perturb in ([2]bool{false, true}) {
+		lp := roster_lp(10, 30, 3, 10, 99)
+		defer lp_destroy(&lp)
+		lp.perturb = perturb
+		status := lp_solve(&lp, 500)
+		if !perturb {
+			testing.expectf(t, status == .Iteration_Limit, "unperturbed: %v in %d pivots: the test needs a degenerate LP", status, lp.iterations)
+			continue
+		}
+		testing.expectf(t, status == .Optimal, "perturbed: %v after %d pivots", status, lp.iterations)
+		testing.expectf(t, lp.bland == 0, "perturbed: %d pivots stalled into Bland's rule", lp.bland)
+		for j in 0 ..< lp.n + lp.m {
+			testing.expectf(t, lp.cost[j] == 0, "cost[%d] = %v after the solve", j, lp.cost[j])
+			testing.expectf(t, lp.lo[j] - 1e-6 <= lp.x[j] && lp.x[j] <= lp.hi[j] + 1e-6, "x[%d] = %v", j, lp.x[j])
+		}
+	}
+}
+
+// Without costs, the LP's solution is each column as low as the rows allow,
+// as the search tries values (it aims integers at the LP's values): here
+// nothing holds any column up, so every one ends at 0, even one that an
+// earlier solve left at its upper bound.
+@(test)
+lp_without_costs_goes_low :: proc(t: ^testing.T) {
+	N :: 4
+	rows := []int{0, 0, 0, 0}
+	cols := []int{0, 1, 2, 3}
+	vals := []f64{1, 1, 1, 1}
+	lp := lp_make(1, N, rows, cols, vals)
+	defer lp_destroy(&lp)
+	for j in 0 ..< N {
+		lp.hi[j] = 4
+	}
+	lp.b[0] = 6 // sum <= 6
+	lp.hi[N] = 6 // the slack: 6 minus the row's smallest value, 0
+	lp.at_hi[1] = true // where an earlier solve left it
+	testing.expect_value(t, lp_solve(&lp, 100), LP_Status.Optimal)
+	for j in 0 ..< N {
+		testing.expectf(t, lp.x[j] == 0, "x[%d] = %v", j, lp.x[j])
+	}
 }
 
 // The factored basis solves with B and B^T, after any number of eta
