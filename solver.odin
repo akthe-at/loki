@@ -116,7 +116,8 @@ Victim_Candidate :: struct {
 // Solver holds the state of one CDCL search over a Formula.
 //
 // Settings (set after solver_make, before solve): phase_saving,
-// restart_schedule, restart_unit, reduce_first, reduce_inc, and minimize.
+// restart_schedule, restart_unit, reduce_first, reduce_inc, minimize, and
+// linearization_level (0 turns the LP relaxation off).
 // Limits (also settings, each 0 or nil for none): max_conflicts and time_limit
 // count from the start of each solve call, and stop is a flag another thread
 // can set to end the search. A solve that hits a limit returns .Unknown, and
@@ -175,6 +176,23 @@ Solver :: struct {
 	chain_from:         [dynamic]Literal, // by variable: the neighbour behind a CHAIN_REASON
 	pair_conflict:      [2]Literal,
 	chain_buffer:       [2]Literal,
+	// The LP relaxation (see lp_solver.odin)
+	has_lp:             bool,
+	lp_ready:           bool, // lp_init has run
+	lp_objective:       i32, // the integer variable the LP minimizes, or -1
+	lp_has_solution:    bool, // the last LP solve ended at an optimum: lp.x guides decisions
+	lp:                 LP,
+	lp_cols:            [dynamic]LP_Col,
+	lp_col_of_var:      []i32, // by variable: its column, or -1
+	lp_col_of_int:      []i32, // by Int_Var: its column, or -1
+	lp_rows:            [dynamic]LP_Row,
+	lp_row_cols:        [dynamic]int,
+	lp_row_coefs:       [dynamic]int,
+	lp_pool:            [dynamic]Int_Linear, // constraints the LP derived, reasons for now
+	lp_pool_level:      [dynamic]int, // by pool entry: the level it was made at
+	lp_conflict:        [dynamic]Literal,
+	lp_acc:             []i128, // scratch, by column
+	lp_touched:         [dynamic]int,
 	var_inc:            f64,
 	// Result of the last solve
 	failed_assumptions: [dynamic]Literal,
@@ -189,6 +207,10 @@ Solver :: struct {
 	prop_time:          time.Duration,
 	pick_time:          time.Duration,
 	analyze_time:       time.Duration,
+	lp_calls:           int, // LP solves
+	lp_time:            time.Duration, // spent in the LP since the solver was made
+	solve_start:        time.Tick, // when the current solve call started
+	lp_prunes:          int, // LP solves that found a conflict or tightened a bound
 	// Settings
 	phase_saving:       bool,
 	restart_schedule:   Restart_Schedule,
@@ -196,6 +218,7 @@ Solver :: struct {
 	reduce_first:       int,
 	reduce_inc:         int,
 	minimize:           Minimize_Mode,
+	linearization_level: int, // 0: no LP; 1 (default): an LP when there are integer constraints; 2: also over Boolean sums
 	// Limits
 	max_conflicts:      int, // per solve call; 0 for no limit
 	time_limit:         time.Duration, // per solve call; 0 for no limit
@@ -216,6 +239,8 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 		restart_schedule   = .Luby if len(f.linears) > 0 else .Geometric,
 		minimize           = .Recursive,
 		restart_unit       = 100,
+		linearization_level = 1,
+		lp_objective       = -1,
 		phase_saving       = true,
 		watches            = make([dynamic][dynamic]Watch, 2 * f.num_vars, allocator),
 		values             = make([dynamic]LBool, f.num_vars, allocator),
@@ -353,6 +378,7 @@ solver_destroy :: proc(s: ^Solver) {
 	delete(s.bound_of)
 	delete(s.chain_from)
 	int_destroy(s)
+	lp_destroy_state(s)
 	heap_destroy(&s.order)
 }
 
@@ -589,6 +615,9 @@ backtrack :: proc(s: ^Solver, level: int) {
 	if s.has_ints {
 		int_backtrack(s, target_trail_length)
 	}
+	if s.has_lp {
+		lp_backtrack(s, level)
+	}
 	resize(&s.level_starts, level)
 	s.qhead = target_trail_length
 }
@@ -628,6 +657,10 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 	backtrack(s, 0)
 	s.assumptions = assumptions
 	defer s.assumptions = nil
+	if !s.lp_ready {
+		lp_init(s) // here, not in solver_make: linearization_level is a setting
+		s.lp_ready = true
+	}
 
 	restart_limit := s.restart_unit
 	interval := s.reduce_first
@@ -635,6 +668,9 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 	conflicts_since_restart := 0
 	start := time.tick_now()
 	start_conflicts := s.conflicts
+	if s.lp_time == 0 {
+		s.solve_start = start // the LP's budget counts from the first solve
+	}
 
 	for {
 		// Limits: checked once per propagate, so between any two conflicts.
@@ -648,6 +684,15 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 		when LOKI_PROFILE {t0 := time.tick_now()}
 		confl := propagate(s)
 		when LOKI_PROFILE {s.prop_time += time.tick_since(t0)}
+
+		// At a fixpoint, the LP gets a look before the next decision. What it
+		// assigns needs propagating, so go round again.
+		if confl == NO_REASON && s.has_lp {
+			confl = lp_propagate(s)
+			if confl == NO_REASON && s.qhead < len(s.trail) {
+				continue
+			}
+		}
 
 		switch confl {
 		case NO_REASON:
@@ -705,6 +750,9 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 			assign(s, decision, NO_REASON)
 
 		case:
+			if confl == LP_CONFLICT {
+				lp_conflict_backjump(s)
+			}
 			if decision_level(s) == 0 {
 				s.proven_unsat = true
 				return .Unsat
@@ -1248,6 +1296,9 @@ conflict_lits :: proc(s: ^Solver, confl: Cref) -> []Literal {
 	}
 	if confl == PAIR_CONFLICT {
 		return s.pair_conflict[:]
+	}
+	if confl == LP_CONFLICT {
+		return s.lp_conflict[:]
 	}
 	if confl & INT_BIT != 0 {
 		return int_linear_explain(s, u32(confl &~ (LINEAR_BIT | INT_BIT)), NO_LITERAL, s.qhead)

@@ -1,5 +1,6 @@
 package loki
 
+import "core:math"
 import "core:slice"
 
 // Integer variables inside the solver.
@@ -434,19 +435,44 @@ int_backtrack :: proc(s: ^Solver, target: int) {
 	}
 }
 
-// int_linear_check propagates integer linear constraint con from its minimum
-// activity: the smallest the sum can be with the bounds so far. If that's over
-// k, it's a conflict; otherwise any term that could take more than the slack
-// is held back: a Boolean term is forced false, and an integer term gets a
-// tighter bound, through a bound literal made for it if needed. Like
-// linear_check, only a constraint that is on does this, and one with a single
-// open enforcement literal forces that literal false when it's over k.
+// int_linear_check propagates integer linear constraint con of the formula
+// from its minimum activity, kept up to date by int_propagate.
 @(private)
 int_linear_check :: proc(s: ^Solver, con: u32) -> Cref {
 	c := &s.formula.int_linears[con]
-	reason := Cref(con) | LINEAR_BIT | INT_BIT
+	return int_sum_check(s, c, c.k - s.int_minact[con], s.int_max_range[con], int_reason(con))
+}
+
+// int_reason is the reason (or conflict) that names integer constraint con:
+// one of the formula's, or past them, one the LP derived (see int_con).
+@(private)
+int_reason :: proc(con: u32) -> Cref {
+	return Cref(con) | LINEAR_BIT | INT_BIT
+}
+
+// int_con returns integer constraint con: the formula's int_linears first,
+// then the LP's derived constraints.
+@(private)
+int_con :: proc(s: ^Solver, con: u32) -> ^Int_Linear {
+	n := u32(len(s.formula.int_linears))
+	if con < n {
+		return &s.formula.int_linears[con]
+	}
+	return &s.lp_pool[con - n]
+}
+
+// int_sum_check propagates c from its slack, k minus its minimum activity: the
+// smallest the sum can be with the bounds so far. If that's below 0, it's a
+// conflict; otherwise any term that could take more than the slack is held
+// back: a Boolean term is forced false, and an integer term gets a tighter
+// bound, through a bound literal made for it if needed. max_range is the
+// largest abs(coef) * (hi - lo) of an integer term, or more: with a slack that
+// big, no integer can move. Like linear_check, only a constraint that is on
+// does this, and one with a single open enforcement literal forces that
+// literal false when it's over k. reason names c.
+@(private)
+int_sum_check :: proc(s: ^Solver, c: ^Int_Linear, slack: int, max_range: int, reason: Cref) -> Cref {
 	status, open := enforcement_status(s, c.enforcement)
-	slack := c.k - s.int_minact[con]
 	switch status {
 	case .Off, .Open:
 		return NO_REASON
@@ -468,7 +494,7 @@ int_linear_check :: proc(s: ^Solver, con: u32) -> Cref {
 			assign(s, lit_not(c.lits[i]), reason)
 		}
 	}
-	if s.int_max_range[con] <= slack {
+	if max_range <= slack {
 		return NO_REASON // no integer term can move far enough to matter
 	}
 	for x, i in c.vars {
@@ -510,7 +536,7 @@ int_linear_check :: proc(s: ^Solver, con: u32) -> Cref {
 int_linear_explain :: proc(s: ^Solver, con: u32, head: Literal, before: int) -> []Literal {
 	buf := &s.explain_buffer
 	clear(buf)
-	c := &s.formula.int_linears[con]
+	c := int_con(s, con)
 
 	// Leave out the bounded variable only when the head is its new bound. A
 	// head that switched the constraint off, or held back a Boolean term,
@@ -600,21 +626,36 @@ int_explanation_implied :: proc(s: ^Solver, c: Int_Linear, clause: []Literal) ->
 	return sum > i128(c.k)
 }
 
-// int_pick_unfixed returns an integer variable whose bounds still differ, and
-// the bound literal to decide false for it, x <= its lower bound: values low
-// first, as CP-SAT does by default.
+// int_pick_unfixed returns the decision for an integer variable whose bounds
+// still differ. It aims at a value: the one the LP's last solution gave the
+// variable, rounded and kept inside the bounds (CP-SAT's LP-guided search), or
+// with no LP, its lower bound (values low first, CP-SAT's default). The
+// decision is x <= that value, or x >= it when it's the upper bound.
 @(private)
 int_pick_unfixed :: proc(s: ^Solver) -> (Literal, bool) {
 	for x in 0 ..< len(s.int_lb) {
-		if s.int_lb[x] < s.int_ub[x] {
-			d := s.formula.int_domains[x]
-			above, _ := dom_next_ge(d, s.int_lb[x] + 1)
-			l := int_lit_get(s, Int_Var(x), above)
-			// Inside the bounds, a bound literal is open. If it weren't, the
-			// bounds would be wrong, and deciding it would corrupt the trail.
-			ensure(lit_value(s, l) == .Undef, "loki: internal error: deciding a bound literal that is set")
-			return lit_not(l), true
+		lb, ub := s.int_lb[x], s.int_ub[x]
+		if lb >= ub {
+			continue
 		}
+		d := s.formula.int_domains[x]
+		target := lb
+		if s.has_lp && s.lp_has_solution && s.lp_col_of_int[x] >= 0 {
+			v := s.lp.x[s.lp_col_of_int[x]]
+			if v > f64(lb) && v < f64(ub) {
+				target, _ = dom_prev_le(d, int(math.round(v)))
+				target = clamp(target, lb, ub)
+			} else if v >= f64(ub) {
+				target = ub
+			}
+		}
+		at := target + 1 if target < ub else ub
+		value, _ := dom_next_ge(d, at)
+		l := int_lit_get(s, Int_Var(x), value)
+		// Inside the bounds, a bound literal is open. If it weren't, the
+		// bounds would be wrong, and deciding it would corrupt the trail.
+		ensure(lit_value(s, l) == .Undef, "loki: internal error: deciding a bound literal that is set")
+		return lit_not(l) if target < ub else l, true
 	}
 	return NO_LITERAL, false
 }

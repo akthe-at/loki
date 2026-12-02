@@ -53,10 +53,11 @@ parse_empty_clause :: proc(t: ^testing.T) {
 	}
 }
 
-// Every Parse_Error case, from the same inputs as Lesson 11 part 1's bad files.
-// After an error the returned formula must be empty, and destroying it must be
-// harmless: this is the double free from Lesson 11 part 2. With
-// -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true a leak or bad free fails the test.
+// Every Parse_Error case, one malformed file each. After an error the
+// returned formula must be empty, and destroying it must be harmless (the
+// parser once freed a half-built formula that its caller then freed again).
+// With -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true a leak or bad free fails the
+// test.
 @(test)
 parse_errors :: proc(t: ^testing.T) {
 	cases := []struct {
@@ -89,7 +90,12 @@ parse_errors :: proc(t: ^testing.T) {
 	for c in cases {
 		f, err := loki.parse_dimacs_string(c.text)
 		testing.expectf(t, err == c.want, "%s: got %v, want %v", c.name, err, c.want)
-		testing.expectf(t, len(f.clauses) == 0 && f.num_vars == 0, "%s: formula not empty after error", c.name)
+		testing.expectf(
+			t,
+			len(f.clauses) == 0 && f.num_vars == 0,
+			"%s: formula not empty after error",
+			c.name,
+		)
 		loki.formula_destroy(&f) // must not double free
 	}
 }
@@ -118,7 +124,14 @@ parse_missing_file :: proc(t: ^testing.T) {
 
 // expect_clause checks a clause against DIMACS literals.
 expect_clause :: proc(t: ^testing.T, got: loki.Clause, want: []int, loc := #caller_location) {
-	if !testing.expectf(t, len(got) == len(want), "clause has %d literals, want %d", len(got), len(want), loc = loc) {
+	if !testing.expectf(
+		t,
+		len(got) == len(want),
+		"clause has %d literals, want %d",
+		len(got),
+		len(want),
+		loc = loc,
+	) {
 		return
 	}
 	for x, i in want {

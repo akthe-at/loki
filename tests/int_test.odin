@@ -42,7 +42,12 @@ int_var_from_values_sorts_and_merges_runs :: proc(t: ^testing.T) {
 	m: loki.Model
 	defer loki.model_destroy(&m)
 	x := loki.new_int_var_from_values(&m, {5, 0, 9, 2, 5, 3, 4, 0})
-	testing.expectf(t, slice.equal(m.formula.int_domains[x], []loki.Interval{{0, 0}, {2, 5}, {9, 9}}), "domain %v", m.formula.int_domains[x])
+	testing.expectf(
+		t,
+		slice.equal(m.formula.int_domains[x], []loki.Interval{{0, 0}, {2, 5}, {9, 9}}),
+		"domain %v",
+		m.formula.int_domains[x],
+	)
 }
 
 @(test)
@@ -81,7 +86,16 @@ int_bound_literals_handle_ends_and_holes :: proc(t: ^testing.T) {
 // formula_satisfied reads x as the largest value whose bound literal is true,
 // and rejects bound literals that disagree with each other.
 @(private = "file")
-read_value :: proc(m: ^loki.Model, x: loki.Int_Var, values: []int, lits: []loki.Literal, asg: []bool) -> (value: int, ordered: bool) {
+read_value :: proc(
+	m: ^loki.Model,
+	x: loki.Int_Var,
+	values: []int,
+	lits: []loki.Literal,
+	asg: []bool,
+) -> (
+	value: int,
+	ordered: bool,
+) {
 	value, ordered = values[0], true
 	for l, j in lits {
 		if asg[loki.lit_var(l)] {
@@ -109,7 +123,13 @@ int_eq_is_true_exactly_at_its_value :: proc(t: ^testing.T) {
 		e := loki.int_eq(&m, x, v)
 		yes := loki.int_ge(&m, x, -1)
 		if !slice.contains(domain, v) {
-			testing.expectf(t, e == loki.lit_not(yes), "v=%d: want the always-false literal, got %v", v, e)
+			testing.expectf(
+				t,
+				e == loki.lit_not(yes),
+				"v=%d: want the always-false literal, got %v",
+				v,
+				e,
+			)
 			continue
 		}
 		lits := value_lits(&m, x, domain)
@@ -126,7 +146,15 @@ int_eq_is_true_exactly_at_its_value :: proc(t: ^testing.T) {
 			value, ordered := read_value(&m, x, domain, lits, asg)
 			want := ordered && asg[loki.lit_var(e)] == (value == v)
 			if loki.formula_satisfied(m.formula, asg) != want {
-				testing.expectf(t, false, "v=%d mask %b: formula %v, want %v", v, mask, !want, want)
+				testing.expectf(
+					t,
+					false,
+					"v=%d mask %b: formula %v, want %v",
+					v,
+					mask,
+					!want,
+					want,
+				)
 				break
 			}
 		}
@@ -153,7 +181,12 @@ int_bound_literals_ignore_rules :: proc(t: ^testing.T) {
 	loki.end_rule(&m)
 
 	for c in m.formula.clauses {
-		testing.expectf(t, !slice.contains(c, loki.lit_not(m.rules[0].label)), "clause %v belongs to the rule", c)
+		testing.expectf(
+			t,
+			!slice.contains(c, loki.lit_not(m.rules[0].label)),
+			"clause %v belongs to the rule",
+			c,
+		)
 	}
 	testing.expect_value(t, yes, loki.int_ge(&m, x, -1))
 
@@ -162,10 +195,15 @@ int_bound_literals_ignore_rules :: proc(t: ^testing.T) {
 	defer delete(broken)
 	testing.expect_value(t, result, loki.Result.Unsat)
 	slice.sort(broken)
-	testing.expectf(t, slice.equal(broken, []string{"x at least 3", "x at most 1"}), "broken %v", broken)
+	testing.expectf(
+		t,
+		slice.equal(broken, []string{"x at least 3", "x at most 1"}),
+		"broken %v",
+		broken,
+	)
 }
 
-// The lesson's example, 3x + 2y <= 12 with x in {0, 2..5, 9} and y in 1..4,
+// 3x + 2y <= 12 with x in {0, 2..5, 9} and y in 1..4,
 // is stored as it is: no literals, no lowering.
 @(test)
 int_linear_is_stored_as_written :: proc(t: ^testing.T) {
@@ -304,7 +342,14 @@ int_linear_brute_force :: proc(t: ^testing.T) {
 		feasible := count_feasible(r)
 		result, solution := loki.model_solve(&m)
 		defer delete(solution)
-		if !testing.expectf(t, result == (loki.Result.Sat if feasible > 0 else loki.Result.Unsat), "round %d: %v, %d feasible", round, result, feasible) {
+		if !testing.expectf(
+			t,
+			result == (loki.Result.Sat if feasible > 0 else loki.Result.Unsat),
+			"round %d: %v, %d feasible",
+			round,
+			result,
+			feasible,
+		) {
 			return
 		}
 		values: [3]int
@@ -315,7 +360,13 @@ int_linear_brute_force :: proc(t: ^testing.T) {
 			}
 			ev := loki.lit_is_true(e, solution)
 			for c in r.cons {
-				testing.expectf(t, con_holds(c, values[:r.n_vars], ev), "round %d: solution breaks %v", round, c)
+				testing.expectf(
+					t,
+					con_holds(c, values[:r.n_vars], ev),
+					"round %d: solution breaks %v",
+					round,
+					c,
+				)
 			}
 			testing.expect(t, loki.formula_satisfied(m.formula, solution))
 		}
@@ -351,7 +402,16 @@ int_linear_brute_force :: proc(t: ^testing.T) {
 				}
 				got := loki.formula_satisfied(m.formula, asg)
 				if got != want {
-					testing.expectf(t, false, "round %d values %v e %d: formula %v, want %v", round, values[:r.n_vars], ev, got, want)
+					testing.expectf(
+						t,
+						false,
+						"round %d values %v e %d: formula %v, want %v",
+						round,
+						values[:r.n_vars],
+						ev,
+						got,
+						want,
+					)
 					return
 				}
 			}
@@ -443,7 +503,14 @@ int_linear_brute_force_wide :: proc(t: ^testing.T) {
 		feasible := count_feasible(r)
 		result, solution := loki.model_solve(&m)
 		defer delete(solution)
-		if !testing.expectf(t, result == (loki.Result.Sat if feasible > 0 else loki.Result.Unsat), "round %d: %v, %d feasible", round, result, feasible) {
+		if !testing.expectf(
+			t,
+			result == (loki.Result.Sat if feasible > 0 else loki.Result.Unsat),
+			"round %d: %v, %d feasible",
+			round,
+			result,
+			feasible,
+		) {
 			return
 		}
 		if result == .Sat {
@@ -453,7 +520,13 @@ int_linear_brute_force_wide :: proc(t: ^testing.T) {
 			}
 			ev := loki.lit_is_true(e, solution)
 			for c in r.cons {
-				testing.expectf(t, con_holds(c, values[:r.n_vars], ev), "round %d: solution breaks %v", round, c)
+				testing.expectf(
+					t,
+					con_holds(c, values[:r.n_vars], ev),
+					"round %d: solution breaks %v",
+					round,
+					c,
+				)
 			}
 		}
 	}
@@ -648,7 +721,9 @@ int_linear_on_its_own_bound_literals :: proc(t: ^testing.T) {
 		for xv in 0 ..= 9 {
 			for yv in 0 ..= 9 {
 				s1 := a * xv + b * yv
-				ok1 := xv < vx || (op == .Le && s1 <= k || op == .Ge && s1 >= k || op == .Eq && s1 == k)
+				ok1 :=
+					xv < vx ||
+					(op == .Le && s1 <= k || op == .Ge && s1 >= k || op == .Eq && s1 == k)
 				ok2 := yv > vy || xv - yv >= k2 - 9
 				if ok1 && ok2 {
 					cost := (w if yv <= vy else 0) + xv - yv
@@ -660,9 +735,18 @@ int_linear_on_its_own_bound_literals :: proc(t: ^testing.T) {
 			}
 		}
 
-		result, cost, solution := loki.model_minimize(&m, {lits = {ey}, weights = {w}, vars = {x, y}, coefs = {1, -1}})
+		result, cost, solution := loki.model_minimize(
+			&m,
+			{lits = {ey}, weights = {w}, vars = {x, y}, coefs = {1, -1}},
+		)
 		defer delete(solution)
-		if !testing.expectf(t, result == (loki.Result.Sat if feasible else loki.Result.Unsat), "round %d: %v", round, result) {
+		if !testing.expectf(
+			t,
+			result == (loki.Result.Sat if feasible else loki.Result.Unsat),
+			"round %d: %v",
+			round,
+			result,
+		) {
 			return
 		}
 		if feasible {

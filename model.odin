@@ -374,6 +374,9 @@ model_minimize_lex :: proc(
 	defer snapshot_destroy(&snap)
 	s := solver_make(&m.formula)
 	defer solver_destroy(&s)
+	if len(bounds) > 0 {
+		s.lp_objective = i32(bounds[0].slack)
+	}
 
 	result = solve_with_assumptions(&s, fixed[:])
 	if result != .Sat {
@@ -382,6 +385,7 @@ model_minimize_lex :: proc(
 	snapshot_save(&s, &snap)
 
 	for gb, k in bounds {
+		s.lp_objective = i32(gb.slack) // the LP bounds the goal being lowered
 		for {
 			cost := goal_cost(goals[k], snap)
 			if cost == gb.low {

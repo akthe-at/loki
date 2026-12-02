@@ -3,8 +3,6 @@ package tests
 import loki ".."
 import "core:testing"
 
-// Tests for Lesson 13 part 3, step 1: model_minimize_lex.
-
 // (x ∨ y) and (x ∨ z). Goal "x off" wants x false, goal "y, z off" wants y and
 // z false, and both can't have their way. The goal that comes first wins.
 @(test)

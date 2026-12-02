@@ -4,7 +4,7 @@ package loki
 import "core:testing"
 
 // luby is private, so its test lives in package loki (run with `odin test .`).
-// The sequence is 1-based: luby(1) = 1. It had a bug history in Lesson 10.
+// The sequence is 1-based: luby(1) = 1.
 @(test)
 luby_first_values :: proc(t: ^testing.T) {
 	want := [15]int{1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8}

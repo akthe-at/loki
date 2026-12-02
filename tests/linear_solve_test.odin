@@ -161,7 +161,12 @@ linear_solve_matches_brute_force :: proc(t: ^testing.T) {
 		}
 		if result == .Sat {
 			sat += 1
-			testing.expectf(t, holds(r, solution), "round %d: the answer breaks a constraint", round)
+			testing.expectf(
+				t,
+				holds(r, solution),
+				"round %d: the answer breaks a constraint",
+				round,
+			)
 		} else {
 			unsat += 1
 		}
@@ -189,7 +194,15 @@ linear_solver_reuse :: proc(t: ^testing.T) {
 			}
 			result := loki.solve_with_assumptions(&s, assumed[:])
 			want := loki.Result.Sat if brute_force(r, assumed[:]) else loki.Result.Unsat
-			if !testing.expectf(t, result == want, "round %d try %d: got %v, want %v", round, try, result, want) {
+			if !testing.expectf(
+				t,
+				result == want,
+				"round %d try %d: got %v, want %v",
+				round,
+				try,
+				result,
+				want,
+			) {
 				return
 			}
 			if result == .Sat {
@@ -198,14 +211,20 @@ linear_solver_reuse :: proc(t: ^testing.T) {
 				for v in 0 ..< r.n {
 					a[v] = s.values[v] == .True
 				}
-				testing.expectf(t, holds(r, a), "round %d try %d: the answer breaks a constraint", round, try)
+				testing.expectf(
+					t,
+					holds(r, a),
+					"round %d try %d: the answer breaks a constraint",
+					round,
+					try,
+				)
 			}
 		}
 	}
 }
 
 // 150 random 3-SAT models with 6 weighted sums each, 40 variables, so there are
-// real conflicts and restarts: native linears and the Lesson 12 counter (each
+// real conflicts and restarts: native linears and a counter (each
 // weight as that many copies) give the same answers, and the counter's model
 // accepts the native answer.
 @(test)
@@ -271,7 +290,12 @@ linear_solve_matches_the_counter :: proc(t: ^testing.T) {
 			continue
 		}
 		sat += 1
-		testing.expectf(t, loki.formula_satisfied(native.formula, s1), "round %d: native answer breaks its model", round)
+		testing.expectf(
+			t,
+			loki.formula_satisfied(native.formula, s1),
+			"round %d: native answer breaks its model",
+			round,
+		)
 		// The counter's model has extra variables. Fix the 40 real ones to the
 		// native answer and ask whether the counter can fill in the rest.
 		s := loki.solver_make(&counter.formula)
@@ -397,7 +421,13 @@ linear_reasons_survive_clause_cleanup :: proc(t: ^testing.T) {
 				append(&weights, w)
 				total += w
 			}
-			loki.add_linear(&m, lits[:], weights[:], .Le if rand.int_max(2) == 0 else .Ge, rand.int_max(total))
+			loki.add_linear(
+				&m,
+				lits[:],
+				weights[:],
+				.Le if rand.int_max(2) == 0 else .Ge,
+				rand.int_max(total),
+			)
 		}
 
 		want, solution := loki.model_solve(&m)
@@ -417,7 +447,12 @@ linear_reasons_survive_clause_cleanup :: proc(t: ^testing.T) {
 			for v in 0 ..< n {
 				a[v] = s.values[v] == .True
 			}
-			testing.expectf(t, loki.formula_satisfied(m.formula, a[:]), "round %d: the answer breaks a constraint", round)
+			testing.expectf(
+				t,
+				loki.formula_satisfied(m.formula, a[:]),
+				"round %d: the answer breaks a constraint",
+				round,
+			)
 		}
 	}
 	testing.expectf(t, reductions > 200, "only %d clean-ups", reductions)
