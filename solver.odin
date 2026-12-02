@@ -216,6 +216,7 @@ Solver :: struct {
 	lp_rows_added:          int, // waiting rows moved into the LP
 	lp_root_loaded:         bool, // .Full root policies: the waiting rows are in
 	lp_root_spent:          int, // .Full root policies: LP work spent at level 0
+	lp_root_allowance:      int, // .Full root policies: the LP work level 0 may take (see lp_root_allowance)
 	lp_root_end:            int, // the LP work this level-0 call stops at, or 0
 	lp_time:                time.Duration, // spent in the LP since the solver was made (wall clock; only reported)
 	lp_prunes:              int, // LP solves that found a conflict or tightened a bound

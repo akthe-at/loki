@@ -1161,7 +1161,9 @@ lp_phase_guides_booleans :: proc(t: ^testing.T) {
 // .Capped stops at LP_ROOT_ITERATIONS; .Full loads every waiting row and runs
 // past the cap to the optimum within LP_ROOT_WORK; near the end of its
 // allowance it stops at the allowance; with it spent, level 0 gets what any
-// node gets.
+// node gets. Under a deterministic budget the allowance is LP_ROOT_SHARE of
+// what's left, at most LP_ROOT_WORK: a 1-unit budget stops this root (about
+// 0.8 units) short, a 1,000-unit one doesn't.
 @(test)
 lp_root_policies :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second) // about 3 s
@@ -1172,6 +1174,8 @@ lp_root_policies :: proc(t: ^testing.T) {
 		Full,
 		Nearly_Spent,
 		Spent,
+		Short_Budget,
+		Long_Budget,
 	}
 	for c in Case {
 		m: Model
@@ -1203,7 +1207,7 @@ lp_root_policies :: proc(t: ^testing.T) {
 		lp_init(&s)
 		s.lp_ready = true
 		switch c {
-		case .Capped, .Full:
+		case .Capped, .Full, .Short_Budget, .Long_Budget:
 		case .Nearly_Spent:
 			s.lp_root_spent = allowance - allowance / 1000 // about 0.012 left
 		case .Spent:
@@ -1211,8 +1215,19 @@ lp_root_policies :: proc(t: ^testing.T) {
 		}
 		spent_before := s.lp_root_spent
 		testing.expect_value(t, propagate(&s), NO_REASON)
+		#partial switch c {
+		case .Short_Budget:
+			// 50 units in: the share is of what's left, not of work_end
+			before := 50.0
+			s.search_work += int(before / SEARCH_WORK_SECONDS)
+			s.work_end = deterministic_time(&s) + 1
+		case .Long_Budget:
+			s.work_end = deterministic_time(&s) + 1000
+		}
 		lp_propagate(&s)
 		pivots := s.lp.iterations
+		share := LP_ROOT_SHARE
+		short := int(share / LP_WORK_SECONDS) // the allowance of a 1-unit budget
 		switch c {
 		case .Capped:
 			testing.expectf(t, pivots <= LP_ROOT_ITERATIONS, "capped: %d pivots", pivots)
@@ -1221,6 +1236,7 @@ lp_root_policies :: proc(t: ^testing.T) {
 			testing.expect_value(t, len(s.lp_waiting), 0)
 			testing.expectf(t, pivots > LP_ROOT_ITERATIONS, "full: %d pivots", pivots)
 			testing.expect(t, s.lp_has_solution) // it reached the optimum
+			testing.expect_value(t, s.lp_root_allowance, allowance) // no budget: LP_ROOT_WORK
 			testing.expect(t, s.lp_root_spent > 0 && s.lp_root_spent < allowance)
 		case .Nearly_Spent:
 			testing.expect(t, !s.lp_has_solution) // stopped short of the optimum
@@ -1229,6 +1245,17 @@ lp_root_policies :: proc(t: ^testing.T) {
 			testing.expect(t, s.lp_root_spent > spent_before)
 		case .Spent:
 			testing.expectf(t, pivots <= LP_ITERATIONS, "spent: %d pivots", pivots)
+		case .Short_Budget:
+			testing.expectf(t, abs(s.lp_root_allowance - short) <= short / 1000, "allowance %d, want %d", s.lp_root_allowance, short)
+			testing.expect(t, !s.lp_has_solution) // stopped short of the optimum
+			testing.expectf(t, s.lp_root_spent >= short - short / 100 && s.lp_root_spent <= short + short / 100, "spent %d of %d", s.lp_root_spent, short)
+			// fixed at the first call: a bigger budget later doesn't give more
+			s.work_end = deterministic_time(&s) + 1000
+			lp_propagate(&s)
+			testing.expectf(t, s.lp.iterations - pivots <= LP_ITERATIONS, "later: %d pivots", s.lp.iterations - pivots)
+		case .Long_Budget:
+			testing.expectf(t, abs(s.lp_root_allowance - allowance) <= allowance / 1000, "allowance %d, want %d", s.lp_root_allowance, allowance)
+			testing.expect(t, s.lp_has_solution)
 		}
 	}
 }

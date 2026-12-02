@@ -47,11 +47,11 @@ LP_ROOT_ITERATIONS :: 2000
 //
 // .Full: every waiting row joins the LP at the first level-0 call (adding
 // them in batches, re-solving after each, takes two to three times the
-// pivots), and the root gets LP_ROOT_WORK of deterministic time instead of a
-// pivot cap, across as many level-0 calls as it takes. That work is LP work
-// like any other: it counts against LP_TIME_SHARE, so later LP calls wait
-// until the search has caught up. Once it's spent, level 0 is like any other
-// node.
+// pivots), and the root gets an allowance of deterministic time instead of a
+// pivot cap, across as many level-0 calls as it takes (see lp_root_allowance).
+// That work is LP work like any other: it counts against LP_TIME_SHARE, so
+// later LP calls wait until the search has caught up. Once it's spent, level
+// 0 is like any other node.
 //
 // .Full_Guided: .Full, and Booleans tried at the LP's values (lp_phase). A
 // tight LP at the root and its values to steer by go together: either alone
@@ -62,10 +62,14 @@ LP_Root_Policy :: enum {
 	Full_Guided,
 }
 
-// LP_ROOT_WORK is the deterministic time the .Full root policies give the LP
-// at level 0.
+// LP_ROOT_WORK is the most deterministic time the .Full root policies give
+// the LP at level 0, and LP_ROOT_SHARE the most of the solve's deterministic
+// budget: the LP's whole share, spent up front (see lp_root_allowance).
 @(private)
 LP_ROOT_WORK :: 12.0
+
+@(private)
+LP_ROOT_SHARE :: LP_TIME_SHARE
 
 // LP_TIME_SHARE is the most of the solver's deterministic time the LP may
 // take: past it, lp_propagate skips nodes until the search has caught up.
@@ -373,6 +377,7 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 	lp := &s.lp
 	full_root := s.lp_root != .Capped && decision_level(s) == 0
 	if full_root && !s.lp_root_loaded {
+		s.lp_root_allowance = lp_root_allowance(s)
 		lp_load_waiting(s)
 		s.lp_root_loaded = true
 	}
@@ -400,9 +405,9 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 	if decision_level(s) == 0 {
 		if s.lp_root == .Capped {
 			left = LP_ROOT_ITERATIONS
-		} else if allowance := LP_ROOT_WORK / LP_WORK_SECONDS - f64(s.lp_root_spent); allowance >= 1 {
+		} else if allowance := s.lp_root_allowance - s.lp_root_spent; allowance >= 1 {
 			left = max(int) // the work allowance stops it instead
-			s.lp_root_end = lp.work + int(allowance)
+			s.lp_root_end = lp.work + allowance
 		}
 	}
 	defer s.lp_root_end = 0
@@ -793,6 +798,29 @@ lp_interrupt :: proc(data: rawptr) -> bool {
 		return true // the root's allowance is spent
 	}
 	return s.limits_armed && limit_reached(s)
+}
+
+// lp_root_allowance is the LP work the .Full root policies allow at level 0,
+// over all its calls, fixed at the first: LP_ROOT_SHARE of the deterministic
+// budget the solve has left then, and at most LP_ROOT_WORK, which is also the
+// allowance when there's no budget.
+//
+// A root LP that reaches its optimum is worth a lot (on the rotation models
+// measured it takes 4 to 5 units, and with it a 20-unit solve finds rosters
+// as good as a 60-unit one without), but one that doesn't proves nothing,
+// and on a big model (a year of shifts at level 2) it can run for well over
+// 100 units without getting there. The share keeps that from eating a short
+// budget: the search keeps at least 70% of it, enough to find a solution.
+// The price is that under about 16 units, the rotations' roots don't get
+// the 4 to 5 units they need. LP_ROOT_WORK keeps a long budget from going
+// the same way.
+@(private)
+lp_root_allowance :: proc(s: ^Solver) -> int {
+	units := LP_ROOT_WORK
+	if s.work_end > 0 {
+		units = min(units, LP_ROOT_SHARE * max(0, s.work_end - deterministic_time(s)))
+	}
+	return int(units / LP_WORK_SECONDS)
 }
 
 // lp_load_waiting moves every waiting row into the LP, for the .Full root

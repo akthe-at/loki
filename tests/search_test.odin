@@ -475,3 +475,44 @@ search_lex_stopped_on_a_later_goal :: proc(t: ^testing.T) {
 	testing.expect(t, !search.optimal)
 	testing.expect_value(t, search.conflicts, 2000)
 }
+
+// With lp_root = .Full, the root LP takes at most a share of a short
+// deterministic budget, not the whole of it. The root LP of this independent
+// set (1,000 nodes, 3,000 random edges, all of them clauses) needs about 0.8
+// units, more than the 0.5 the call has: given all of it, it would end the
+// call with no solution, though any set of nodes is one away.
+@(test)
+search_full_root_leaves_the_search_a_short_budget :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second) // if a loop ignored the limits
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	N :: 1000
+	x := make([]loki.Literal, N)
+	defer delete(x)
+	for &l in x {
+		l = loki.new_bool_var(&m)
+	}
+	state: u64 = 12345
+	for _ in 0 ..< 3 * N {
+		state = state * 6364136223846793005 + 1442695040888963407
+		a := int((state >> 33) % N)
+		state = state * 6364136223846793005 + 1442695040888963407
+		b := int((state >> 33) % N)
+		if a != b {
+			loki.add_clause(&m, loki.lit_not(x[a]), loki.lit_not(x[b]))
+		}
+	}
+	search := loki.Search {
+		max_deterministic_time = 0.5,
+		max_conflicts          = 200_000, // backstop
+		linearization_level    = 2,
+		lp_root                = .Full,
+	}
+	result, _, solution := loki.model_maximize(&m, {lits = x}, context.allocator, &search)
+	defer delete(solution)
+	testing.expect_value(t, result, loki.Result.Sat)
+	testing.expect(t, search.solutions > 0)
+	testing.expect(t, !search.optimal)
+	d := search.deterministic_time
+	testing.expectf(t, 0.5 <= d && d < 0.6, "stopped at %v", d)
+}
