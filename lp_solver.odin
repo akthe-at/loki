@@ -815,13 +815,13 @@ lp_interrupt :: proc(data: rawptr) -> bool {
 // allowance when there's no budget.
 //
 // A root LP that reaches its optimum is worth a lot (on the rotation models
-// measured it takes 1.1 to 1.3 units and certifies their bound), but one
-// that doesn't proves nothing, and a slow one could take a whole short
-// budget (a year of shifts at level 2 once ran for over 150 units without
-// getting there; it takes 1.4 now). The share keeps that from happening:
-// the search keeps at least 70% of the budget, enough to find a solution.
-// The price is that under about 4 units, the rotations' roots don't get
-// what they need. LP_ROOT_WORK keeps a long budget from going the same way.
+// measured it takes under 1 unit and certifies their bound), but one that
+// doesn't proves nothing, and a slow one could take a whole short budget (a
+// year of shifts at level 2 once ran for over 150 units without getting
+// there; it takes 1 now). The share keeps that from happening: the search
+// keeps at least 70% of the budget, enough to find a solution. The price is
+// that under about 3 units, the rotations' roots don't get what they need.
+// LP_ROOT_WORK keeps a long budget from going the same way.
 @(private)
 lp_root_allowance :: proc(s: ^Solver) -> int {
 	units := LP_ROOT_WORK

@@ -226,7 +226,7 @@ scripts/bench.sh                  # run them all and check every answer
 - [x] deterministic time, solution hints, and large neighbourhood search while optimizing
 - [x] at-most-one groups found in the clauses, and clauses in the LP (as lazy rows), so it bounds problems written as clauses
 - [ ] the LP's solution as a search strategy for Booleans too
-- [x] a faster LP: bound flipping, cost perturbation, and a sparse LU of its basis
+- [x] a faster LP: bound flipping, cost perturbation, a sparse LU of its basis, dual steepest-edge pricing, and values updated after each pivot
 - [ ] cutting planes, so the LP bounds more
 - [ ] a C API, so it can be used from other languages
 

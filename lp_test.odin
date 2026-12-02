@@ -1347,6 +1347,142 @@ lp_dse_takes_fewer_pivots :: proc(t: ^testing.T) {
 	testing.expectf(t, pivots[1] < pivots[0] * 3 / 4, "%d pivots with dual steepest edge, %d without", pivots[1], pivots[0])
 }
 
+// LP_Oracle checks, before each pivot, the values lp_dual keeps up to date
+// against values worked out afresh for the same basis (as lp_compute would,
+// but without changing the LP): the reduced costs, the nonbasic columns at
+// their bounds, and the basic values; and that the last pivot's flips were
+// all of nonbasic columns (a list left over from an earlier pivot could hold
+// one that has entered the basis since).
+@(private = "file")
+LP_Oracle :: struct {
+	lp:      ^LP,
+	checks:  int,
+	flips:   int,
+	stale:   int, // flips of basic columns
+	worst:   f64,
+	y, rhs:  []f64,
+}
+
+@(private = "file")
+lp_oracle_check :: proc(data: rawptr) -> bool {
+	o := (^LP_Oracle)(data)
+	lp := o.lp
+	m, n := lp.m, lp.n
+	o.flips += len(lp.flips) // the last pivot's
+	for j in lp.flips {
+		o.stale += 1 if lp.pos[j] >= 0 else 0
+	}
+	for r in 0 ..< m {
+		o.y[r] = lp.cost[lp.head[r]]
+	}
+	lp_btran(lp, o.y[:m])
+	copy(o.rhs[:m], lp.b)
+	for j in 0 ..< n + m {
+		if lp.pos[j] >= 0 {
+			continue
+		}
+		dj := lp.cost[j]
+		if j >= n {
+			dj -= o.y[j - n]
+			o.rhs[j - n] -= lp.x[j]
+		} else {
+			for p in lp.col_start[j] ..< lp.col_start[j + 1] {
+				dj -= o.y[lp.col_row[p]] * lp.col_val[p]
+				o.rhs[lp.col_row[p]] -= lp.col_val[p] * lp.x[j]
+			}
+		}
+		o.worst = max(o.worst, abs(dj - lp.d[j]) / (1 + abs(dj)))
+		bound := lp.hi[j] if lp.at_hi[j] else lp.lo[j]
+		o.worst = max(o.worst, abs(lp.x[j] - bound) / (1 + abs(bound)))
+	}
+	lp_ftran(lp, o.rhs[:m])
+	for i in 0 ..< m {
+		v := lp.x[lp.head[i]]
+		o.worst = max(o.worst, abs(v - o.rhs[i]) / (1 + abs(o.rhs[i])))
+	}
+	o.checks += 1
+	return false
+}
+
+// The values the dual simplex updates after each pivot (lp_pivot_values)
+// match the ones lp_compute would work out afresh, before every pivot: on
+// the root LP of a 300-node independent set (with an objective, so bound
+// flips; its rows added as they're broken) and on the roster LP (no costs).
+@(test)
+lp_pivot_values_match_a_fresh_compute :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second) // it takes about 1 s
+	// the independent set
+	{
+		m: Model
+		defer model_destroy(&m)
+		N :: 300
+		x: [N]Literal
+		for &l in x {
+			l = new_bool_var(&m)
+		}
+		state: u64 = 12345
+		for _ in 0 ..< 3 * N {
+			state = state * 6364136223846793005 + 1442695040888963407
+			a := int((state >> 33) % N)
+			state = state * 6364136223846793005 + 1442695040888963407
+			b := int((state >> 33) % N)
+			if a != b {
+				add_clause(&m, lit_not(x[a]), lit_not(x[b]))
+			}
+		}
+		w: [N]int
+		for &v in w {
+			v = -1
+		}
+		gb := goal_bound_make(&m, {lits = x[:], weights = w[:]})
+		s := solver_make(&m.formula)
+		defer solver_destroy(&s)
+		s.lp_objective = i32(gb.slack)
+		lp_init(&s)
+		s.lp_ready = true
+		lp := &s.lp
+		for col in 0 ..< len(s.lp_cols) {
+			lo, hi := lp_col_bounds(&s, col)
+			lp.lo[col], lp.hi[col] = f64(lo), f64(hi)
+		}
+		lp.cost[s.lp_col_of_int[gb.slack]] = 1
+		for _, i in s.lp_rows {
+			lp_set_row(&s, i)
+		}
+		o := LP_Oracle{lp = lp}
+		defer delete(o.y)
+		defer delete(o.rhs)
+		for {
+			delete(o.y)
+			delete(o.rhs)
+			o.y = make([]f64, lp.m)
+			o.rhs = make([]f64, lp.m)
+			lp.interrupt, lp.interrupt_data = lp_oracle_check, &o
+			status := lp_solve(lp, 20_000)
+			if !testing.expectf(t, status == .Optimal, "independent set: %v", status) {
+				return
+			}
+			if !lp_add_violated(&s) {
+				break
+			}
+		}
+		testing.expectf(t, o.worst < 1e-7 && o.stale == 0, "independent set: off by %v, %d flips of basic columns", o.worst, o.stale)
+		testing.expectf(t, o.checks > 300 && o.flips > 0, "independent set: %d checks, %d flips: too few to test", o.checks, o.flips)
+	}
+	// the roster
+	{
+		lp := roster_lp(10, 30, 3, 10, 99)
+		defer lp_destroy(&lp)
+		o := LP_Oracle{lp = &lp, y = make([]f64, lp.m), rhs = make([]f64, lp.m)}
+		defer delete(o.y)
+		defer delete(o.rhs)
+		lp.interrupt, lp.interrupt_data = lp_oracle_check, &o
+		testing.expect_value(t, lp_solve(&lp, 20_000), LP_Status.Optimal)
+		testing.expectf(t, o.worst < 1e-7, "roster: off by %v", o.worst)
+		testing.expectf(t, o.checks > 100, "roster: %d checks: too few to test", o.checks)
+	}
+}
+
 // The factored basis solves with B and B^T, after any number of eta
 // updates: random sparse LPs, random bases of slack and structural columns,
 // then pivots. Every basis column solves to its unit vector (lp_ftran), and
@@ -1502,7 +1638,7 @@ lp_phase_guides_booleans :: proc(t: ^testing.T) {
 }
 
 // The root policies, on the root LP of a 2,000-node independent set (4,000
-// or so at-most-one rows, about 2,400 pivots and 1.4 units to its optimum):
+// or so at-most-one rows, about 2,400 pivots and 1 unit to its optimum):
 // .Capped stops at LP_ROOT_ITERATIONS; .Full loads every waiting row and runs
 // past the cap to the optimum within LP_ROOT_WORK; near the end of its
 // allowance it stops at the allowance; with it spent, level 0 gets what any

@@ -1,6 +1,7 @@
 package loki
 
 import "core:math/bits"
+import "core:slice"
 
 // A linear program, solved with the bounded dual simplex method in floating
 // point: minimize the sum of cost[j] * x[j] subject to
@@ -87,6 +88,8 @@ LP :: struct {
 	dse:        bool, // dual steepest-edge pricing (see lp_dual); lp_make turns it on
 	dse_w:      []f64, // by basis position: the weight of its row of the basis inverse (see lp_dual)
 	tau:        []f64, // scratch: the basis inverse times the pivot row of the basis inverse
+	delta:      []f64, // scratch: the basic values' change from the columns a ratio test flipped, by row
+	flips:      [dynamic]int, // scratch: the columns the ratio test flipped to their other bound
 	solve_out:  []f64, // scratch for lp_ftran and lp_btran
 	pivots:     int, // since the last refactor
 	farkas_row: int,
@@ -254,6 +257,8 @@ lp_make :: proc(
 	lp.w = make([]f64, m)
 	lp.dse_w = make([]f64, m)
 	lp.tau = make([]f64, m)
+	lp.delta = make([]f64, m)
+	lp.flips = make([dynamic]int)
 	lp.dse = true
 	lp.breaks = make([dynamic]LP_Break)
 	lp.true_cost = make([dynamic]f64)
@@ -353,6 +358,7 @@ lp_add_rows :: proc(lp: ^LP, k: int, rows, cols: []int, vals: []f64, allocator :
 	grow(&lp.w, m2)
 	grow(&lp.dse_w, m2)
 	grow(&lp.tau, m2)
+	grow(&lp.delta, m2)
 	grow(&lp.solve_out, m2)
 	for i in m ..< m2 {
 		lp.head[i] = n + i
@@ -396,6 +402,8 @@ lp_destroy :: proc(lp: ^LP, allocator := context.allocator) {
 	delete(lp.w)
 	delete(lp.dse_w)
 	delete(lp.tau)
+	delete(lp.delta)
+	delete(lp.flips)
 	delete(lp.breaks)
 	delete(lp.true_cost)
 }
@@ -547,14 +555,26 @@ lp_solve :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 	m, n := lp.m, lp.n
 	stalled, last := 0, min(f64)
+	// After each pivot the values are updated from the pivot's own vectors
+	// (see lp_pivot_values); lp_compute works them out afresh at the start,
+	// after each refactor, and before an answer, so drift can't build up and
+	// every answer, with the duals the solver takes from it, is computed
+	// from scratch. fresh: the values are lp_compute's, for this basis.
+	need, fresh := true, false
 	for it := 0;; it += 1 {
 		if lp.pivots >= LP_REFACTOR {
 			if !lp_refactor(lp) {
 				lp_reset_basis(lp)
 			}
+			need = true
 		}
-		lp_compute(lp) // the solves count their own work
-		lp.work += LP_SPARSE_WORK * (2 * len(lp.col_row) + n + m)
+		if need {
+			lp_compute(lp) // the solves count their own work
+			lp.work += LP_SPARSE_WORK * (2 * len(lp.col_row) + n + m) // with what follows
+			need, fresh = false, true
+		} else {
+			lp.work += n + m + LP_SPARSE_WORK * m // the dual objective, and the leaving row
+		}
 
 		// The dual objective never goes down; a pivot that doesn't raise it
 		// is degenerate, and a run of them can cycle.
@@ -587,6 +607,10 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 			}
 		}
 		if r < 0 {
+			if !fresh {
+				need = true // check with values worked out afresh
+				continue
+			}
 			return .Optimal
 		}
 		if it >= max_iterations || lp.interrupt != nil && lp.interrupt(lp.interrupt_data) {
@@ -620,6 +644,7 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 		// Each eligible column j is a breakpoint at |d[j]| / |alpha[j]|: past
 		// it, j's reduced cost changes sign.
 		clear(&lp.breaks)
+		clear(&lp.flips)
 		for j in 0 ..< n + m {
 			if lp.pos[j] >= 0 || lp.hi[j] - lp.lo[j] <= 0 {
 				continue
@@ -651,8 +676,8 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 			// rising, so go on to the next breakpoint, and move the column
 			// passed to its other bound. (Past its breakpoint its reduced cost
 			// has the other sign, or is 0, so either bound keeps it dual
-			// feasible; lp_compute only moves a column whose reduced cost
-			// isn't 0, so a step of 0 needs the flip done here.)
+			// feasible.) The flip is made here, in at_hi, and listed in
+			// lp.flips for lp_pivot_values to move the values.
 			// In ratio order, but only as far as needed, usually a few: a heap,
 			// not a sort, as Glop's ratio test does.
 			heap := lp.breaks[:]
@@ -678,6 +703,7 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 				}
 				gap -= step
 				lp.at_hi[b.col] = !lp.at_hi[b.col]
+				append(&lp.flips, b.col)
 				b = pop(lp, &heap)
 			}
 			// among the breakpoints at about the same ratio, the largest
@@ -692,6 +718,10 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 			}
 		}
 		if q < 0 {
+			if !fresh {
+				need = true // the row may only look out of bounds: check afresh
+				continue
+			}
 			lp.farkas_row = r
 			return .Infeasible
 		}
@@ -711,12 +741,16 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 		lp.work += LP_SPARSE_WORK * (2 * len(lp.col_row) + n + m) // pivot row and ratio test
 		piv := lp.w[r]
 		if abs(piv) < LP_PIVOT_TOL {
-			// the factors have drifted: start again from fresh ones
+			// the factors have drifted: start again from fresh ones (and
+			// fresh values: the ratio test's flips aren't in them)
 			if !lp_refactor(lp) {
 				lp_reset_basis(lp)
 			}
+			need = true
 			continue
 		}
+		lp_pivot_values(lp, r, q, increase)
+		fresh = false
 		if lp.dse {
 			lp_dse_update(lp, r)
 		}
@@ -729,6 +763,71 @@ lp_dual :: proc(lp: ^LP, max_iterations: int) -> LP_Status {
 		lp.iterations += 1
 		lp.bland += 1 if bland else 0
 	}
+}
+
+// lp_pivot_values updates the values for the pivot about to be made, column
+// q into row r, with lp.alpha the pivot row (row r of the basis inverse times
+// every column) and lp.w the entering column through the basis inverse, as
+// lp_compute would find them after it. The reduced costs move along the
+// pivot row: d[j] -= (d[q] / alpha[q]) alpha[j], which makes d[q] 0, and the
+// leaving column's -d[q] / alpha[q]. The columns the ratio test flipped
+// (lp.flips) move to their other bound, and the basic values make up for
+// them: one more solve, with their columns added up. Then q moves by just
+// what puts the leaving value on the bound it was pushed to, and the basic
+// values with it, along w.
+@(private)
+lp_pivot_values :: proc(lp: ^LP, r, q: int, increase: bool) {
+	m, n := lp.m, lp.n
+	leaving := lp.head[r]
+	step := lp.d[q] / lp.alpha[q]
+	if step != 0 {
+		for j in 0 ..< n + m {
+			if lp.pos[j] < 0 && lp.alpha[j] != 0 {
+				lp.d[j] -= step * lp.alpha[j]
+			}
+		}
+	}
+	lp.d[q] = 0
+	lp.d[leaving] = -step
+	lp.work += LP_SPARSE_WORK * (n + m)
+
+	if len(lp.flips) > 0 {
+		delta := lp.delta[:m]
+		slice.zero(delta)
+		moved := 0
+		for j in lp.flips {
+			to := lp.hi[j] if lp.at_hi[j] else lp.lo[j]
+			dx := to - lp.x[j]
+			lp.x[j] = to
+			if j >= n {
+				delta[j - n] += dx
+				moved += 1
+			} else {
+				for p in lp.col_start[j] ..< lp.col_start[j + 1] {
+					delta[lp.col_row[p]] += lp.col_val[p] * dx
+				}
+				moved += lp.col_start[j + 1] - lp.col_start[j]
+			}
+		}
+		lp_ftran(lp, delta)
+		for i in 0 ..< m {
+			lp.x[lp.head[i]] -= delta[i]
+		}
+		lp.work += LP_SPARSE_WORK * moved + m
+	}
+
+	target := lp.lo[leaving] if increase else lp.hi[leaving]
+	theta := (lp.x[leaving] - target) / lp.w[r]
+	if theta != 0 {
+		for i in 0 ..< m {
+			if lp.w[i] != 0 {
+				lp.x[lp.head[i]] -= theta * lp.w[i]
+			}
+		}
+		lp.x[q] += theta
+	}
+	lp.x[leaving] = target
+	lp.work += m
 }
 
 // lp_dse_update updates the dual steepest-edge weights for the pivot about

@@ -478,8 +478,8 @@ search_lex_stopped_on_a_later_goal :: proc(t: ^testing.T) {
 
 // With lp_root = .Full, the root LP takes at most a share of a short
 // deterministic budget, not the whole of it. The root LP of this independent
-// set (2,000 nodes, 6,000 random edges, all of them clauses) needs about 1.4
-// units, more than the 1 the call has: given all of it, it would end the
+// set (2,000 nodes, 6,000 random edges, all of them clauses) needs about 1
+// unit, more than the 0.6 the call has: given all of it, it would end the
 // call with no solution, though any set of nodes is one away.
 @(test)
 search_full_root_leaves_the_search_a_short_budget :: proc(t: ^testing.T) {
@@ -503,7 +503,7 @@ search_full_root_leaves_the_search_a_short_budget :: proc(t: ^testing.T) {
 		}
 	}
 	search := loki.Search {
-		max_deterministic_time = 1,
+		max_deterministic_time = 0.6,
 		max_conflicts          = 200_000, // backstop
 		linearization_level    = 2,
 		lp_root                = .Full,
@@ -514,5 +514,5 @@ search_full_root_leaves_the_search_a_short_budget :: proc(t: ^testing.T) {
 	testing.expect(t, search.solutions > 0)
 	testing.expect(t, !search.optimal)
 	d := search.deterministic_time
-	testing.expectf(t, 1 <= d && d < 1.1, "stopped at %v", d)
+	testing.expectf(t, 0.6 <= d && d < 0.7, "stopped at %v", d)
 }
