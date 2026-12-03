@@ -36,8 +36,20 @@ repair_releases_blocking_schedule_literals :: proc(t: ^testing.T) {
 }
 
 @(test)
-repair_can_require_a_tightened_objective_bound :: proc(t: ^testing.T) {
-	for tightened in ([2]bool{false, true}) {
+repair_respects_the_policy_at_the_trivial_bound :: proc(t: ^testing.T) {
+	tiny :: 1e-12
+	cases := [?]struct {
+		tightened, require_tightened: bool,
+		budget, trivial_cap:          f64,
+		want_repair:                  bool,
+	}{
+		{false, true, 1, 0, false},
+		{true, true, 1, 0, true},
+		{false, false, 1, tiny, false},
+		{true, false, 1, tiny, true},
+		{false, false, tiny, 1, false},
+	}
+	for c in cases {
 		m: Model
 		defer model_destroy(&m)
 		a := new_bool_var(&m)
@@ -51,7 +63,7 @@ repair_can_require_a_tightened_objective_bound :: proc(t: ^testing.T) {
 		lits := [3]Literal{a, b, 0}
 		weights := [3]int{-1, -1, -1}
 		n := 2
-		if tightened {
+		if c.tightened {
 			excluded := new_bool_var(&m)
 			add_clause(&m, lit_not(excluded))
 			lits[2] = excluded
@@ -61,8 +73,9 @@ repair_can_require_a_tightened_objective_bound :: proc(t: ^testing.T) {
 		s := Search {
 			linearization_level           = 0,
 			no_lns                        = true,
-			repair_budget                 = 1,
-			repair_require_tightened_bound = true,
+			repair_budget                  = c.budget,
+			repair_require_tightened_bound  = c.require_tightened,
+			repair_trivial_bound_budget     = c.trivial_cap,
 		}
 		r, cost, solution := model_minimize(&m, g, search = &s)
 		defer delete(solution)
@@ -70,8 +83,8 @@ repair_can_require_a_tightened_objective_bound :: proc(t: ^testing.T) {
 		testing.expect(t, s.optimal && formula_satisfied(m.formula, solution))
 		testing.expect_value(t, cost, -2)
 		testing.expect_value(t, s.bound, -2)
-		testing.expect_value(t, s.repair_report.improved, tightened)
-		testing.expect_value(t, s.repair_report.tries > 0, tightened)
+		testing.expect_value(t, s.repair_report.improved, c.want_repair)
+		testing.expect_value(t, s.repair_report.tries > 0, c.want_repair)
 	}
 }
 
