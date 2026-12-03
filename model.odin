@@ -408,6 +408,7 @@ Search :: struct {
 	linearization_level:    Maybe(int), // nil keeps the solver's default (see Solver)
 	presolve:               bool, // simplify the formula before constructing the search solver
 	repair_budget:          f64, // deterministic work for one attempt at a one-slot gap; 0 disables
+	repair_require_tightened_bound: bool, // repair only after propagation improves the objective bound
 	lp_phase:               bool, // Booleans tried first at the LP's values (see Solver.lp_phase)
 	lp_root:                LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
 	on_solution:            proc(data: rawptr, costs: []int), // called with each better solution's costs
@@ -639,6 +640,7 @@ minimize_lex :: proc(
 			   !repair_attempted &&
 			   search.max_conflicts == 0 &&
 			   cost - (gb.low + s.int_lb[gb.slack]) == 1 &&
+			   (!search.repair_require_tightened_bound || s.int_lb[gb.slack] > 0) &&
 			   repair_supported(m, goals) {
 				repair_budget := search.repair_budget
 				if search.max_deterministic_time > 0 {

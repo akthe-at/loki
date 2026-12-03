@@ -10,31 +10,14 @@ My long-term (very long-term) dream is a CP-SAT style constraint solver written 
 
 loki reads a DIMACS `.cnf` file (or an OPB `.opb` file, for problems with weighted sums) and tells you SAT or UNSAT (and gives you the answer if it's SAT). You can use it from the command line or as an Odin package, and there's a small model-building API now, so you don't have to write the clauses yourself.
 
-what's in it, roughly in the order I built it:
+### what it can do
 
-- literal encoding: `2v` for x, `2v+1` for NOT x, so flipping a literal is just `l ~ 1`. 0-based vars internally (same trick CP-SAT uses, turns out)
-- a DIMACS parser that returns errors instead of crashing on bad files
-- unit propagation with two watched literals
-- conflict analysis (1UIP) w/ clause learning and backjumping
-- VSIDS decision heuristic, on a binary heap (picking a variable used to be a full scan)
-- restarts (geometric by default, Luby is there too) and phase saving
-- learned clause cleanup using LBD
-- blocking literals in the watch lists, plus a fast path for binary clauses
-- learned clause minimization (MiniSat-style recursive, from [Sörensson & Biere 2009](https://fmv.jku.at/papers/SoerenssonBiere-SAT09.pdf)): drops literals the rest of the clause already implies, which cuts about 20–40% of learned literals
-- a model API on top: make variables, add clauses, and say things like "at most k of these are true". Small groups get the plain pairwise encoding, bigger ones use Sinz's sequential counter. There's at least / exactly too
-- all the clauses live in one big block of memory now (MiniSat-style arena) instead of each one being its own allocation. Watch entries got packed down to 8 bytes, and the arena squeezes out deleted clauses once they pile up. Same search as before, just faster
-- assumptions: solve again on the same solver with "what if these are true?", keeping everything it learned. If the answer is no, it tells you which assumptions were to blame
-- optimization: `model_minimize` / `model_maximize` find the best answer and prove nothing beats it, weights (and negative weights) included. `model_minimize_lex` does several goals in priority order, like "cover every shift first, then keep it cheap". Give it a time limit and it hands back the best answer it found so far, says whether that's proven best, and how far off it could be (CP-SAT's feasible vs optimal, and its objective bound)
-- large neighbourhood search (LNS), CP-SAT's main trick for scheduling: while it optimizes, loki keeps the best answer, frees a slice of the model (random variables, a patch of the constraint graph, or a few random constraints), holds the rest still, and looks for something better in the slice. The slice grows when the tries finish and shrinks when they don't. On a 32-person roster it's the difference between stalling at 431–435 covered slots and reaching 470–478 in a minute
-- hints: `add_hint(&m, x, true)` or `add_hint(&m, shifts, 3)` say where to start looking, like CP-SAT's `AddHint`. Last week's roster makes a good starting point for this week's
-- named rules: wrap constraints in `begin_rule` / `end_rule`, and when the model is Unsat, `model_explain` tells you which rules clash instead of just shrugging
-- native linear constraints: `add_linear` takes weighted sums like `3a + 2b + c <= 4` (or `>=`, `=`) and the solver reasons about the sum directly instead of turning it into piles of clauses. They can have on/off switches too (CP-SAT calls these enforcement literals). For a year-long roster that's 14.6k variables instead of 1M
-- OPB files: the standard text format for pseudo-Boolean problems (clauses plus weighted sums, and a `min:` objective), so you can hand loki a problem written by some other program. The CLI can print its answer in the standard competition format too, which is what scripts that call solvers usually expect
-- search limits: a conflict budget, a time limit, a deterministic-time budget, and a stop flag. Hit one and you get `Unknown` back instead of waiting forever, and the solver's still good to use after. Deterministic time counts work instead of reading the clock (CP-SAT does the same), so a run with that budget does the exact same search every time, on any machine
-- integer variables: `new_int_var(&m, 0, 100)`, or a list of values with holes in it, and `add_int_linear` for things like `3x + 2y - z <= 12`. The solver keeps a lower and upper bound per integer and tightens them directly, explaining each step so it can still learn from conflicts (lazy clause generation). The yes/no literals like `[x >= 5]` only get made when something needs one, so `0..1_000_000_000_000` costs the same as `0..1`. Objectives can mix integers and Booleans now too
-- an LP relaxation, CP-SAT style: a dual simplex runs inside the search and bounds the objective, and since floating point can't be trusted, every conclusion it draws is redone exactly in integers (its multipliers add up the model's own constraints) before the solver learns from it. Knapsack-ish problems that took minutes take milliseconds. The LP also gets the at-most-one groups it finds in your clauses (and at level 2 the clauses themselves), added only when its solution breaks them
-  At level 2 the root also tries CG and MIR cuts from integer combinations of LP rows.
-- tests: unit tests for the internals, plus whole solves against the benchmark files
+- **Build models in Odin.** Use Boolean and integer variables, clauses, “exactly k” rules, and weighted sums that can be switched on or off.
+- **Optimize a solution.** Minimize or maximize a weighted objective, or rank several goals in priority order. If time runs out, get the best solution found so far (if any), an objective bound, and whether the solution is proven optimal.
+- **Find out why a model is unsatisfiable.** Name your rules to see which ones clash, or try different assumptions on the same solver and keep what it learned between runs.
+- **Control the search.** Give it a starting hint (like last week’s roster), set time, work, or conflict limits, or stop a run early.
+
+The SAT solver uses CDCL with watched literals, VSIDS, and restarts. Optimization also uses large neighbourhood search and an LP relaxation for objective bounds. See [model examples](#building-a-model) and [tests and benchmarks](#tests-and-benchmarks).
 
 ### how fast?
 

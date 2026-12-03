@@ -36,6 +36,46 @@ repair_releases_blocking_schedule_literals :: proc(t: ^testing.T) {
 }
 
 @(test)
+repair_can_require_a_tightened_objective_bound :: proc(t: ^testing.T) {
+	for tightened in ([2]bool{false, true}) {
+		m: Model
+		defer model_destroy(&m)
+		a := new_bool_var(&m)
+		b := new_bool_var(&m)
+		shift := new_bool_var(&m)
+		add_clause(&m, lit_not(b), shift)
+		add_hint(&m, a, true)
+		add_hint(&m, b, false)
+		add_hint(&m, shift, false)
+
+		lits := [3]Literal{a, b, 0}
+		weights := [3]int{-1, -1, -1}
+		n := 2
+		if tightened {
+			excluded := new_bool_var(&m)
+			add_clause(&m, lit_not(excluded))
+			lits[2] = excluded
+			n = 3
+		}
+		g := Goal{lits = lits[:n], weights = weights[:n]}
+		s := Search {
+			linearization_level           = 0,
+			no_lns                        = true,
+			repair_budget                 = 1,
+			repair_require_tightened_bound = true,
+		}
+		r, cost, solution := model_minimize(&m, g, search = &s)
+		defer delete(solution)
+		testing.expect_value(t, r, Result.Sat)
+		testing.expect(t, s.optimal && formula_satisfied(m.formula, solution))
+		testing.expect_value(t, cost, -2)
+		testing.expect_value(t, s.bound, -2)
+		testing.expect_value(t, s.repair_report.improved, tightened)
+		testing.expect_value(t, s.repair_report.tries > 0, tightened)
+	}
+}
+
+@(test)
 repair_keeps_the_original_incumbent_when_target_is_infeasible :: proc(t: ^testing.T) {
 	m: Model
 	defer model_destroy(&m)
