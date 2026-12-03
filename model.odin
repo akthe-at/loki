@@ -397,6 +397,8 @@ assume_at_most :: proc(
 // parameters and response). Its zero value means no limits and the solver's
 // own settings. A call that hits a limit after finding a solution still
 // returns .Sat with the best solution so far, and leaves optimal false.
+// Repair is available for a single coverage objective (minimize the negative
+// sum of positive Booleans), with no user integers, rules or conflict limit.
 Search :: struct {
 	// Settings
 	time_limit:             time.Duration, // for the whole call; 0 for none
@@ -404,6 +406,8 @@ Search :: struct {
 	max_deterministic_time: f64, // for the whole call (see deterministic_time); 0 for none
 	stop:                   ^bool, // set to true (from any thread) to stop; read atomically
 	linearization_level:    Maybe(int), // nil keeps the solver's default (see Solver)
+	presolve:               bool, // simplify the formula before constructing the search solver
+	repair_budget:          f64, // deterministic work for one attempt at a one-slot gap; 0 disables
 	lp_phase:               bool, // Booleans tried first at the LP's values (see Solver.lp_phase)
 	lp_root:                LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
 	on_solution:            proc(data: rawptr, costs: []int), // called with each better solution's costs
@@ -412,6 +416,11 @@ Search :: struct {
 	seed:                   u64, // for LNS's random choices; 0 picks a fixed one
 
 	// Report
+	presolve_report:        Presolve_Report,
+	repair_report:          Repair_Report,
+	lp_time:                time.Duration,
+	first_incumbent_time:   time.Duration,
+	first_incumbent_work:   f64,
 	optimal:                bool, // the costs are proven best
 	bound:                  int, // no solution beats this on goals[0]: none costs less (model_maximize: is worth more)
 	solutions:              int, // the solutions found, each better than the one before
@@ -473,8 +482,11 @@ minimize_lex :: proc(
 	}
 	none: Search
 	search := search if search != nil else &none
+	search.repair_report = {}
 	search.optimal, search.bound, search.solutions = false, 0, 0
 	search.conflicts, search.deterministic_time = 0, 0
+	search.presolve_report, search.lp_time = {}, 0
+	search.first_incumbent_time, search.first_incumbent_work = 0, 0
 
 	search.lns_tries, search.lns_improvements, search.lns_deterministic_time = 0, 0, 0
 
@@ -502,7 +514,21 @@ minimize_lex :: proc(
 
 	snap := snapshot_make(m)
 	defer snapshot_destroy(&snap)
-	s := solver_make(&m.formula)
+	formula := &m.formula
+	reduced: Formula
+	defer formula_destroy(&reduced)
+	if search.presolve {
+		deadline :=
+			time.tick_add(start, search.time_limit) if search.time_limit > 0 else time.Tick{}
+		reduced, search.presolve_report = formula_presolve(
+			formula,
+			deadline = deadline,
+			stop = search.stop,
+			work_budget = search.max_deterministic_time,
+		)
+		formula = &reduced
+	}
+	s := solver_make(formula)
 	defer solver_destroy(&s)
 	hints_apply(m, &s)
 	if level, ok := search.linearization_level.?; ok {
@@ -515,8 +541,9 @@ minimize_lex :: proc(
 		s.lp_objective = i32(bounds[0].slack)
 	}
 	defer {
-		search.conflicts = s.conflicts
-		search.deterministic_time = deterministic_time(&s)
+		search.conflicts = s.conflicts + search.repair_report.conflicts
+		search.deterministic_time = search_work_used(&s, search)
+		search.lp_time = s.lp_time + search.repair_report.lp_wall
 	}
 
 	reported := make([]int, len(goals))
@@ -528,9 +555,13 @@ minimize_lex :: proc(
 		sign: int,
 		search: ^Search,
 		reported: []int,
+		start: time.Tick,
 	) {
-		snapshot_save(s, snap)
 		search.solutions += 1
+		if search.solutions == 1 {
+			search.first_incumbent_time = time.tick_since(start)
+			search.first_incumbent_work = search_work_used(s, search)
+		}
 		if search.on_solution != nil {
 			for g, k in goals {
 				reported[k] = sign * goal_cost(g, snap^)
@@ -546,7 +577,8 @@ minimize_lex :: proc(
 		}
 		return
 	}
-	found(&s, &snap, goals, sign, search, reported)
+	snapshot_save(&s, &snap)
+	found(&s, &snap, goals, sign, search, reported, start)
 
 	// With LNS, the main search runs in pieces, from MAIN_BUDGET and twice as
 	// long after each that ends with no answer, and LNS tries of LNS_BUDGET
@@ -554,13 +586,20 @@ minimize_lex :: proc(
 	lns: Lns
 	use_lns := !search.no_lns && len(bounds) > 0
 	if use_lns {
-		lns = lns_make(m, bounds, len(m.formula.int_linears) - int_cons, search.seed)
+		lns = lns_make(
+			m,
+			bounds,
+			len(m.formula.int_linears) - int_cons,
+			search.seed,
+			formula if search.presolve else nil,
+		)
 	}
 	defer lns_destroy(&lns)
 
 	saved: Phases
 	defer phases_destroy(&saved)
 	stopped := false
+	repair_attempted := false
 	goals_loop: for gb, k in bounds {
 		s.lp_objective = i32(gb.slack) // the LP bounds the goal being lowered
 		main_time, lns_time: f64
@@ -596,6 +635,52 @@ minimize_lex :: proc(
 				}
 				break
 			}
+			if search.repair_budget > 0 &&
+			   !repair_attempted &&
+			   search.max_conflicts == 0 &&
+			   cost - (gb.low + s.int_lb[gb.slack]) == 1 &&
+			   repair_supported(m, goals) {
+				repair_budget := search.repair_budget
+				if search.max_deterministic_time > 0 {
+					repair_budget = min(
+						repair_budget,
+						search.max_deterministic_time -
+						search.presolve_report.work -
+						deterministic_time(&s),
+					)
+				}
+				if repair_budget > 0 {
+					repair_attempted = true
+					repair_start := time.tick_now()
+					deadline :=
+						time.tick_add(start, search.time_limit) if search.time_limit > 0 else time.Tick{}
+					ok, stats := repair_at_bound(
+						m,
+						goals[0],
+						gb,
+						cost - 1,
+						&snap,
+						repair_budget,
+						deadline,
+						search.stop,
+					)
+					search.repair_report = stats
+					search.repair_report.improved = ok
+					search.repair_report.wall = time.tick_since(repair_start)
+					if ok {
+						ensure(
+							goal_cost(goals[0], snap) == cost - 1,
+							"repair missed the certified bound",
+						)
+						found(&s, &snap, goals, sign, search, reported, start)
+						resize(&fixed, n)
+						if try_lns {
+							phases_restore(&s, saved)
+						}
+						break
+					}
+				}
+			}
 			r := search_round(&s, search, start, fixed[:], budget)
 			resize(&fixed, n)
 			if r == .Sat {
@@ -603,7 +688,8 @@ minimize_lex :: proc(
 					search.lns_improvements += 1
 				}
 				// Before the phases go back: that takes the solution off the trail.
-				found(&s, &snap, goals, sign, search, reported)
+				snapshot_save(&s, &snap)
+				found(&s, &snap, goals, sign, search, reported, start)
 				// The bound allows at most cost - 1, so every Sat round lowers
 				// the cost. If it didn't, the loop would never end.
 				ensure(
@@ -692,7 +778,11 @@ search_round :: proc(
 	}
 	work := budget
 	if search.max_deterministic_time > 0 {
-		left := search.max_deterministic_time - deterministic_time(s)
+		left :=
+			search.max_deterministic_time -
+			search.presolve_report.work -
+			deterministic_time(s) -
+			search.repair_report.work
 		if left <= 0 {
 			return .Unknown
 		}
@@ -700,6 +790,11 @@ search_round :: proc(
 	}
 	s.max_deterministic_time = work
 	return solve_with_assumptions(s, assumptions)
+}
+
+@(private)
+search_work_used :: proc(s: ^Solver, search: ^Search) -> f64 {
+	return search.presolve_report.work + deterministic_time(s) + search.repair_report.work
 }
 
 // search_used_up reports whether one of the search's own limits (not a
@@ -710,7 +805,8 @@ search_used_up :: proc(s: ^Solver, search: ^Search, start: time.Tick) -> bool {
 	timed_out := search.time_limit > 0 && time.tick_since(start) >= search.time_limit
 	out_of_conflicts := search.max_conflicts > 0 && s.conflicts >= search.max_conflicts
 	out_of_work :=
-		search.max_deterministic_time > 0 && deterministic_time(s) >= search.max_deterministic_time
+		search.max_deterministic_time > 0 &&
+		search_work_used(s, search) >= search.max_deterministic_time
 	return stopped || timed_out || out_of_conflicts || out_of_work
 }
 

@@ -65,10 +65,10 @@ It prints the result, checks any SAT answer against the original problem, and sh
 A file ending in `.opb` gets read as OPB. A few flags:
 
 ```sh
-./loki --format competition problem.opb  # just the answer: "s SATISFIABLE" + a "v" line, like other solvers print
-./loki --time-limit 2 problem.cnf        # give up after 2 seconds (prints Unknown)
+./loki --format competition problem.opb # just the answer: "s SATISFIABLE" + a "v" line, like other solvers print
+./loki --time-limit 2 problem.cnf       # give up after 2 seconds (prints Unknown)
 ./loki --max-conflicts 100000 problem.cnf
-./loki --max-work 10 problem.opb         # about 10 seconds of counted work: the same search on every run
+./loki --max-work 10 problem.opb # about 10 seconds of counted work: the same search on every run
 ```
 
 An OPB file with a `min:` line gets optimized: each better answer prints `o <cost>` as it's found, and the end says `OPTIMUM FOUND`, or `SATISFIABLE` with the best one so far if a limit (or Ctrl-C) stopped it first.
@@ -102,6 +102,7 @@ main :: proc() {
 		fmt.println("x1 =", solution[0]) // solution is 0-based: DIMACS var 1 is solution[0]
 	}
 }
+
 ```
 
 If you want more control (settings like restarts, phase saving or clause minimization, or stats after the solve), use `parse_dimacs` + `solver_make` + `solve` directly. `api.odin` shows how they fit together.
@@ -207,8 +208,8 @@ odin run examples/knapsack      # load a van for the most money: integer amounts
 ### tests and benchmarks
 
 ```sh
-odin test . -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true      # internals
-odin test tests -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true  # public API
+odin test . -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true     # internals
+odin test tests -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true # public API
 
 scripts/fetch_bench.sh            # download the SATLIB random sets into bench/
 scripts/fetch_bench.sh structured # and the structured ones (bmc, qg, ...)
@@ -226,10 +227,14 @@ scripts/bench.sh                  # run them all and check every answer
 - [x] an LP relaxation, CP-SAT style (dual simplex inside the search, exact integer explanations)
 - [x] deterministic time, solution hints, and large neighbourhood search while optimizing
 - [x] at-most-one groups found in the clauses, and clauses in the LP (as lazy rows), so it bounds problems written as clauses
-- [ ] the LP's solution as a search strategy for Booleans too
+- [x] opt-in Boolean branching guidance from the LP solution (`lp_phase` and `.Full_Guided`)
 - [x] a faster LP: bound flipping, cost perturbation, a sparse LU of its basis, dual steepest-edge pricing, and values updated after each pivot
 - [x] root CG and MIR cuts at linearization level 2
+- [ ] make LP guidance selective by using it when the relaxation covers enough of the model and has a usable value for the selected variable
+- [ ] improve root row selection and cut selection to reduce time to a verified optimum on hard optimization models
 - [ ] a C API, so it can be used from other languages
+
+My overall performance goal is to try and get something nearly on par with CP-SAT. Compare time to the first feasible solution and to a verified optimum across seeds and model families. Because of this...for now...we will keep `.Capped` as the default root policy and `lp_phase` off while testing whether stronger LP search improves those results reliably.
 
 I've got a couple real-world use cases for this at work and in personal projects that I want an alternative to CP-SAT to use with.
 

@@ -66,8 +66,16 @@ Lns :: struct {
 // slack integers and rule labels are never held. A seed of 0 picks a fixed
 // one.
 @(private)
-lns_make :: proc(m: ^Model, bounds: []Goal_Bound, goal_cons: int, seed: u64) -> (lns: Lns) {
-	f := &m.formula
+lns_make :: proc(
+	m: ^Model,
+	bounds: []Goal_Bound,
+	goal_cons: int,
+	seed: u64,
+	reduced: ^Formula = nil,
+) -> (
+	lns: Lns,
+) {
+	f := reduced if reduced != nil else &m.formula
 	nb := int(f.num_vars)
 	n := nb + len(f.int_domains)
 	lns.rng = seed if seed != 0 else 0x9e3779b97f4a7c15
@@ -76,6 +84,13 @@ lns_make :: proc(m: ^Model, bounds: []Goal_Bound, goal_cons: int, seed: u64) -> 
 	lns.free = make([]bool, n)
 	for &x in lns.fixable {
 		x = true
+	}
+	if reduced != nil {
+		for c in reduced.clauses {
+			if len(c) == 1 {
+				lns.fixable[lit_var(c[0])] = false
+			}
+		}
 	}
 	for gb in bounds {
 		lns.fixable[nb + int(gb.slack)] = false

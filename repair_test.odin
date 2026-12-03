@@ -1,0 +1,73 @@
+#+private
+package loki
+
+import "core:testing"
+
+@(test)
+repair_releases_blocking_schedule_literals :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	a := new_bool_var(&m)
+	b := new_bool_var(&m)
+	shift := new_bool_var(&m)
+	add_clause(&m, lit_not(b), shift)
+	add_hint(&m, a, true)
+	add_hint(&m, b, false)
+	add_hint(&m, shift, false)
+	g := Goal {
+		lits    = {a, b},
+		weights = {-1, -1},
+	}
+	s := Search {
+		linearization_level = 0,
+		no_lns              = true,
+		repair_budget       = 1,
+	}
+	r, cost, solution := model_minimize(&m, g, search = &s)
+	defer delete(solution)
+	testing.expect_value(t, r, Result.Sat)
+	testing.expect(t, s.optimal && s.repair_report.improved)
+	testing.expect_value(t, s.repair_report.cores, 1)
+	testing.expect_value(t, s.repair_report.released, 1)
+	testing.expect_value(t, cost, -2)
+	testing.expect_value(t, s.bound, -2)
+	testing.expect(t, formula_satisfied(m.formula, solution))
+	testing.expect(t, lit_is_true(shift, solution))
+}
+
+@(test)
+repair_keeps_the_original_incumbent_when_target_is_infeasible :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	a := new_bool_var(&m)
+	b := new_bool_var(&m)
+	add_clause(&m, lit_not(a), lit_not(b))
+	g := Goal {
+		lits    = {a, b},
+		weights = {-1, -1},
+	}
+	gb := goal_bound_make(&m, g)
+	snap := snapshot_make(&m)
+	defer snapshot_destroy(&snap)
+	snap.bools[0] = true
+	snap.ints[gb.slack] = 1
+	lines_before := len(m.formula.linears)
+	success, _ := repair_at_bound(&m, g, gb, -2, &snap, 1, {}, nil)
+	testing.expect(t, !success)
+	testing.expect(t, snap.bools[0] && !snap.bools[1])
+	testing.expect_value(t, snap.ints[gb.slack], 1)
+	testing.expect_value(t, len(m.formula.linears), lines_before)
+}
+
+@(test)
+repair_is_charged_to_the_main_search :: proc(t: ^testing.T) {
+	s: Solver
+	search := Search {
+		max_deterministic_time = 0.25,
+	}
+	search.repair_report.work = 0.25
+	testing.expect_value(t, search_work_used(&s, &search), 0.25)
+	testing.expect(t, search_used_up(&s, &search, {}))
+	testing.expect_value(t, search_round(&s, &search, {}, nil, 1), Result.Unknown)
+	testing.expect_value(t, s.search_work, 0)
+}
