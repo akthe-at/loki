@@ -11,16 +11,15 @@ import "core:time"
 // two days in a row or more than 30 days, and each doctor can't work about one
 // day in five (made up, the same every run).
 //
-//	odin run examples/year -o:speed                        native sums (Lesson 14)
-//	odin run examples/year -o:speed -- --counter           Lesson 12's counter, for comparison
+//	odin run examples/year -o:speed                        native sums
+//	odin run examples/year -o:speed -- --counter           counter, for comparison
 //	odin run examples/year -o:speed -- --min 25            everyone works at least 25 days too (see below)
 //	odin run examples/year -o:speed -- --min 25 --leave 320  doctor 1 is away 320 days: Unsat, and why
 //
 // --min is the hard case for native sums: "at least 25 of 365" only acts once
 // 340 days are already off, and its explanations list all 340. Luby restarts
 // (the default for problems with sums) keep the search from getting stuck:
-// 10 made-up years each solve in under 4 s. Lesson 14 part 3, section 8, has
-// the measurements.
+// 10 made-up years each solve in under 4 s.
 main :: proc() {
 	DOCTORS :: 40
 	DAYS :: 365

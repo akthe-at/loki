@@ -1,5 +1,6 @@
 package loki
 
+import "base:runtime"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -13,8 +14,9 @@ import "core:strings"
 // Each term is a weight and a literal: xi is variable i (1 to n), ~xi its
 // negation. As gophersat does, a literal with no weight counts once. The
 // operator is >= or =, and the line ends with ;. Lines starting with * are
-// comments. An objective line (min:) is refused with .Objective_Not_Supported,
-// and a product of literals (3 x1 x2) with .Bad_Term.
+// comments. An objective line (min:) is refused with .Objective_Not_Supported
+// (parse_opb_model_string reads it), and a product of literals (3 x1 x2) with
+// .Bad_Term.
 //
 // x1 is variable 0, so a solution's value for xi is solution[i - 1]. The
 // constraints are allocated with allocator. On success the caller owns the
@@ -26,14 +28,88 @@ parse_opb_string :: proc(
 	f: Formula,
 	err: Parse_Error,
 ) {
-	m := Model {
+	m, objective, has_objective := opb_read(text, false, allocator) or_return
+	defer delete(objective.lits, allocator)
+	defer delete(objective.weights, allocator)
+	if has_objective {
+		model_destroy(&m)
+		return {}, .Objective_Not_Supported
+	}
+	delete(m.rules)
+	return m.formula, nil
+}
+
+// parse_opb_model_string parses an OPB problem like parse_opb_string, and
+// also reads its objective line, if it has one: "min:", then terms as in a
+// constraint, then ";", like
+//
+//	min: +3 x1 -2 ~x4 ;
+//
+// It may come anywhere after the header, at most once, and isn't counted in
+// #constraint=. The objective is the goal to give model_minimize, and
+// has_objective says whether there was a min: line ("min: ;" is an objective
+// that is always 0). Its weights' absolute values may add up to at most
+// SUM_LIMIT / 4, what model_minimize accepts; more is .Weight_Too_Large. On
+// success the caller owns m and frees it with model_destroy, and frees
+// objective.lits and objective.weights with delete (they use allocator, like
+// m). On error both are empty.
+parse_opb_model_string :: proc(
+	text: string,
+	allocator := context.allocator,
+) -> (
+	m: Model,
+	objective: Goal,
+	has_objective: bool,
+	err: Parse_Error,
+) {
+	m, objective, has_objective = opb_read(text, true, allocator) or_return
+	return m, objective, has_objective, nil
+}
+
+// parse_opb_model reads an OPB file; see parse_opb_model_string.
+parse_opb_model :: proc(
+	path: string,
+	allocator := context.allocator,
+) -> (
+	m: Model,
+	objective: Goal,
+	has_objective: bool,
+	err: Parse_Error,
+) {
+	data, read_error := os.read_entire_file(path, context.allocator)
+	if read_error != nil {
+		return {}, {}, false, .File_Read
+	}
+	defer delete(data)
+
+	return parse_opb_model_string(string(data), allocator)
+}
+
+// opb_read reads text for parse_opb_string and parse_opb_model_string. Without
+// objective_allowed, a min: line is .Objective_Not_Supported, unread.
+@(private)
+opb_read :: proc(
+	text: string,
+	objective_allowed: bool,
+	allocator: runtime.Allocator,
+) -> (
+	m: Model,
+	objective: Goal,
+	has_objective: bool,
+	err: Parse_Error,
+) {
+	m = Model {
 		formula = Formula {
 			clauses = make([dynamic]Clause, allocator),
 			linears = make([dynamic]Linear, allocator),
 		},
 	}
+	// On error, free what was read. This needs m and objective as they are, so
+	// the error paths set err and return bare, rather than return {}.
 	defer if err != nil {
-		formula_destroy(&m.formula)
+		model_destroy(&m)
+		delete(objective.lits, allocator)
+		delete(objective.weights, allocator)
 	}
 	lits := make([dynamic]Literal)
 	defer delete(lits)
@@ -59,18 +135,44 @@ parse_opb_string :: proc(
 		if line[0] == '*' {
 			continue
 		}
-		if strings.has_prefix(line, "min:") {
-			return {}, .Objective_Not_Supported
+		if !objective_allowed && strings.has_prefix(line, "min:") {
+			err = .Objective_Not_Supported // whatever follows: the line isn't read
+			return
 		}
 		if line[len(line) - 1] != ';' {
-			return {}, .Missing_Semicolon
+			err = .Missing_Semicolon
+			return
+		}
+		if strings.has_prefix(line, "min:") {
+			if has_objective {
+				err = .Duplicate_Objective
+				return
+			}
+			has_objective = true
+			words := strings.fields(line[len("min:"):len(line) - 1])
+			defer delete(words)
+			opb_terms(words, int(m.formula.num_vars), &lits, &weights) or_return
+			span: i128 // what goal_fits allows: the weights' range within SUM_LIMIT / 4
+			for w in weights {
+				span += abs(i128(w))
+			}
+			if span > i128(SUM_LIMIT / 4) {
+				err = .Weight_Too_Large
+				return
+			}
+			objective.lits = make([]Literal, len(lits), allocator)
+			objective.weights = make([]int, len(weights), allocator)
+			copy(objective.lits, lits[:])
+			copy(objective.weights, weights[:])
+			continue
 		}
 
 		// Split off the operator and right-hand side: the last two words.
 		words := strings.fields(line[:len(line) - 1])
 		defer delete(words)
 		if len(words) < 2 {
-			return {}, .Bad_Operator
+			err = .Bad_Operator
+			return
 		}
 		op: Linear_Op
 		switch words[len(words) - 2] {
@@ -79,34 +181,14 @@ parse_opb_string :: proc(
 		case "=":
 			op = .Eq
 		case:
-			return {}, .Bad_Operator
+			err = .Bad_Operator
+			return
 		}
 		k := parse_opb_number(words[len(words) - 1]) or_return
-
-		// The terms: [weight] literal, never two literals in a row.
-		clear(&lits)
-		clear(&weights)
-		after_literal := false
-		for i := 0; i < len(words) - 2; i += 1 {
-			w := 1
-			word := words[i]
-			if word[0] != 'x' && word[0] != '~' {
-				w = parse_opb_number(word) or_return
-				i += 1
-				if i == len(words) - 2 {
-					return {}, .Bad_Term
-				}
-				word = words[i]
-			} else if after_literal {
-				return {}, .Bad_Term // a product, like 3 x1 x2
-			}
-			l := parse_opb_literal(word, int(m.formula.num_vars)) or_return
-			append(&lits, l)
-			append(&weights, w)
-			after_literal = true
-		}
+		opb_terms(words[:len(words) - 2], int(m.formula.num_vars), &lits, &weights) or_return
 		if !sum_fits(weights[:], len(weights), k) {
-			return {}, .Weight_Too_Large
+			err = .Weight_Too_Large
+			return
 		}
 
 		// At least k, where every weight alone reaches k: a plain clause.
@@ -122,13 +204,47 @@ parse_opb_string :: proc(
 		found += 1
 	}
 	if !seen_header {
-		return {}, .Missing_Header
+		err = .Missing_Header
+		return
 	}
 	if found != num_constraints {
-		return {}, .Wrong_Constraint_Count
+		err = .Wrong_Constraint_Count
+		return
 	}
-	delete(m.rules)
-	return m.formula, nil
+	return
+}
+
+// opb_terms reads the terms of a constraint or objective into lits and
+// weights: each is [weight] literal, never two literals in a row.
+@(private)
+opb_terms :: proc(
+	words: []string,
+	num_vars: int,
+	lits: ^[dynamic]Literal,
+	weights: ^[dynamic]int,
+) -> Parse_Error {
+	clear(lits)
+	clear(weights)
+	after_literal := false
+	for i := 0; i < len(words); i += 1 {
+		w := 1
+		word := words[i]
+		if word[0] != 'x' && word[0] != '~' {
+			w = parse_opb_number(word) or_return
+			i += 1
+			if i == len(words) {
+				return .Bad_Term
+			}
+			word = words[i]
+		} else if after_literal {
+			return .Bad_Term // a product, like 3 x1 x2
+		}
+		l := parse_opb_literal(word, num_vars) or_return
+		append(lits, l)
+		append(weights, w)
+		after_literal = true
+	}
+	return nil
 }
 
 // parse_opb reads an OPB file; see parse_opb_string.

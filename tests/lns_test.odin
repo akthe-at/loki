@@ -1,0 +1,113 @@
+package tests
+
+import loki ".."
+import "core:testing"
+
+// independent_set builds the largest-independent-set problem on a random
+// graph with n nodes and about `edges` edges: node literals, and "not both
+// ends" for every edge. Maximizing the nodes taken is the shape of a roster
+// (pairwise conflicts, cover as much as you can), where the main search
+// stalls and LNS keeps improving.
+independent_set :: proc(m: ^loki.Model, n, edges: int) -> []loki.Literal {
+	x := make([]loki.Literal, n)
+	for &l in x {
+		l = loki.new_bool_var(m)
+	}
+	state: u64 = 12345
+	next :: proc(state: ^u64, below: int) -> int {
+		state^ = state^ * 6364136223846793005 + 1442695040888963407
+		return int((state^ >> 33) % u64(below))
+	}
+	for _ in 0 ..< edges {
+		a, b := next(&state, n), next(&state, n)
+		if a != b {
+			loki.add_clause(m, loki.lit_not(x[a]), loki.lit_not(x[b]))
+		}
+	}
+	return x
+}
+
+LNS_Run :: struct {
+	value, conflicts, tries, improvements: int,
+}
+
+lns_run :: proc(t: ^testing.T, no_lns: bool, seed: u64) -> LNS_Run {
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	x := independent_set(&m, 300, 900)
+	defer delete(x)
+	search := loki.Search {
+		max_deterministic_time = 0.5,
+		max_conflicts          = 60_000, // backstop
+		no_lns                 = no_lns,
+		seed                   = seed,
+	}
+	result, value, solution := loki.model_maximize(&m, {lits = x}, context.allocator, &search)
+	defer delete(solution)
+	testing.expect_value(t, result, loki.Result.Sat)
+	testing.expect(t, search.conflicts < 60_000)
+	taken := 0
+	for l in x {
+		taken += 1 if solution[loki.lit_var(l)] else 0
+	}
+	testing.expect_value(t, taken, value)
+	return {value, search.conflicts, search.lns_tries, search.lns_improvements}
+}
+
+// With the same budget, LNS finds a bigger set than the main search alone,
+// and no_lns turns it off. Both runs are deterministic (a work budget, not a
+// clock), so the comparison is the same every time.
+@(test)
+lns_beats_the_main_search_on_a_stall :: proc(t: ^testing.T) {
+	with := lns_run(t, false, 0)
+	without := lns_run(t, true, 0)
+	testing.expectf(
+		t,
+		with.value > without.value,
+		"with LNS %d, without %d",
+		with.value,
+		without.value,
+	)
+	testing.expect(t, with.tries > 0 && with.improvements > 0)
+	testing.expect_value(t, without.tries, 0)
+	testing.expect_value(t, without.improvements, 0)
+}
+
+// The same seed repeats the same search; another seed searches differently.
+@(test)
+lns_seed :: proc(t: ^testing.T) {
+	a := lns_run(t, false, 1)
+	b := lns_run(t, false, 1)
+	c := lns_run(t, false, 2)
+	testing.expectf(t, a == b, "same seed, two runs: %v and %v", a, b)
+	testing.expectf(t, a.conflicts != c.conflicts, "seeds 1 and 2 searched alike: %v", a)
+}
+
+// Rules stay in force during LNS tries, and a model with nothing to hold
+// still optimizes, without LNS.
+@(test)
+lns_keeps_rules :: proc(t: ^testing.T) {
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	x := independent_set(&m, 60, 150)
+	defer delete(x)
+	loki.begin_rule(&m, "at most 5")
+	loki.add_linear(&m, x, nil, .Le, 5)
+	loki.end_rule(&m)
+	search := loki.Search {
+		max_conflicts = 50_000, // backstop
+	}
+	result, value, solution := loki.model_maximize(&m, {lits = x}, context.allocator, &search)
+	defer delete(solution)
+	testing.expect_value(t, result, loki.Result.Sat)
+	testing.expect_value(t, value, 5)
+	testing.expect(t, search.optimal)
+
+	empty: loki.Model // only the goal's own variable: nothing for LNS to hold
+	defer loki.model_destroy(&empty)
+	r2, cost, s2 := loki.model_minimize(&empty, {}, context.allocator, &search)
+	defer delete(s2)
+	testing.expect_value(t, r2, loki.Result.Sat)
+	testing.expect_value(t, cost, 0)
+	testing.expect_value(t, search.lns_tries, 0)
+}

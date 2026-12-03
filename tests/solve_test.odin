@@ -33,7 +33,13 @@ solve_text :: proc(
 			solution[i] = v == .True
 		}
 		for c, ci in f.clauses {
-			testing.expectf(t, loki.clause_satisfied(c, solution), "Sat solution breaks clause %d", ci, loc = loc)
+			testing.expectf(
+				t,
+				loki.clause_satisfied(c, solution),
+				"Sat solution breaks clause %d",
+				ci,
+				loc = loc,
+			)
 		}
 	}
 	return result
@@ -165,7 +171,16 @@ custom_allocator_owns_everything :: proc(t: ^testing.T) {
 	loki.solver_destroy(&s)
 	loki.formula_destroy(&f)
 
-	testing.expect(t, track.total_allocation_count > 0, "nothing went through the custom allocator")
-	testing.expectf(t, len(track.allocation_map) == 0, "%d allocations leaked", len(track.allocation_map))
+	testing.expect(
+		t,
+		track.total_allocation_count > 0,
+		"nothing went through the custom allocator",
+	)
+	testing.expectf(
+		t,
+		len(track.allocation_map) == 0,
+		"%d allocations leaked",
+		len(track.allocation_map),
+	)
 	testing.expectf(t, len(track.bad_free_array) == 0, "%d bad frees", len(track.bad_free_array))
 }

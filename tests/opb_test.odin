@@ -2,6 +2,7 @@ package tests
 
 import loki ".."
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 
@@ -76,7 +77,12 @@ opb_rejects_bad_files :: proc(t: ^testing.T) {
 	for c in cases {
 		f, err := loki.parse_opb_string(c.text)
 		testing.expectf(t, err == c.want, "%q: got %v, want %v", c.text, err, c.want)
-		testing.expectf(t, len(f.clauses) == 0 && len(f.linears) == 0, "%q: formula not empty", c.text)
+		testing.expectf(
+			t,
+			len(f.clauses) == 0 && len(f.linears) == 0,
+			"%q: formula not empty",
+			c.text,
+		)
 		loki.formula_destroy(&f)
 	}
 }
@@ -192,7 +198,15 @@ opb_matches_brute_force :: proc(t: ^testing.T) {
 		s := loki.solver_make(&f)
 		defer loki.solver_destroy(&s)
 		got := loki.solve(&s)
-		if !testing.expectf(t, got == want, "case %d: got %v, want %v\n%s", case_i, got, want, text) {
+		if !testing.expectf(
+			t,
+			got == want,
+			"case %d: got %v, want %v\n%s",
+			case_i,
+			got,
+			want,
+			text,
+		) {
 			continue
 		}
 		if got == .Sat {
@@ -203,10 +217,172 @@ opb_matches_brute_force :: proc(t: ^testing.T) {
 					bits |= 1 << uint(i)
 				}
 			}
-			testing.expectf(t, holds(cons, bits), "case %d: the answer breaks a constraint\n%s", case_i, text)
+			testing.expectf(
+				t,
+				holds(cons, bits),
+				"case %d: the answer breaks a constraint\n%s",
+				case_i,
+				text,
+			)
 		} else {
 			unsat += 1
 		}
 	}
 	testing.expectf(t, sat > 50 && unsat > 50, "only %d Sat and %d Unsat", sat, unsat)
+}
+
+// An objective line: its terms (with ~x, a negative weight and a term with no
+// weight) become the goal, it isn't counted as a constraint, and minimizing
+// it finds the optimum.
+@(test)
+opb_reads_an_objective :: proc(t: ^testing.T) {
+	text := `* #variable= 3 #constraint= 1
+* x1 + x2 + x3 >= 2, costs 3, 2 and 4 each, and x2 false earns 1 back
+min: x3 +3 x1 -1 ~x2 +3 x3 ;
++1 x1 +1 x2 +1 x3 >= 2 ;
+`
+	m, objective, has_objective, err := loki.parse_opb_model_string(text)
+	defer loki.model_destroy(&m)
+	testing.expect(t, has_objective)
+	defer delete(objective.lits)
+	defer delete(objective.weights)
+	testing.expect_value(t, err, loki.Parse_Error.None)
+	testing.expect_value(t, len(m.formula.linears), 1)
+	want_lits := []loki.Literal {
+		loki.lit_from_dimacs(3),
+		loki.lit_from_dimacs(1),
+		loki.lit_from_dimacs(-2),
+		loki.lit_from_dimacs(3),
+	}
+	want_weights := []int{1, 3, -1, 3}
+	testing.expectf(t, slice.equal(objective.lits, want_lits), "lits %v", objective.lits)
+	testing.expectf(
+		t,
+		slice.equal(objective.weights, want_weights),
+		"weights %v",
+		objective.weights,
+	)
+
+	// x1 x2: 3 + 0 = 3; x2 x3: 0 + 4 = 4; x1 x3: 3 - 1 + 4 = 6
+	result, cost, solution := loki.model_minimize(&m, objective)
+	defer delete(solution)
+	testing.expect_value(t, result, loki.Result.Sat)
+	testing.expect_value(t, cost, 3)
+	testing.expect(t, solution[0] && solution[1] && !solution[2])
+}
+
+// No min: line: an empty objective, and has_objective false; an empty min:
+// line is an objective too, always 0. The objective can come after the
+// constraints.
+@(test)
+opb_objective_optional :: proc(t: ^testing.T) {
+	texts := []struct {
+		text: string,
+		has:  bool,
+	} {
+		{"* #variable= 2 #constraint= 1\n+1 x1 >= 1 ;\n", false},
+		{"* #variable= 2 #constraint= 1\nmin: ;\n+1 x1 >= 1 ;\n", true},
+		{"* #variable= 2 #constraint= 1\n+1 x1 >= 1 ;\nmin:;\n", true},
+	}
+	for c in texts {
+		text := c.text
+		m, objective, has_objective, err := loki.parse_opb_model_string(text)
+		testing.expectf(t, err == nil, "%q: %v", text, err)
+		testing.expectf(t, has_objective == c.has, "%q: has_objective %v", text, has_objective)
+		testing.expectf(
+			t,
+			len(objective.lits) == 0 && len(objective.weights) == 0,
+			"%q: objective not empty",
+			text,
+		)
+		testing.expectf(
+			t,
+			m.formula.num_vars == 2 && len(m.formula.clauses) == 1,
+			"%q: wrong model",
+			text,
+		)
+		loki.model_destroy(&m)
+	}
+	m, objective, _, err := loki.parse_opb_model_string(
+		"* #variable= 2 #constraint= 1\n+1 x1 >= 1 ;\nmin: +2 x2 ;\n",
+	)
+	defer loki.model_destroy(&m)
+	defer delete(objective.lits)
+	defer delete(objective.weights)
+	testing.expect_value(t, err, loki.Parse_Error.None)
+	testing.expect_value(t, len(objective.lits), 1)
+
+	// The weights may span SUM_LIMIT / 4, what model_minimize takes, and the
+	// optimum comes out.
+	big, goal, _, big_err := loki.parse_opb_model_string(
+		"* #variable= 2 #constraint= 0\nmin: +1152921504606846974 x1 -1 x2 ;\n",
+	)
+	defer loki.model_destroy(&big)
+	defer delete(goal.lits)
+	defer delete(goal.weights)
+	testing.expect_value(t, big_err, loki.Parse_Error.None)
+	result, cost, solution := loki.model_minimize(&big, goal)
+	defer delete(solution)
+	testing.expect_value(t, result, loki.Result.Sat)
+	testing.expect_value(t, cost, -1)
+}
+
+// Every objective error, and an empty model and objective after each.
+@(test)
+opb_rejects_bad_objectives :: proc(t: ^testing.T) {
+	H :: "* #variable= 3 #constraint= 1\n"
+	C :: "+1 x1 >= 1 ;\n"
+	cases := []struct {
+		text: string,
+		want: loki.Parse_Error,
+	} {
+		{H + "min: +1 x1\n" + C, .Missing_Semicolon},
+		{H + "min: +1 x1 ;\nmin: +1 x2 ;\n" + C, .Duplicate_Objective},
+		{H + "min: +1 x1 x2 ;\n" + C, .Bad_Term},
+		{H + "min: +1 ;\n" + C, .Bad_Term},
+		{H + "min: +1 x4 ;\n" + C, .Literal_Out_Of_Range},
+		{H + "min: +4611686018427387904 x1 ;\n" + C, .Weight_Too_Large},
+		{H + "min: +1152921504606846976 x1 ;\n" + C, .Weight_Too_Large}, // over SUM_LIMIT / 4
+		{H + "min: +576460752303423488 x1 -576460752303423488 x2 ;\n" + C, .Weight_Too_Large}, // together
+		{H + "min: ;\nmin: ;\n" + C, .Duplicate_Objective},
+		{H + "min: +1 x1 ;\n", .Wrong_Constraint_Count}, // min: doesn't count
+		{H + "min: +1 x1 ;\n" + C + "+1 x1 >= 2\n", .Missing_Semicolon}, // error after the objective
+	}
+	for c in cases {
+		m, objective, has_objective, err := loki.parse_opb_model_string(c.text)
+		testing.expect(t, !has_objective)
+		testing.expectf(t, err == c.want, "%q: got %v, want %v", c.text, err, c.want)
+		testing.expectf(
+			t,
+			m.formula.num_vars == 0 && len(m.formula.clauses) == 0,
+			"%q: model not empty",
+			c.text,
+		)
+		testing.expectf(
+			t,
+			objective.lits == nil && objective.weights == nil,
+			"%q: objective not empty",
+			c.text,
+		)
+	}
+}
+
+@(test)
+opb_model_missing_file :: proc(t: ^testing.T) {
+	m, objective, _, err := loki.parse_opb_model("tests/data/no-such-file.opb")
+	defer loki.model_destroy(&m)
+	testing.expect_value(t, err, loki.Parse_Error.File_Read)
+	testing.expect(t, objective.lits == nil)
+}
+
+// parse_opb_string refuses any min: line the same way, before reading it:
+// one with no ;, and one whose weights the optimizer couldn't take.
+@(test)
+opb_decision_parser_refuses_any_objective :: proc(t: ^testing.T) {
+	H :: "* #variable= 1 #constraint= 1\n"
+	for text in ([]string{H + "min: +1 x1\n+1 x1 >= 1 ;\n", H + "min: +4611686018427387903 x1 -4611686018427387903 x1 ;\n+1 x1 >= 1 ;\n", H + "min: ;\n+1 x1 >= 1 ;\n"}) {
+		f, err := loki.parse_opb_string(text)
+		testing.expectf(t, err == .Objective_Not_Supported, "%q: %v", text, err)
+		loki.formula_destroy(&f)
+	}
 }

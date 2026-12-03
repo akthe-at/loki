@@ -68,7 +68,7 @@ rules_bind_in_every_solve :: proc(t: ^testing.T) {
 	testing.expect_value(t, result, loki.Result.Sat)
 	testing.expect(t, loki.lit_is_true(x, solution), "model_solve: x is off")
 
-	r, cost, sol := loki.model_minimize(&m, {x})
+	r, cost, sol := loki.model_minimize(&m, {lits = {x}})
 	defer delete(sol)
 	testing.expect_value(t, r, loki.Result.Sat)
 	testing.expect_value(t, cost, 1)
@@ -81,7 +81,11 @@ rules_bind_in_every_solve :: proc(t: ^testing.T) {
 	testing.expect(t, loki.lit_is_true(x, solution2), "model_explain: x is off")
 	testing.expect(t, loki.formula_satisfied(m.formula, solution2))
 	for rule in m.rules {
-		testing.expect(t, loki.lit_is_true(rule.label, solution2), "a rule's label is false in the solution")
+		testing.expect(
+			t,
+			loki.lit_is_true(rule.label, solution2),
+			"a rule's label is false in the solution",
+		)
 	}
 }
 

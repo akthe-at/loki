@@ -63,7 +63,11 @@ arena_holds_the_formula :: proc(t: ^testing.T) {
 	want := [?][]Literal{f.clauses[0], f.clauses[2], f.clauses[3]} // the unit is skipped
 	cr := Cref(0)
 	for w in want {
-		testing.expect(t, slice.equal(clause_lits(&s, cr), w), "arena clause differs from the formula")
+		testing.expect(
+			t,
+			slice.equal(clause_lits(&s, cr), w),
+			"arena clause differs from the formula",
+		)
 		testing.expect(t, !clause_learned(&s, cr), "original clause marked learned")
 		cr += Cref(HEADER_WORDS + len(w))
 	}
@@ -113,10 +117,19 @@ arena_compact_moves_clauses :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(clause_lits(&s, 0), f.clauses[0]), "A stays at 0")
 	testing.expect(t, slice.equal(clause_lits(&s, 4), f.clauses[2]), "C moves to 4")
 	testing.expect(t, slice.equal(clause_lits(&s, 8), d[:]), "D moves to 8")
-	testing.expect(t, clause_learned(&s, 8) && !clause_learned(&s, 4), "learned flags move with the clauses")
+	testing.expect(
+		t,
+		clause_learned(&s, 8) && !clause_learned(&s, 4),
+		"learned flags move with the clauses",
+	)
 	testing.expect_value(t, clause_lbd(&s, 8), 2)
 	for cr in ([]Cref{0, 4, 8}) {
-		testing.expectf(t, s.arena[cr] & (RELOCATED_BIT | DELETED_BIT) == 0, "clause %d copied with a stale flag", cr)
+		testing.expectf(
+			t,
+			s.arena[cr] & (RELOCATED_BIT | DELETED_BIT) == 0,
+			"clause %d copied with a stale flag",
+			cr,
+		)
 	}
 
 	// every Cref the solver holds followed its clause
@@ -127,9 +140,20 @@ arena_compact_moves_clauses :: proc(t: ^testing.T) {
 	for ws, lit in s.watches {
 		for w in ws {
 			n_watches += 1
-			testing.expectf(t, w.cref == 0 || w.cref == 4 || w.cref == 8, "watch on clause %d, not a clause start", w.cref)
+			testing.expectf(
+				t,
+				w.cref == 0 || w.cref == 4 || w.cref == 8,
+				"watch on clause %d, not a clause start",
+				w.cref,
+			)
 			c := clause_lits(&s, w.cref)
-			testing.expectf(t, c[0] == Literal(lit) || c[1] == Literal(lit), "watches[%d] holds clause %d, which doesn't watch it", lit, w.cref)
+			testing.expectf(
+				t,
+				c[0] == Literal(lit) || c[1] == Literal(lit),
+				"watches[%d] holds clause %d, which doesn't watch it",
+				lit,
+				w.cref,
+			)
 		}
 	}
 	testing.expect_value(t, n_watches, 6) // two per clause

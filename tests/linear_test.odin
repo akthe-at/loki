@@ -20,12 +20,19 @@ expect_linear :: proc(
 	}
 	c := m.formula.linears[0]
 	testing.expectf(t, slice.equal(c.lits, lits), "lits %v, want %v", c.lits, lits, loc = loc)
-	testing.expectf(t, slice.equal(c.weights, weights), "weights %v, want %v", c.weights, weights, loc = loc)
+	testing.expectf(
+		t,
+		slice.equal(c.weights, weights),
+		"weights %v, want %v",
+		c.weights,
+		weights,
+		loc = loc,
+	)
 	testing.expect_value(t, c.k, k, loc)
 }
 
 @(test)
-linear_normalizes_the_lesson_example :: proc(t: ^testing.T) {
+linear_normalizes_the_example :: proc(t: ^testing.T) {
 	m: loki.Model
 	defer loki.model_destroy(&m)
 	a := loki.new_bool_var(&m)
@@ -259,7 +266,12 @@ linear_normalizing_keeps_the_meaning :: proc(t: ^testing.T) {
 					testing.expectf(t, stored.weights[i - 1] >= w, "round %d: not sorted", round)
 				}
 				for l in stored.lits[:i] {
-					testing.expectf(t, loki.lit_var(l) != loki.lit_var(stored.lits[i]), "round %d: variable twice", round)
+					testing.expectf(
+						t,
+						loki.lit_var(l) != loki.lit_var(stored.lits[i]),
+						"round %d: variable twice",
+						round,
+					)
 				}
 			}
 		}
@@ -272,7 +284,15 @@ linear_normalizing_keeps_the_meaning :: proc(t: ^testing.T) {
 			}
 			want := case_holds(c, assignment)
 			got := loki.formula_satisfied(m.formula, assignment)
-			if !testing.expectf(t, got == want, "round %d, mask %b: stored form says %v, original %v", round, mask, got, want) {
+			if !testing.expectf(
+				t,
+				got == want,
+				"round %d, mask %b: stored form says %v, original %v",
+				round,
+				mask,
+				got,
+				want,
+			) {
 				return
 			}
 		}

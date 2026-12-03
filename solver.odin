@@ -17,9 +17,11 @@ NO_REASON :: Cref(max(u32))
 @(private)
 Cref :: distinct u32
 
-// LINEAR_BIT marks a reason or conflict that is a linear constraint, not a
-// clause: the other bits are its index in formula.linears. clause_alloc keeps
-// the arena below 1 << 31, so a clause's Cref never has this bit.
+// LINEAR_BIT marks a reason or conflict that isn't a clause: a linear
+// constraint, whose index in formula.linears is the other bits, or, with
+// INT_BIT too, an integer linear constraint (see int_solver.odin, which also
+// has CHAIN_REASON and PAIR_CONFLICT). clause_alloc keeps the arena below
+// 1 << 31, so a clause's Cref never has this bit.
 @(private)
 LINEAR_BIT :: Cref(1) << 31
 
@@ -114,72 +116,153 @@ Victim_Candidate :: struct {
 // Solver holds the state of one CDCL search over a Formula.
 //
 // Settings (set after solver_make, before solve): phase_saving,
-// restart_schedule, restart_unit, reduce_first, reduce_inc, and minimize.
-// Limits (also settings, each 0 or nil for none): max_conflicts and time_limit
-// count from the start of each solve call, and stop is a flag another thread
-// can set to end the search. A solve that hits a limit returns .Unknown, and
+// restart_schedule, restart_unit, reduce_first, reduce_inc, minimize, and
+// linearization_level (0 turns the LP relaxation off).
+// Limits (also settings, each 0 or nil for none): max_conflicts,
+// max_deterministic_time and time_limit count from the start of each solve
+// call, and stop is a flag another thread can set to end the search. Only
+// time_limit and stop depend on the clock: the same solve with the other
+// limits does the same search every time. A solve that hits a limit returns .Unknown, and
 // the solver can be used again.
 // Statistics (read after solve): conflicts, decisions, restarts, clauses_deleted,
 // reductions, max_literals, and tot_literals; len(learnts) is the number of
 // live learned clauses, and learned_lbd_stats summarizes them.
 // prop_time, pick_time and analyze_time are filled in only in LOKI_PROFILE builds.
-// On .Sat, values hold the assignment.
+// On .Sat, values hold the assignment: the formula's num_vars variables first,
+// then any bound literals the solver made for itself (see int_solver.odin).
 // On .Unsat from solve_with_assumptions, failed_assumptions holds the assumptions to blame.
 // All other fields are internal.
 Solver :: struct {
 	// Internal
-	formula:            ^Formula,
-	allocator:          runtime.Allocator, // for the solver's own state
-	values:             []LBool,
-	analyze_stack:      [dynamic]Literal,
-	arena:              [dynamic]u32,
-	seen_to_clear:      [dynamic]Literal,
-	trail:              [dynamic]Literal,
-	level_starts:       [dynamic]int,
-	watches:            [][dynamic]Watch,
-	learnts:            [dynamic]Cref,
-	learnt_buffer:      [dynamic]Literal,
-	wasted:             int,
-	qhead:              int,
-	levels:             []int,
-	reasons:            []Cref,
-	seen:               []bool,
-	lbd_levels:         []bool,
-	polarity:           []bool,
-	activity:           []f64,
-	order:              Var_Heap, // unassigned variables by activity; see heap.odin
-	proven_unsat:       bool, // Unsat without assumptions: every later solve is Unsat too
-	assumptions:        []Literal, // current solve's assumptions
-	slack:              []int, // per linear: k minus the weights of its true terms before qhead
-	lin_watches:        [][dynamic]Lin_Watch, // by literal: the linear terms on it
-	trail_pos:          []int, // by variable: where it sits on the trail
-	explain_buffer:     [dynamic]Literal, // the last linear explanation
-	has_linears:        bool,
-	var_inc:            f64,
+	formula:                ^Formula,
+	allocator:              runtime.Allocator, // for the solver's own state
+	values:                 [dynamic]LBool,
+	analyze_stack:          [dynamic]Literal,
+	arena:                  [dynamic]u32,
+	seen_to_clear:          [dynamic]Literal,
+	trail:                  [dynamic]Literal,
+	level_starts:           [dynamic]int,
+	watches:                [dynamic][dynamic]Watch,
+	learnts:                [dynamic]Cref,
+	learnt_buffer:          [dynamic]Literal,
+	wasted:                 int,
+	qhead:                  int,
+	levels:                 [dynamic]int,
+	reasons:                [dynamic]Cref,
+	seen:                   [dynamic]bool,
+	lbd_levels:             [dynamic]bool,
+	polarity:               [dynamic]bool,
+	activity:               [dynamic]f64,
+	order:                  Var_Heap, // unassigned variables by activity; see heap.odin
+	proven_unsat:           bool, // Unsat without assumptions: every later solve is Unsat too
+	assumptions:            []Literal, // current solve's assumptions
+	slack:                  []int, // per linear: k minus the weights of its true terms before qhead
+	lin_watches:            [dynamic][dynamic]Lin_Watch, // by literal: the linear terms on it
+	trail_pos:              [dynamic]int, // by variable: where it sits on the trail
+	explain_buffer:         [dynamic]Literal, // the last linear explanation
+	has_linears:            bool,
+	// Integers (see int_solver.odin)
+	has_ints:               bool,
+	int_lb:                 []int, // by Int_Var: bounds, counting the trail before qhead
+	int_ub:                 []int,
+	int_lb_entry:           []i32, // by Int_Var: its latest int_trail entry per side, or -1
+	int_ub_entry:           []i32,
+	int_phase:              []Maybe(int), // by Int_Var: the value to try first (see solver_set_int_phase)
+	int_trail:              [dynamic]Int_Entry,
+	int_enc:                [][dynamic]Value_Lit, // by Int_Var: its bound literals, by value
+	int_var_watches:        [][dynamic]Int_Watch, // by Int_Var: the constraints it's a term of
+	int_lit_watches:        [dynamic][dynamic]Int_Watch, // by literal: Boolean terms and enforcement
+	int_minact:             []int, // by integer linear: smallest sum the bounds allow
+	int_max_range:          []int, // by integer linear: largest abs(coef) * (hi - lo) of a term
+	int_woken:              [dynamic]u32,
+	bound_of:               [dynamic]Bound_Ref, // by variable: the bound literal it is, if any
+	chain_from:             [dynamic]Literal, // by variable: the neighbour behind a CHAIN_REASON
+	pair_conflict:          [2]Literal,
+	chain_buffer:           [2]Literal,
+	// The LP relaxation (see lp_solver.odin)
+	has_lp:                 bool,
+	lp_ready:               bool, // lp_init has run
+	lp_objective:           i32, // the integer variable the LP minimizes, or -1
+	lp_has_solution:        bool, // the last LP solve ended at an optimum: lp.x guides decisions
+	lp:                     LP,
+	lp_cols:                [dynamic]LP_Col,
+	lp_col_of_var:          []i32, // by variable: its column, or -1
+	lp_col_of_int:          []i32, // by Int_Var: its column, or -1
+	lp_rows:                [dynamic]LP_Row,
+	lp_waiting:             [dynamic]LP_Row, // rows not in the LP until its solution breaks them
+	lp_violated:            [dynamic]LP_Violated, // scratch for lp_add_violated
+	lp_row_cols:            [dynamic]int,
+	lp_row_coefs:           [dynamic]int,
+	lp_pool:                [dynamic]Int_Linear, // constraints the LP derived, reasons for now
+	lp_pool_level:          [dynamic]int, // by pool entry: the level it was made at
+	lp_conflict:            [dynamic]Literal,
+	lp_acc:                 []i128, // scratch, by column
+	lp_marked:              []bool, // scratch, by column: in lp_touched (see lp_combine)
+	lp_touched:             [dynamic]int,
+	var_inc:                f64,
 	// Result of the last solve
-	failed_assumptions: [dynamic]Literal,
+	failed_assumptions:     [dynamic]Literal,
 	//Statistics
-	conflicts:          int,
-	decisions:          int,
-	restarts:           int,
-	clauses_deleted:    int,
-	reductions:         int,
-	max_literals:       int,
-	tot_literals:       int,
-	prop_time:          time.Duration,
-	pick_time:          time.Duration,
-	analyze_time:       time.Duration,
+	conflicts:              int,
+	decisions:              int,
+	restarts:               int,
+	clauses_deleted:        int,
+	reductions:             int,
+	max_literals:           int,
+	tot_literals:           int,
+	prop_time:              time.Duration,
+	pick_time:              time.Duration,
+	analyze_time:           time.Duration,
+	lp_calls:               int, // LP solves
+	lp_cut_round_done:      bool, // root separation has already run
+	lp_rows_added:          int, // waiting rows moved into the LP
+	lp_root_loaded:         bool, // .Full root policies: the waiting rows are in
+	lp_root_spent:          int, // .Full root policies: LP work spent at level 0
+	lp_root_allowance:      int, // .Full root policies: the LP work level 0 may take (see lp_root_allowance)
+	lp_root_end:            int, // the LP work this level-0 call stops at, or 0
+	lp_time:                time.Duration, // spent in the LP since the solver was made (wall clock; only reported)
+	lp_prunes:              int, // LP solves that found a conflict or tightened a bound
+	search_work:            int, // work counted for deterministic_time (see SEARCH_WORK_SECONDS)
 	// Settings
-	phase_saving:       bool,
-	restart_schedule:   Restart_Schedule,
-	restart_unit:       int,
-	reduce_first:       int,
-	reduce_inc:         int,
-	minimize:           Minimize_Mode,
+	phase_saving:           bool,
+	restart_schedule:       Restart_Schedule,
+	restart_unit:           int,
+	reduce_first:           int,
+	reduce_inc:             int,
+	minimize:               Minimize_Mode,
+	linearization_level:    int, // 0: no LP; 1 (default): an LP over every sum when there are integer constraints (an objective is one); 2: also when every sum is Boolean
+	lp_phase:               bool, // try each Boolean first at the value the LP's last optimum gives it (see lp_decision); off by default
+	lp_root:                LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy); .Capped by default
 	// Limits
-	max_conflicts:      int, // per solve call; 0 for no limit
-	time_limit:         time.Duration, // per solve call; 0 for no limit
-	stop:               ^bool, // set to true (from any thread) to stop; read atomically
+	max_conflicts:          int, // per solve call; 0 for no limit
+	max_deterministic_time: f64, // per solve call, in deterministic_time's units; 0 for no limit
+	time_limit:             time.Duration, // per solve call; 0 for no limit
+	stop:                   ^bool, // set to true (from any thread) to stop; read atomically
+	// The current solve's limits, for propagate (see limit_reached)
+	limits_armed:           bool,
+	work_end:               f64, // deterministic time to stop at; 0 for none
+	deadline:               time.Tick, // zero for none
+}
+
+// PROPAGATE_CHECK is how much search work propagate does between looks at
+// the limits (about 7 µs of deterministic time). It looks between literals,
+// as CP-SAT does between propagation steps, so one literal's watch list can
+// run past a limit.
+@(private)
+PROPAGATE_CHECK :: 1024
+
+// limit_reached reports whether the current solve has used its deterministic
+// time or its time, or was asked to stop. (Conflicts can't run out inside
+// propagate.)
+@(private)
+limit_reached :: proc(s: ^Solver) -> bool {
+	if s.work_end > 0 && deterministic_time(s) >= s.work_end {
+		return true
+	}
+	if s.deadline != {} && time.tick_diff(s.deadline, time.tick_now()) >= 0 {
+		return true
+	}
+	return s.stop != nil && intrinsics.atomic_load(s.stop)
 }
 
 // solver_make creates a solver for f. The solver keeps a pointer to f, so f
@@ -188,36 +271,48 @@ Solver :: struct {
 // and every learned clause, uses allocator. solve never changes f.
 solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 	s := Solver {
-		formula            = f,
-		allocator          = allocator,
-		var_inc            = 1.0,
-		reduce_first       = 2000,
-		reduce_inc         = 300,
-		restart_schedule   = .Luby if len(f.linears) > 0 else .Geometric,
-		minimize           = .Recursive,
-		restart_unit       = 100,
-		phase_saving       = true,
-		watches            = make([][dynamic]Watch, 2 * f.num_vars, allocator),
-		values             = make([]LBool, f.num_vars, allocator),
-		seen               = make([]bool, f.num_vars, allocator),
-		lbd_levels         = make([]bool, f.num_vars + 1, allocator),
-		levels             = make([]int, f.num_vars, allocator),
-		reasons            = make([]Cref, f.num_vars, allocator),
-		activity           = make([]f64, f.num_vars, allocator),
-		polarity           = make([]bool, f.num_vars, allocator),
-		arena              = make([dynamic]u32, allocator),
-		analyze_stack      = make([dynamic]Literal, allocator),
-		seen_to_clear      = make([dynamic]Literal, allocator),
-		trail              = make([dynamic]Literal, allocator),
-		level_starts       = make([dynamic]int, allocator),
-		learnts            = make([dynamic]Cref, allocator),
-		learnt_buffer      = make([dynamic]Literal, allocator),
-		failed_assumptions = make([dynamic]Literal, allocator),
-		slack              = make([]int, len(f.linears), allocator),
-		lin_watches        = make([][dynamic]Lin_Watch, 2 * f.num_vars, allocator),
-		trail_pos          = make([]int, f.num_vars, allocator),
-		explain_buffer     = make([dynamic]Literal, allocator),
-		has_linears        = len(f.linears) > 0,
+		formula             = f,
+		allocator           = allocator,
+		var_inc             = 1.0,
+		reduce_first        = 2000,
+		reduce_inc          = 300,
+		restart_schedule    = .Luby if len(f.linears) > 0 else .Geometric,
+		minimize            = .Recursive,
+		restart_unit        = 100,
+		linearization_level = 1,
+		lp_objective        = -1,
+		phase_saving        = true,
+		watches             = make([dynamic][dynamic]Watch, 2 * f.num_vars, allocator),
+		values              = make([dynamic]LBool, f.num_vars, allocator),
+		seen                = make([dynamic]bool, f.num_vars, allocator),
+		lbd_levels          = make([dynamic]bool, f.num_vars + 1, allocator),
+		levels              = make([dynamic]int, f.num_vars, allocator),
+		reasons             = make([dynamic]Cref, f.num_vars, allocator),
+		activity            = make([dynamic]f64, f.num_vars, allocator),
+		polarity            = make([dynamic]bool, f.num_vars, allocator),
+		arena               = make([dynamic]u32, allocator),
+		analyze_stack       = make([dynamic]Literal, allocator),
+		seen_to_clear       = make([dynamic]Literal, allocator),
+		trail               = make([dynamic]Literal, allocator),
+		level_starts        = make([dynamic]int, allocator),
+		learnts             = make([dynamic]Cref, allocator),
+		learnt_buffer       = make([dynamic]Literal, allocator),
+		failed_assumptions  = make([dynamic]Literal, allocator),
+		slack               = make([]int, len(f.linears), allocator),
+		lin_watches         = make([dynamic][dynamic]Lin_Watch, 2 * f.num_vars, allocator),
+		trail_pos           = make([dynamic]int, f.num_vars, allocator),
+		explain_buffer      = make([dynamic]Literal, allocator),
+		has_linears         = len(f.linears) > 0,
+		has_ints            = len(f.int_domains) > 0,
+		int_lit_watches     = make([dynamic][dynamic]Int_Watch, 2 * f.num_vars, allocator),
+		bound_of            = make([dynamic]Bound_Ref, f.num_vars, allocator),
+		chain_from          = make([dynamic]Literal, f.num_vars, allocator),
+	}
+	for &w in s.int_lit_watches {
+		w = make([dynamic]Int_Watch, allocator)
+	}
+	for &b in s.bound_of {
+		b.x = -1
 	}
 	for &w in s.watches {
 		w = make([dynamic]Watch, allocator)
@@ -275,7 +370,12 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 	// Every variable starts unassigned, so every variable starts in the heap.
 	heap_init(&s.order, f.num_vars, allocator)
 	for v in 0 ..< f.num_vars {
-		heap_insert(&s.order, s.activity, Var(v))
+		heap_insert(&s.order, s.activity[:], Var(v))
+	}
+
+	// After the heap: checking a constraint can make bound literals.
+	if !int_init(&s) {
+		s.proven_unsat = true
 	}
 	return s
 }
@@ -284,20 +384,20 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 solver_destroy :: proc(s: ^Solver) {
 	// Slices don't remember their allocator, so they're freed with s.allocator.
 	// Dynamic arrays do, so a plain delete is enough.
-	delete(s.values, s.allocator)
+	delete(s.values)
 	delete(s.trail)
 	delete(s.level_starts)
 	// delete the inner before the outer
 	for v in s.watches {
 		delete(v)
 	}
-	delete(s.watches, s.allocator)
-	delete(s.reasons, s.allocator)
-	delete(s.levels, s.allocator)
-	delete(s.lbd_levels, s.allocator)
-	delete(s.seen, s.allocator)
-	delete(s.activity, s.allocator)
-	delete(s.polarity, s.allocator)
+	delete(s.watches)
+	delete(s.reasons)
+	delete(s.levels)
+	delete(s.lbd_levels)
+	delete(s.seen)
+	delete(s.activity)
+	delete(s.polarity)
 	delete(s.learnts)
 	delete(s.learnt_buffer)
 	delete(s.failed_assumptions)
@@ -308,9 +408,17 @@ solver_destroy :: proc(s: ^Solver) {
 	for w in s.lin_watches {
 		delete(w)
 	}
-	delete(s.lin_watches, s.allocator)
-	delete(s.trail_pos, s.allocator)
+	delete(s.lin_watches)
+	delete(s.trail_pos)
 	delete(s.explain_buffer)
+	for w in s.int_lit_watches {
+		delete(w)
+	}
+	delete(s.int_lit_watches)
+	delete(s.bound_of)
+	delete(s.chain_from)
+	int_destroy(s)
+	lp_destroy_state(s)
 	heap_destroy(&s.order)
 }
 
@@ -410,15 +518,25 @@ assign :: proc(s: ^Solver, l: Literal, reason: Cref) {
 // conflicting clause, or NO_REASON if none was found.
 @(private)
 propagate :: proc(s: ^Solver) -> Cref {
+	next_check := s.search_work + PROPAGATE_CHECK
 	for s.qhead < len(s.trail) {
+		// By work, not by literals: one literal can have a long watch list.
+		if s.search_work >= next_check {
+			next_check = s.search_work + PROPAGATE_CHECK
+			if s.limits_armed && limit_reached(s) {
+				return NO_REASON // with qhead short of the trail's end
+			}
+		}
 		p := s.trail[s.qhead]
 		s.qhead += 1
 		false_lit := lit_not(p)
+		s.search_work += 1 + len(s.watches[false_lit])
 
 		// Linear constraints first. Take p's weight off every constraint
 		// before checking any: once qhead has passed p, backtrack gives all of
 		// p's weights back, even if we return a conflict halfway through.
 		if s.has_linears {
+			s.search_work += 2 * len(s.lin_watches[p])
 			for lw in s.lin_watches[p] {
 				s.slack[lw.con] -= lw.weight
 			}
@@ -426,6 +544,11 @@ propagate :: proc(s: ^Solver) -> Cref {
 				if confl := linear_check(s, lw.con); confl != NO_REASON {
 					return confl
 				}
+			}
+		}
+		if s.has_ints {
+			if confl := int_propagate(s, p); confl != NO_REASON {
+				return confl
 			}
 		}
 
@@ -470,7 +593,8 @@ propagate :: proc(s: ^Solver) -> Cref {
 			}
 			// Case 2: Look for replacement watch in c[2], c[3], ...
 			found := false
-			for k in 2 ..< len(c) {
+			k := 2
+			for k < len(c) {
 				if lit_value(s, c[k]) != .False {
 					c[1], c[k] = c[k], c[1] // literal goes to watch pos 1
 					append(&s.watches[c[1]], Watch{cref = cr, blocker = c[0], binary = false}) // register clause under new watch
@@ -478,7 +602,9 @@ propagate :: proc(s: ^Solver) -> Cref {
 					found = true
 					break
 				}
+				k += 1
 			}
+			s.search_work += k
 			if found {
 				continue
 			}
@@ -519,12 +645,19 @@ backtrack :: proc(s: ^Solver, level: int) {
 		return
 	}
 	target_trail_length := s.level_starts[level]
+	s.search_work += len(s.trail) - target_trail_length
 	for len(s.trail) > target_trail_length {
 		l := pop(&s.trail)
 		// Only entries propagate has passed (before qhead) had their weights taken.
 		if s.has_linears && len(s.trail) < s.qhead {
+			s.search_work += len(s.lin_watches[l])
 			for lw in s.lin_watches[l] {
 				s.slack[lw.con] += lw.weight
+			}
+		}
+		if s.has_ints && len(s.trail) < s.qhead {
+			for w in s.int_lit_watches[l] {
+				s.int_minact[w.con] -= w.coef
 			}
 		}
 		if s.phase_saving {
@@ -532,7 +665,13 @@ backtrack :: proc(s: ^Solver, level: int) {
 		}
 		s.values[lit_var(l)] = .Undef
 		// Keep the invariant: every unassigned variable is in the heap.
-		heap_insert(&s.order, s.activity, lit_var(l))
+		heap_insert(&s.order, s.activity[:], lit_var(l))
+	}
+	if s.has_ints {
+		int_backtrack(s, target_trail_length)
+	}
+	if s.has_lp {
+		lp_backtrack(s, level)
 	}
 	resize(&s.level_starts, level)
 	s.qhead = target_trail_length
@@ -544,7 +683,7 @@ backtrack :: proc(s: ^Solver, level: int) {
 @(private)
 pick_unassigned :: proc(s: ^Solver) -> (Var, bool) {
 	for len(s.order.heap) > 0 {
-		v := heap_pop_max(&s.order, s.activity)
+		v := heap_pop_max(&s.order, s.activity[:])
 		if s.values[v] == .Undef {
 			return v, true
 		}
@@ -560,11 +699,80 @@ solve :: proc(s: ^Solver) -> Result {
 	return solve_with_assumptions(s, nil)
 }
 
+// lp_decision is the literal to decide for v: its saved phase, or with
+// lp_phase, the side of 1/2 the LP's last optimum puts it on, when v has an
+// LP column and the last LP solve reached an optimum (CP-SAT's LP-guided
+// search; integers always take the LP's value, see int_pick_unfixed). At
+// 1/2, or without an LP value, the saved phase decides.
+@(private)
+lp_decision :: proc(s: ^Solver, v: Var) -> Literal {
+	positive := s.polarity[v]
+	if (s.lp_phase || s.lp_root == .Full_Guided) &&
+	   s.has_lp &&
+	   s.lp_has_solution &&
+	   int(v) < len(s.lp_col_of_var) {
+		if col := s.lp_col_of_var[v]; col >= 0 {
+			x := s.lp.x[col]
+			if x > 0.5 + LP_TOL {
+				positive = true
+			} else if x < 0.5 - LP_TOL {
+				positive = false
+			}
+		}
+	}
+	return lit_pos(v) if positive else lit_not(lit_pos(v))
+}
+
+// solver_set_phase makes l the value the solver tries first for its variable,
+// until phase saving replaces it (CP-SAT's hint for one variable). It first
+// returns the solver to level 0, so read any solution before calling it:
+// backtracking saves each value it undoes as a phase, and would undo this.
+solver_set_phase :: proc(s: ^Solver, l: Literal) {
+	backtrack(s, 0)
+	s.polarity[lit_var(l)] = !lit_is_neg(l)
+}
+
+// solver_set_int_phase makes value the value the solver aims at first for x,
+// while x's bounds still allow it. It stays until it's set again; nil clears
+// it. x's bound literals [x >= v] get phases to match (true when v <= value),
+// the ones made later too, or deciding one of them first would move x off
+// value. Like solver_set_phase, it returns the solver to level 0 first.
+solver_set_int_phase :: proc(s: ^Solver, x: Int_Var, value: Maybe(int)) {
+	backtrack(s, 0)
+	s.int_phase[x] = value
+	if phase, ok := value.?; ok {
+		for vl in s.int_enc[x] {
+			s.polarity[lit_var(vl.lit)] = vl.value <= phase
+		}
+	}
+}
+
+// SEARCH_WORK_SECONDS and LP_WORK_SECONDS turn counted work into
+// deterministic time: about how long one unit of search_work (a watch entry
+// or clause literal visited, a term checked, a reason literal read, a literal
+// or sum term undone on backtracking, eight terms scanned for an explanation)
+// and one of lp.work (a multiply-add in a dense loop; see LP_SPARSE_WORK for
+// the rest) take. Measured on CNF, OPB and integer models; a unit of search
+// work took 3 to 15 ns. The LP's was measured against it, so that a unit of
+// deterministic time costs the LP about what it costs the search: a dense
+// multiply-add took about 0.12 ns where a unit of search work took about 5.
+SEARCH_WORK_SECONDS :: 7e-9
+LP_WORK_SECONDS :: 1.7e-10
+
+// deterministic_time is the work s has done since it was made, in roughly
+// seconds (CP-SAT's deterministic time). Unlike the clock, it is the same on
+// every run and every machine, so budgets measured in it don't change the
+// search from one run to the next.
+deterministic_time :: proc(s: ^Solver) -> f64 {
+	return f64(s.search_work) * SEARCH_WORK_SECONDS + f64(s.lp.work) * LP_WORK_SECONDS
+}
+
 // solve_with_assumptions is solve, with each literal of assumptions made true
 // for this call only. On .Unsat, s.failed_assumptions holds a subset of the
 // assumptions that is already Unsat with the formula; if it is empty, the
 // formula is Unsat on its own, and every later solve returns .Unsat.
 solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
+	start := time.tick_now() // the time limit counts the LP's setup too
 	clear(&s.failed_assumptions)
 	if s.proven_unsat {
 		return .Unsat
@@ -573,17 +781,34 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 	backtrack(s, 0)
 	s.assumptions = assumptions
 	defer s.assumptions = nil
+	start_conflicts := s.conflicts
+	start_dtime := deterministic_time(s)
+
+	// propagate and the simplex check these too, every PROPAGATE_CHECK units
+	// of work or every pivot: one pass can run long (integer bounds that
+	// tighten each other a step at a time).
+	s.limits_armed = true
+	defer s.limits_armed = false
+	s.work_end = start_dtime + s.max_deterministic_time if s.max_deterministic_time > 0 else 0
+	s.deadline = time.tick_add(start, s.time_limit) if s.time_limit > 0 else {}
+	if limit_reached(s) {
+		return .Unknown // stopped before it began: don't build the LP
+	}
+	if !s.lp_ready {
+		lp_init(s) // here, not in solver_make: linearization_level is a setting
+		s.lp_ready = true
+	}
 
 	restart_limit := s.restart_unit
 	interval := s.reduce_first
 	next_reduce := s.conflicts + s.reduce_first
 	conflicts_since_restart := 0
-	start := time.tick_now()
-	start_conflicts := s.conflicts
 
 	for {
 		// Limits: checked once per propagate, so between any two conflicts.
 		if s.max_conflicts > 0 && s.conflicts - start_conflicts >= s.max_conflicts ||
+		   s.max_deterministic_time > 0 &&
+			   deterministic_time(s) - start_dtime >= s.max_deterministic_time ||
 		   s.time_limit > 0 && time.tick_since(start) >= s.time_limit ||
 		   s.stop != nil && intrinsics.atomic_load(s.stop) {
 			backtrack(s, 0)
@@ -593,6 +818,24 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 		when LOKI_PROFILE {t0 := time.tick_now()}
 		confl := propagate(s)
 		when LOKI_PROFILE {s.prop_time += time.tick_since(t0)}
+		if confl == NO_REASON && s.qhead < len(s.trail) {
+			continue // propagate stopped at a limit: the check above ends the search
+		}
+
+		// At a fixpoint, the LP gets a look before the next decision. What it
+		// assigns needs propagating, so go round again.
+		// Not while assumptions are still being placed, one level each: an
+		// LNS try holds thousands, and the LP would run at every one.
+		// Nor once propagation has used up the limits: the LP is optional work.
+		if confl == NO_REASON &&
+		   s.has_lp &&
+		   decision_level(s) >= len(s.assumptions) &&
+		   !limit_reached(s) {
+			confl = lp_propagate(s)
+			if confl == NO_REASON && s.qhead < len(s.trail) {
+				continue
+			}
+		}
 
 		switch confl {
 		case NO_REASON:
@@ -635,20 +878,24 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 				when LOKI_PROFILE {t1 := time.tick_now()}
 				v, ok := pick_unassigned(s)
 				when LOKI_PROFILE {s.pick_time += time.tick_since(t1)}
-				if !ok {
-					return .Sat
+				if ok {
+					decision = lp_decision(s, v)
+				} else {
+					// Every Boolean is set: fix the integers still open.
+					decision, ok = int_pick_unfixed(s)
+					if !ok {
+						return .Sat
+					}
 				}
 				s.decisions += 1
-				if s.polarity[v] {
-					decision = lit_pos(v)
-				} else {
-					decision = lit_not(lit_pos(v))
-				}
 			}
 			new_decision_level(s)
 			assign(s, decision, NO_REASON)
 
 		case:
+			if confl == LP_CONFLICT {
+				lp_conflict_backjump(s)
+			}
 			if decision_level(s) == 0 {
 				s.proven_unsat = true
 				return .Unsat
@@ -713,6 +960,7 @@ analyze :: proc(s: ^Solver, confl: Cref) -> (clause: []Literal, backjump_level: 
 	// first the conflict clause, then the reason clauses.
 	for {
 		c := reason_lits(s, lit_var(p)) if p_set else conflict_lits(s, confl)
+		s.search_work += len(c)
 		// skip c[0] once resolving reasons: it is p itself, the literal this
 		// clause propagated. the conflict clause asserts nothing, so the
 		// first pass scans every literal.
@@ -860,7 +1108,7 @@ analyze_final :: proc(s: ^Solver, a: Literal) {
 @(private)
 bump :: proc(s: ^Solver, v: Var) {
 	s.activity[v] += s.var_inc
-	heap_increase(&s.order, s.activity, v)
+	heap_increase(&s.order, s.activity[:], v)
 	if s.activity[v] > 1e100 {
 		// rescale activity and var_inc by 1e-100
 		for &a in s.activity {
@@ -1150,37 +1398,57 @@ linear_check :: proc(s: ^Solver, con: u32) -> Cref {
 	if slack < 0 {
 		return Cref(con) | LINEAR_BIT
 	}
+	checked := 0
 	for w, i in c.weights {
 		if w <= slack {
 			break // largest first: every later weight fits too
 		}
+		checked += 1
 		if lit_value(s, c.lits[i]) == .Undef {
 			assign(s, lit_not(c.lits[i]), Cref(con) | LINEAR_BIT)
 		}
 	}
+	s.search_work += checked
 	return NO_REASON
 }
 
 // reason_lits returns the reason of assigned variable v as a clause: v's true
-// literal first, then false literals assigned before it. A linear reason is
-// built on the spot in s.explain_buffer, and is valid until the next one.
+// literal first, then false literals assigned before it. A linear or integer
+// reason is built on the spot in s.explain_buffer, and a chain reason in
+// s.chain_buffer; each is valid until the next one.
 @(private)
 reason_lits :: proc(s: ^Solver, v: Var) -> []Literal {
 	r := s.reasons[v]
 	if r & LINEAR_BIT == 0 {
 		return clause_lits(s, r)
 	}
-
 	pos := s.trail_pos[v]
+	if r == CHAIN_REASON {
+		s.chain_buffer = {s.trail[pos], lit_not(s.chain_from[v])}
+		return s.chain_buffer[:]
+	}
+	if r & INT_BIT != 0 {
+		return int_linear_explain(s, u32(r &~ (LINEAR_BIT | INT_BIT)), s.trail[pos], pos)
+	}
 	return linear_explain(s, u32(r &~ LINEAR_BIT), s.trail[pos], pos)
 }
 
 // conflict_lits returns conflict confl as a clause with every literal false.
-// A linear conflict is built in s.explain_buffer, as in reason_lits.
+// A linear or integer conflict is built in s.explain_buffer, as in
+// reason_lits, and a pair conflict is s.pair_conflict.
 @(private)
 conflict_lits :: proc(s: ^Solver, confl: Cref) -> []Literal {
 	if confl & LINEAR_BIT == 0 {
 		return clause_lits(s, confl)
+	}
+	if confl == PAIR_CONFLICT {
+		return s.pair_conflict[:]
+	}
+	if confl == LP_CONFLICT {
+		return s.lp_conflict[:]
+	}
+	if confl & INT_BIT != 0 {
+		return int_linear_explain(s, u32(confl &~ (LINEAR_BIT | INT_BIT)), NO_LITERAL, s.qhead)
 	}
 	return linear_explain(s, u32(confl &~ LINEAR_BIT), NO_LITERAL, s.qhead)
 }
@@ -1204,6 +1472,7 @@ linear_explain :: proc(s: ^Solver, con: u32, head: Literal, before: int) -> []Li
 	}
 
 	c := &s.formula.linears[con]
+	s.search_work += (len(c.lits) + len(c.enforcement) + 7) / 8 // a quick scan: an eighth each
 	// Every true enforcement literal was true before anything the constraint
 	// did, so these need no trail cutoff. (A literal forced false by
 	// .Last_Open is the head, and false, so it's skipped here.)

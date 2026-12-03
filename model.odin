@@ -1,15 +1,20 @@
 package loki
 
+import "base:intrinsics"
+import "base:runtime"
 import "core:slice"
 import "core:strings"
+import "core:time"
 
 // AT_MOST_ONE_PAIRWISE_MAX is the largest group add_at_most_one encodes pairwise.
 // Bigger groups use the sequential counter, which needs fewer clauses.
 AT_MOST_ONE_PAIRWISE_MAX :: 10
 
-// SUM_LIMIT bounds the weights of an objective: the absolute values of all its
-// weights, added up, must be at most SUM_LIMIT. Half of max(int) leaves room
-// for every sum and difference loki works out from them.
+// SUM_LIMIT bounds the numbers in a sum or an objective: the absolute values
+// of all its weights (and, for integers, each coefficient times its
+// variable's range), added up, must be at most SUM_LIMIT, and so must every
+// value of an integer variable. Half of max(int) leaves room for every sum and
+// difference loki works out from them.
 SUM_LIMIT :: max(int) / 2
 
 // sum_fits reports whether abs(k) plus the absolute values of n weights stays
@@ -34,12 +39,60 @@ sum_fits :: proc(weights: []int, n: int, k: int) -> bool {
 	return true
 }
 
-// Model owns the variables and clauses of a SAT problem.
-// Its zero value is an empty model.
+// Model owns the variables and constraints of a problem: Boolean and integer
+// variables, clauses, sums, rules. Its zero value is an empty model.
 Model :: struct {
-	formula: Formula,
-	rules:   [dynamic]Rule, // in the order begin_rule made them
-	in_rule: bool, // between begin_rule and end_rule: new clauses belong to the last rule
+	formula:   Formula,
+	rules:     [dynamic]Rule, // in the order begin_rule made them
+	in_rule:   bool, // between begin_rule and end_rule: new clauses belong to the last rule
+	ints:      [dynamic]Int_Info, // indexed by Int_Var
+	true_lit:  Maybe(Literal), // made on first use by model_true
+	hints:     [dynamic]Literal, // add_hint: literals to try true first
+	int_hints: [dynamic]Int_Hint, // add_hint: values to try first
+}
+
+// Int_Hint is a value to try first for an integer variable.
+Int_Hint :: struct {
+	x:     Int_Var,
+	value: int,
+}
+
+// add_hint suggests a value for a variable, CP-SAT's AddHint: the solve
+// procs try it first. A hint is only a start: the solver keeps any value the
+// constraints need, and a solution that breaks every hint is still a
+// solution. A whole hinted solution is usually found again at once, so a
+// known good answer (yesterday's roster) is a cheap starting point.
+add_hint :: proc {
+	add_bool_hint,
+	add_int_hint,
+}
+
+// add_bool_hint suggests value for the variable of x (true makes x true).
+add_bool_hint :: proc(m: ^Model, x: Literal, value: bool) {
+	append(&m.hints, x if value else lit_not(x))
+}
+
+// add_int_hint suggests value for x.
+add_int_hint :: proc(m: ^Model, x: Int_Var, value: int) {
+	append(&m.int_hints, Int_Hint{x, value})
+}
+
+// hints_apply sets s's phases from m's hints. A later hint for the same
+// variable wins. An integer's hint also sets the literals the model has made
+// about it to agree, or one of them, tried first, would pick x's value
+// instead: solver_set_int_phase does the bound literals [x >= v] (from int_ge
+// and int_le), and this the literals [x == v] from int_eq.
+@(private)
+hints_apply :: proc(m: ^Model, s: ^Solver) {
+	for l in m.hints {
+		solver_set_phase(s, l)
+	}
+	for h in m.int_hints {
+		solver_set_int_phase(s, h.x, h.value)
+		for vl in m.ints[h.x].eqs {
+			solver_set_phase(s, vl.lit if vl.value == h.value else lit_not(vl.lit))
+		}
+	}
 }
 
 // new_bool_var creates a Boolean variable and returns its positive literal.
@@ -210,135 +263,238 @@ add_exactly_one :: proc(m: ^Model, lits: []Literal) {
 	add_at_most_one(m, lits)
 }
 
-// add_counter adds a counter over lits and returns its outputs: out[j] is
-// true whenever at least j + 1 of lits are true. The caller owns out.
-@(private)
-add_counter :: proc(
-	m: ^Model,
-	lits: []Literal,
-	allocator := context.allocator,
-) -> (
-	out: []Literal,
-) {
-	prev: []Literal // prev[j]: at least j+1 of the literals before x are true
-	for x, i in lits {
-		row := make([]Literal, i + 1, allocator)
-		// a new variable for every entry of row
-		// x alone: x -> row[0]
-		row[0] = new_bool_var(m)
-		add_clause(m, lit_not(x), row[0])
-		for p, j in prev {
-			// x and p -> row[j+1]
-			row[j + 1] = new_bool_var(m)
-			add_clause(m, lit_not(x), lit_not(p), row[j + 1])
-			// p alone -> row[j]
-			add_clause(m, lit_not(p), row[j])
-		}
-		delete(prev, allocator)
-		prev = row
-	}
-	return prev
-}
-
-// Goal is one objective: the sum of weights[i] over the lits[i] that are true.
-// weights may be nil, meaning a weight of 1 each; a negative weight rewards a
-// true literal.
+// Goal is one objective, CP-SAT's linear expression: the sum of weights[i]
+// over the lits[i] that are true, plus the sum of coefs[i] * vars[i]. weights
+// (or coefs) may be nil, meaning 1 each; a negative weight rewards a true
+// literal. Give the fields by name: Goal{lits = x}, Goal{vars = v, coefs = c}.
 Goal :: struct {
 	lits:    []Literal,
 	weights: []int,
+	vars:    []Int_Var,
+	coefs:   []int,
 }
 
-// Goal_Counter is a goal turned into clauses: its literals as copies, one per
-// unit of weight, and a counter over them. The cost is offset + the number of
-// true copies.
+// Goal_Bound is a goal as a constraint, "cost - low <= slack", where slack is
+// an integer variable from 0 to span the goal made for itself. A round
+// assumes a bound literal on slack, so the solver never changes between
+// rounds; the solver makes that literal when it's asked for.
 @(private)
-Goal_Counter :: struct {
-	copies:   [dynamic]Literal,
-	offset:   int,
-	at_least: []Literal, // at_least[j]: at least j+1 copies are true
+Goal_Bound :: struct {
+	slack: Int_Var,
+	low:   int, // the smallest cost there could be
+	span:  int, // the largest cost there could be, minus low
 }
 
-
-// goal_counter_make adds the counter for g to m. The caller frees it with
-// goal_counter_destroy.
+// goal_range returns the smallest cost g could have and how far above it the
+// costs reach, in i128: goal_fits uses it to check that they fit an int.
 @(private)
-goal_counter_make :: proc(
-	m: ^Model,
-	g: Goal,
-	allocator := context.allocator,
-) -> (
-	gc: Goal_Counter,
-) {
-	gc.copies = make([dynamic]Literal, allocator)
+goal_range :: proc(m: ^Model, g: Goal) -> (low, span: i128) {
+	for i in 0 ..< len(g.lits) {
+		w := i128(g.weights[i] if g.weights != nil else 1)
+		low += min(w, 0)
+		span += abs(w)
+	}
+	for x, i in g.vars {
+		a := i128(g.coefs[i] if g.coefs != nil else 1)
+		d := m.formula.int_domains[x]
+		lo, hi := i128(dom_min(d)), i128(dom_max(d))
+		low += min(a * lo, a * hi)
+		span += abs(a) * (hi - lo)
+	}
+	return low, span
+}
 
-	for x, i in g.lits {
-		w := g.weights[i] if g.weights != nil else 1
-		l := x
-		if w < 0 {
-			gc.offset += w
-			l = lit_not(x)
-			w = -w
-		}
-		for _ in 0 ..< w {
-			append(&gc.copies, l)
+// goal_fits reports whether g's costs span at most SUM_LIMIT / 4 and its
+// constant part (each coef times its smallest value) stays within SUM_LIMIT at
+// every step, so the bound constraint fits the solver's arithmetic (see
+// int_sum_fits). Worked out in i128, and allocates nothing.
+@(private)
+goal_fits :: proc(m: ^Model, g: Goal) -> bool {
+	limit := i128(SUM_LIMIT)
+	constant: i128
+	for x, i in g.vars {
+		a := i128(g.coefs[i] if g.coefs != nil else 1)
+		constant += a * i128(dom_min(m.formula.int_domains[x]))
+		if abs(constant) > limit {
+			return false
 		}
 	}
-
-	gc.at_least = add_counter(m, gc.copies[:], allocator)
-
-	return gc
+	_, span := goal_range(m, g)
+	return span <= limit / 4
 }
 
-// goal_counter_destroy frees the copies and counter outputs of gc.
+// goal_bound_make adds g's bound constraint to m (outside any rule): the
+// weights of the true lits plus the integer terms, minus slack, at most low.
 @(private)
-goal_counter_destroy :: proc(gc: ^Goal_Counter, allocator := context.allocator) {
-	delete(gc.copies)
-	delete(gc.at_least, allocator)
+goal_bound_make :: proc(m: ^Model, g: Goal) -> (gb: Goal_Bound) {
+	low, span := goal_range(m, g)
+	gb.low, gb.span = int(low), int(span)
+	domain := make([]Interval, 1, clause_allocator(&m.formula))
+	domain[0] = {0, gb.span}
+	gb.slack = int_var_make(m, domain)
+
+	vars := make([]Int_Var, len(g.vars) + 1)
+	coefs := make([]int, len(g.vars) + 1)
+	defer delete(vars)
+	defer delete(coefs)
+	copy(vars, g.vars)
+	for i in 0 ..< len(g.vars) {
+		coefs[i] = g.coefs[i] if g.coefs != nil else 1
+	}
+	vars[len(g.vars)] = gb.slack
+	coefs[len(g.vars)] = -1
+	assert(
+		int_sum_fits(m, g.lits, g.weights, vars, coefs, gb.low),
+		"loki: internal error: a goal that fits has a bound that doesn't",
+	)
+
+	in_rule := m.in_rule
+	m.in_rule = false
+	add_int_sum(m, g.lits, g.weights, vars, coefs, .Le, gb.low, nil)
+	m.in_rule = in_rule
+	return gb
 }
 
-// count_true counts how many of gc's copies are true in a solution.
+// goal_cost is g's cost in a solution.
 @(private)
-count_true :: proc(gc: Goal_Counter, solution: []bool) -> int {
-	counter := 0
-	for l in gc.copies {
-		if lit_is_true(l, solution) {
-			counter += 1
+goal_cost :: proc(g: Goal, snap: Snapshot) -> int {
+	cost := 0
+	for l, i in g.lits {
+		if lit_is_true(l, snap.bools) {
+			cost += g.weights[i] if g.weights != nil else 1
 		}
 	}
+	for x, i in g.vars {
+		cost += (g.coefs[i] if g.coefs != nil else 1) * snap.ints[x]
+	}
+	return cost
+}
 
-	return counter
+// assume_at_most appends the assumption that holds gb's cost to at most cost,
+// slack <= cost - low, unless it holds anyway. It returns false if it can't
+// hold at all. It returns the solver to level 0 (see solver_bound_lit).
+@(private)
+assume_at_most :: proc(
+	s: ^Solver,
+	gb: Goal_Bound,
+	cost: int,
+	assumptions: ^[dynamic]Literal,
+) -> bool {
+	l, fixed := solver_bound_lit(s, gb.slack, cost - gb.low + 1)
+	switch fixed {
+	case .True:
+		return false // slack is at least cost - low + 1 in every solution
+	case .False:
+		return true // slack never gets there: nothing to assume
+	case .Undef:
+		append(assumptions, lit_not(l))
+	}
+	return true
+}
+
+// Search holds the limits for one model_minimize, model_maximize or
+// model_minimize_lex call, and what the call reports back (CP-SAT's
+// parameters and response). Its zero value means no limits and the solver's
+// own settings. A call that hits a limit after finding a solution still
+// returns .Sat with the best solution so far, and leaves optimal false.
+// Repair is available for a single coverage objective (minimize the negative
+// sum of positive Booleans), with no user integers, rules or conflict limit.
+Search :: struct {
+	// Settings
+	time_limit:             time.Duration, // for the whole call; 0 for none
+	max_conflicts:          int, // for the whole call; 0 for none
+	max_deterministic_time: f64, // for the whole call (see deterministic_time); 0 for none
+	stop:                   ^bool, // set to true (from any thread) to stop; read atomically
+	linearization_level:    Maybe(int), // nil keeps the solver's default (see Solver)
+	presolve:               bool, // simplify the formula before constructing the search solver
+	repair_budget:          f64, // deterministic work for one attempt at a one-slot gap; 0 disables
+	lp_phase:               bool, // Booleans tried first at the LP's values (see Solver.lp_phase)
+	lp_root:                LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
+	on_solution:            proc(data: rawptr, costs: []int), // called with each better solution's costs
+	data:                   rawptr, // passed to on_solution
+	no_lns:                 bool, // turns large neighbourhood search off (see lns.odin)
+	seed:                   u64, // for LNS's random choices; 0 picks a fixed one
+
+	// Report
+	presolve_report:        Presolve_Report,
+	repair_report:          Repair_Report,
+	lp_time:                time.Duration,
+	first_incumbent_time:   time.Duration,
+	first_incumbent_work:   f64,
+	optimal:                bool, // the costs are proven best
+	bound:                  int, // no solution beats this on goals[0]: none costs less (model_maximize: is worth more)
+	solutions:              int, // the solutions found, each better than the one before
+	conflicts:              int, // over the whole call
+	deterministic_time:     f64, // over the whole call
+	lns_tries:              int, // LNS neighbourhoods searched
+	lns_improvements:       int, // LNS tries that found a better solution
+	lns_deterministic_time: f64, // the part of deterministic_time LNS tries took
 }
 
 // model_minimize_lex minimizes several goals in priority order: goals[0]
 // first, then goals[1] among the solutions where goals[0] is at its optimum,
-// and so on. It adds a counter for each goal to m, so m grows with every call.
-// It uses one solver, and holds each finished goal at its optimum with an
-// assumption. It panics if a goal's weights don't fit (see SUM_LIMIT). On .Sat, costs[k] is goal k's cost and solution[v] the value of
-// variable v; the caller owns both and frees them with delete. On .Unsat, m
-// has no solution at all.
+// and so on. It adds one constraint and one integer variable per goal to m,
+// so m grows with every call. It uses one solver: each round assumes an
+// upper bound on the cost (below the best so far), and a finished goal is held
+// at its optimum the same way. With LNS on (the default; see Search and
+// lns.odin), tries that free part of the model take turns with the main
+// search.
+// It panics if a goal doesn't fit (see SUM_LIMIT; a goal's costs may span
+// SUM_LIMIT / 4). On .Sat, costs[k] is goal k's cost and solution[v] the value
+// of variable v; the caller owns both and frees them with delete. On .Unsat, m
+// has no solution at all. search, if given, sets limits and gets the report;
+// a limit can end the call with .Sat and search.optimal false, or with
+// .Unknown if no solution was found in time.
 model_minimize_lex :: proc(
 	m: ^Model,
 	goals: []Goal,
 	allocator := context.allocator,
+	search: ^Search = nil,
+) -> (
+	result: Result,
+	costs: []int,
+	solution: []bool,
+) {
+	return minimize_lex(m, goals, 1, search, allocator, time.tick_now())
+}
+
+// minimize_lex is model_minimize_lex. sign is -1 for model_maximize, whose
+// goals come negated: it turns the costs that on_solution and search.bound
+// report back into values. The time limit counts from start, when the
+// caller was entered, so it covers everything the call does.
+@(private)
+minimize_lex :: proc(
+	m: ^Model,
+	goals: []Goal,
+	sign: int,
+	search: ^Search,
+	allocator: runtime.Allocator,
+	start: time.Tick,
 ) -> (
 	result: Result,
 	costs: []int,
 	solution: []bool,
 ) {
 	for g in goals {
-		if !sum_fits(g.weights, len(g.lits), 0) {
+		if !goal_fits(m, g) {
 			panic("loki: objective weights too large: see SUM_LIMIT")
 		}
 	}
-	counters := make([]Goal_Counter, len(goals))
+	none: Search
+	search := search if search != nil else &none
+	search.repair_report = {}
+	search.optimal, search.bound, search.solutions = false, 0, 0
+	search.conflicts, search.deterministic_time = 0, 0
+	search.presolve_report, search.lp_time = {}, 0
+	search.first_incumbent_time, search.first_incumbent_work = 0, 0
+
+	search.lns_tries, search.lns_improvements, search.lns_deterministic_time = 0, 0, 0
+
+	bounds := make([]Goal_Bound, len(goals))
+	defer delete(bounds)
+	int_cons := len(m.formula.int_linears)
 	for g, i in goals {
-		counters[i] = goal_counter_make(m, g)
-	}
-	defer {
-		for &gc in counters {
-			goal_counter_destroy(&gc)
-		}
-		delete(counters)
+		bounds[i] = goal_bound_make(m, g)
 	}
 
 	fixed: [dynamic]Literal
@@ -347,84 +503,333 @@ model_minimize_lex :: proc(
 	}
 	defer delete(fixed)
 
-	s := solver_make(&m.formula)
-	defer solver_destroy(&s)
+	// Stopped or out of time already: don't build a solver.
+	if search.stop != nil && intrinsics.atomic_load(search.stop) ||
+	   search.time_limit > 0 && time.tick_since(start) >= search.time_limit {
+		if len(bounds) > 0 {
+			search.bound = sign * bounds[0].low // all that's known without a solver
+		}
+		return .Unknown, nil, nil
+	}
 
-	result = solve_with_assumptions(&s, fixed[:])
+	snap := snapshot_make(m)
+	defer snapshot_destroy(&snap)
+	formula := &m.formula
+	reduced: Formula
+	defer formula_destroy(&reduced)
+	if search.presolve {
+		deadline :=
+			time.tick_add(start, search.time_limit) if search.time_limit > 0 else time.Tick{}
+		reduced, search.presolve_report = formula_presolve(
+			formula,
+			deadline = deadline,
+			stop = search.stop,
+			work_budget = search.max_deterministic_time,
+		)
+		formula = &reduced
+	}
+	s := solver_make(formula)
+	defer solver_destroy(&s)
+	hints_apply(m, &s)
+	if level, ok := search.linearization_level.?; ok {
+		s.linearization_level = level
+	}
+	s.lp_phase = search.lp_phase
+	s.lp_root = search.lp_root
+	s.stop = search.stop
+	if len(bounds) > 0 {
+		s.lp_objective = i32(bounds[0].slack)
+	}
+	defer {
+		search.conflicts = s.conflicts + search.repair_report.conflicts
+		search.deterministic_time = search_work_used(&s, search)
+		search.lp_time = s.lp_time + search.repair_report.lp_wall
+	}
+
+	reported := make([]int, len(goals))
+	defer delete(reported)
+	found :: proc(
+		s: ^Solver,
+		snap: ^Snapshot,
+		goals: []Goal,
+		sign: int,
+		search: ^Search,
+		reported: []int,
+		start: time.Tick,
+	) {
+		search.solutions += 1
+		if search.solutions == 1 {
+			search.first_incumbent_time = time.tick_since(start)
+			search.first_incumbent_work = search_work_used(s, search)
+		}
+		if search.on_solution != nil {
+			for g, k in goals {
+				reported[k] = sign * goal_cost(g, snap^)
+			}
+			search.on_solution(search.data, reported)
+		}
+	}
+
+	result = search_round(&s, search, start, fixed[:], 0)
 	if result != .Sat {
+		if result == .Unknown && len(bounds) > 0 {
+			search.bound = sign * (bounds[0].low + s.int_lb[bounds[0].slack])
+		}
 		return
 	}
+	snapshot_save(&s, &snap)
+	found(&s, &snap, goals, sign, search, reported, start)
 
-	solution = make([]bool, m.formula.num_vars, allocator)
-	save_solution(&s, solution)
+	// With LNS, the main search runs in pieces, from MAIN_BUDGET and twice as
+	// long after each that ends with no answer, and LNS tries of LNS_BUDGET
+	// take turns with it, getting LNS_SHARE of the deterministic time.
+	lns: Lns
+	use_lns := !search.no_lns && len(bounds) > 0
+	if use_lns {
+		lns = lns_make(
+			m,
+			bounds,
+			len(m.formula.int_linears) - int_cons,
+			search.seed,
+			formula if search.presolve else nil,
+		)
+	}
+	defer lns_destroy(&lns)
 
-	for gc in counters {
+	saved: Phases
+	defer phases_destroy(&saved)
+	stopped := false
+	repair_attempted := false
+	goals_loop: for gb, k in bounds {
+		s.lp_objective = i32(gb.slack) // the LP bounds the goal being lowered
+		main_time, lns_time: f64
+		main_budget := MAIN_BUDGET
 		for {
-			count := count_true(gc, solution)
-			if count == 0 {
+			cost := goal_cost(goals[k], snap)
+			if cost == gb.low {
+				break // nothing can be lower.
+			}
+
+			n := len(fixed)
+			try_lns := use_lns && lns_time * (1 - LNS_SHARE) < main_time * LNS_SHARE
+			kind: Neighbourhood
+			budget := 0.0
+			if use_lns {
+				budget = main_budget
+			}
+			before := deterministic_time(&s) // an LNS try's setup counts as LNS time
+			if try_lns {
+				// The try starts from the best solution; the main search keeps
+				// its own phases, put back after the try.
+				phases_save(&s, &saved)
+				solver_phases_from(&s, snap)
+				kind = lns_choose(&lns)
+				lns_hold(&lns, &s, snap, &fixed)
+				setup := deterministic_time(&s) - before
+				budget = max(LNS_BUDGET - setup, LNS_BUDGET / 10)
+			}
+			if !assume_at_most(&s, gb, cost - 1, &fixed) {
+				resize(&fixed, n)
+				if try_lns {
+					phases_restore(&s, saved)
+				}
 				break
 			}
-			append(&fixed, lit_not(gc.at_least[count - 1]))
-			r := solve_with_assumptions(&s, fixed[:])
-			pop(&fixed)
+			if search.repair_budget > 0 &&
+			   !repair_attempted &&
+			   search.max_conflicts == 0 &&
+			   cost - (gb.low + s.int_lb[gb.slack]) == 1 &&
+			   repair_supported(m, goals) {
+				repair_budget := search.repair_budget
+				if search.max_deterministic_time > 0 {
+					repair_budget = min(
+						repair_budget,
+						search.max_deterministic_time -
+						search.presolve_report.work -
+						deterministic_time(&s),
+					)
+				}
+				if repair_budget > 0 {
+					repair_attempted = true
+					repair_start := time.tick_now()
+					deadline :=
+						time.tick_add(start, search.time_limit) if search.time_limit > 0 else time.Tick{}
+					ok, stats := repair_at_bound(
+						m,
+						goals[0],
+						gb,
+						cost - 1,
+						&snap,
+						repair_budget,
+						deadline,
+						search.stop,
+					)
+					search.repair_report = stats
+					search.repair_report.improved = ok
+					search.repair_report.wall = time.tick_since(repair_start)
+					if ok {
+						ensure(
+							goal_cost(goals[0], snap) == cost - 1,
+							"repair missed the certified bound",
+						)
+						found(&s, &snap, goals, sign, search, reported, start)
+						resize(&fixed, n)
+						if try_lns {
+							phases_restore(&s, saved)
+						}
+						break
+					}
+				}
+			}
+			r := search_round(&s, search, start, fixed[:], budget)
+			resize(&fixed, n)
+			if r == .Sat {
+				if try_lns {
+					search.lns_improvements += 1
+				}
+				// Before the phases go back: that takes the solution off the trail.
+				snapshot_save(&s, &snap)
+				found(&s, &snap, goals, sign, search, reported, start)
+				// The bound allows at most cost - 1, so every Sat round lowers
+				// the cost. If it didn't, the loop would never end.
+				ensure(
+					goal_cost(goals[k], snap) < cost,
+					"loki: internal error: the cost bound didn't lower the cost",
+				)
+			}
+			if try_lns {
+				phases_restore(&s, saved)
+			}
+			spent := deterministic_time(&s) - before
+			if try_lns {
+				lns_time += spent
+				search.lns_deterministic_time += spent
+				search.lns_tries += 1
+				lns_learn(&lns, kind, r != .Unknown)
+			} else {
+				main_time += spent
+				if r == .Unknown {
+					// Out of budget with no answer: a proof may need a long
+					// run, so give the main search twice as long next time.
+					main_budget *= 2
+				}
+			}
 
+			if r == .Unknown {
+				if budget > 0 && !search_used_up(&s, search, start) {
+					continue // only this round's budget ran out
+				}
+				stopped = true
+				// Back at level 0: the integer bounds there hold in every solution.
+				if k == 0 {
+					search.bound = sign * (gb.low + s.int_lb[gb.slack])
+				}
+				break goals_loop
+			}
 			if r != .Sat {
-				break
+				if try_lns && lns_blamed(&lns, &s) {
+					continue // this neighbourhood has nothing cheaper
+				}
+				break // nothing anywhere is cheaper
 			}
-			save_solution(&s, solution)
-			// The bound allows fewer than count true copies, so every Sat round
-			// lowers the cost. If it didn't, the loop would never end.
-			ensure(
-				count_true(gc, solution) < count,
-				"loki: internal error: the cost bound didn't lower the cost",
-			)
 		}
 
-		count := count_true(gc, solution)
-		if count < len(gc.at_least) {
-			append(&fixed, lit_not(gc.at_least[count]))
+		if k == 0 {
+			search.bound = sign * goal_cost(goals[0], snap)
 		}
+		assume_at_most(&s, gb, goal_cost(goals[k], snap), &fixed)
 	}
+	search.optimal = !stopped
 
-	costs = make([]int, len(counters), allocator)
-	for gc, k in counters {
-		costs[k] = gc.offset + count_true(gc, solution)
+	costs = make([]int, len(bounds), allocator)
+	for g, k in goals {
+		costs[k] = goal_cost(g, snap)
 	}
-
-
+	solution = model_solution(m, snap, allocator)
 	return result, costs, solution
 }
 
-// save_solution copies the solver's values into solution.
+// search_round solves s with the assumptions, within what is left of the
+// search's limits, which count from start (the clock) and from s being made
+// (conflicts and deterministic time), and within budget (deterministic time
+// for this round alone; 0 for none). It returns .Unknown without solving once
+// the search's limits are used up.
 @(private)
-save_solution :: proc(s: ^Solver, solution: []bool) {
-	for v, i in s.values {
-		solution[i] = v == .True
+search_round :: proc(
+	s: ^Solver,
+	search: ^Search,
+	start: time.Tick,
+	assumptions: []Literal,
+	budget: f64,
+) -> Result {
+	if search.time_limit > 0 {
+		left := search.time_limit - time.tick_since(start)
+		if left <= 0 {
+			return .Unknown
+		}
+		s.time_limit = left
 	}
+	if search.max_conflicts > 0 {
+		left := search.max_conflicts - s.conflicts
+		if left <= 0 {
+			return .Unknown
+		}
+		s.max_conflicts = left
+	}
+	work := budget
+	if search.max_deterministic_time > 0 {
+		left :=
+			search.max_deterministic_time -
+			search.presolve_report.work -
+			deterministic_time(s) -
+			search.repair_report.work
+		if left <= 0 {
+			return .Unknown
+		}
+		work = min(left, budget) if budget > 0 else left
+	}
+	s.max_deterministic_time = work
+	return solve_with_assumptions(s, assumptions)
 }
 
-// model_minimize finds a solution of m with the smallest cost, the sum of
-// weights[i] over the lits[i] that are true, and proves that none is smaller.
-// weights may be nil, meaning a weight of 1 each; a negative weight rewards a
-// true literal. It panics if the weights don't fit (see SUM_LIMIT). It is
-// model_minimize_lex with one goal. On .Sat, cost is the optimum and
-// solution[v] the value of variable v; the caller owns solution and frees it
-// with delete. On .Unsat, m has no solution at all.
+@(private)
+search_work_used :: proc(s: ^Solver, search: ^Search) -> f64 {
+	return search.presolve_report.work + deterministic_time(s) + search.repair_report.work
+}
+
+// search_used_up reports whether one of the search's own limits (not a
+// round's budget) has run out, or the stop flag is set.
+@(private)
+search_used_up :: proc(s: ^Solver, search: ^Search, start: time.Tick) -> bool {
+	stopped := search.stop != nil && intrinsics.atomic_load(search.stop)
+	timed_out := search.time_limit > 0 && time.tick_since(start) >= search.time_limit
+	out_of_conflicts := search.max_conflicts > 0 && s.conflicts >= search.max_conflicts
+	out_of_work :=
+		search.max_deterministic_time > 0 &&
+		search_work_used(s, search) >= search.max_deterministic_time
+	return stopped || timed_out || out_of_conflicts || out_of_work
+}
+
+// model_minimize finds a solution of m with the smallest cost of goal, and
+// proves that none is smaller. It is model_minimize_lex with one goal, and
+// panics the same way. On .Sat, cost is the best cost found (the optimum,
+// unless a limit in search stopped it first) and solution[v] the value of
+// variable v; the caller owns solution and frees it with delete. On .Unsat, m
+// has no solution at all.
 model_minimize :: proc(
 	m: ^Model,
-	lits: []Literal,
-	weights: []int = nil,
+	goal: Goal,
 	allocator := context.allocator,
+	search: ^Search = nil,
 ) -> (
 	result: Result,
 	cost: int,
 	solution: []bool,
 ) {
-
-	goals := [1]Goal{{lits, weights}}
+	goals := [1]Goal{goal}
 	costs: []int
 
-	result, costs, solution = model_minimize_lex(m, goals[:], allocator)
+	result, costs, solution = model_minimize_lex(m, goals[:], allocator, search)
 	defer delete(costs, allocator)
 	if result == .Sat {
 		cost = costs[0]
@@ -433,31 +838,49 @@ model_minimize :: proc(
 	return result, cost, solution
 }
 
-// model_maximize is model_minimize for the largest sum of weights[i] over the
-// true lits[i]. It minimizes the negated weights and returns the sum itself.
-// It panics if the weights don't fit (see SUM_LIMIT), before it allocates
-// anything: a panic skips deferred frees.
+// model_maximize is model_minimize for the largest value of goal. It
+// minimizes the goal with every weight and coef negated, and returns the value
+// itself; on_solution and search.bound get values too. It panics if the goal
+// doesn't fit, before it allocates anything: a panic skips deferred frees.
 model_maximize :: proc(
 	m: ^Model,
-	lits: []Literal,
-	weights: []int = nil,
+	goal: Goal,
 	allocator := context.allocator,
+	search: ^Search = nil,
 ) -> (
 	result: Result,
 	value: int,
 	solution: []bool,
 ) {
-	if !sum_fits(weights, len(lits), 0) {
+	start := time.tick_now() // the time limit covers negating the goal too
+	if !goal_fits(m, goal) {
 		panic("loki: objective weights too large: see SUM_LIMIT")
 	}
-	neg := make([]int, len(lits))
-	defer delete(neg)
-	for _, i in lits {
-		neg[i] = -(weights[i] if weights != nil else 1)
+	neg := Goal {
+		lits    = goal.lits,
+		weights = make([]int, len(goal.lits)),
+		vars    = goal.vars,
+		coefs   = make([]int, len(goal.vars)),
 	}
-	cost: int
-	result, cost, solution = model_minimize(m, lits, neg, allocator)
-	return result, -cost, solution
+	defer delete(neg.weights)
+	defer delete(neg.coefs)
+
+	for _, i in goal.lits {
+		neg.weights[i] = -(goal.weights[i] if goal.weights != nil else 1)
+	}
+
+	for _, i in goal.vars {
+		neg.coefs[i] = -(goal.coefs[i] if goal.coefs != nil else 1)
+	}
+
+	goals := [1]Goal{neg}
+	costs: []int
+	result, costs, solution = minimize_lex(m, goals[:], -1, search, allocator, start)
+	defer delete(costs, allocator)
+	if result == .Sat {
+		value = -costs[0]
+	}
+	return result, value, solution
 }
 
 // Rule is a named group of constraints. Every clause added between
@@ -507,6 +930,7 @@ model_explain :: proc(
 
 	s := solver_make(&m.formula)
 	defer solver_destroy(&s)
+	hints_apply(m, &s)
 
 	labels := make([]Literal, len(m.rules))
 	defer delete(labels)
@@ -516,10 +940,7 @@ model_explain :: proc(
 
 	result = solve_with_assumptions(&s, labels)
 	if result == .Sat {
-		solution = make([]bool, m.formula.num_vars, allocator)
-		for v, i in s.values {
-			solution[i] = v == .True
-		}
+		solution = solve_solution(m, &s, allocator)
 		return
 	}
 	if result != .Unsat {
@@ -540,8 +961,24 @@ model_explain :: proc(
 	return result, solution, broken
 }
 
+// solve_solution is the solution s found for m, as model_solution makes it.
+@(private)
+solve_solution :: proc(m: ^Model, s: ^Solver, allocator := context.allocator) -> []bool {
+	snap := snapshot_make(m)
+	defer snapshot_destroy(&snap)
+	snapshot_save(s, &snap)
+	return model_solution(m, snap, allocator)
+}
+
 // model_destroy frees the storage owned by m.
 model_destroy :: proc(m: ^Model) {
+	for x in m.ints {
+		delete(x.lits)
+		delete(x.eqs)
+	}
+	delete(m.ints)
+	delete(m.hints)
+	delete(m.int_hints)
 	formula_destroy(&m.formula)
 	for r in m.rules {
 		delete(r.name, m.rules.allocator)
@@ -562,7 +999,7 @@ model_solve :: proc(
 
 	s := solver_make(&m.formula)
 	defer solver_destroy(&s)
-
+	hints_apply(m, &s)
 
 	labels := make([]Literal, len(m.rules))
 	defer delete(labels)
@@ -571,12 +1008,8 @@ model_solve :: proc(
 	}
 
 	result = solve_with_assumptions(&s, labels)
-
 	if result == .Sat {
-		solution = make([]bool, m.formula.num_vars, allocator)
-		for v, i in s.values {
-			solution[i] = v == .True
-		}
+		solution = solve_solution(m, &s, allocator)
 	}
 	return result, solution
 }

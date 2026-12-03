@@ -3,7 +3,6 @@ package loki
 
 import "core:testing"
 
-// The hand trace from Lesson 14 part 2, step by step:
 //   L: 2·a + 1·d <= 2      M: 3·y + 1·z <= 3
 //   clauses (¬a ∨ y) and (¬a ∨ ¬y)
 // Deciding a: propagate takes a's 2 off L (slack 0), so L forces ¬d. The
