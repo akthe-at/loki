@@ -85,10 +85,41 @@ main :: proc() {
 		fmt.println("x1 =", solution[0]) // solution is 0-based: DIMACS var 1 is solution[0]
 	}
 }
-
 ```
 
 If you want more control (settings like restarts, phase saving or clause minimization, or stats after the solve), use `parse_dimacs` + `solver_make` + `solve` directly. `api.odin` shows how they fit together.
+
+### from C and Python
+
+loki builds as a shared library with a C API, so other languages can use it too:
+
+
+```sh
+scripts/test_c.sh       # builds build/libloki.so and runs the C tests
+```
+
+From C, include `include/loki.h` and link with `-lloki`. Every function checks its arguments and returns an error code instead of crashing your program; `loki_last_error(m)` says what went wrong.
+
+From Python there's no compiler involved: `python/loki.py` loads the library with `ctypes`.
+
+!!! __Important__ !!!
+...I need to actually package this up to make it easier to get via uv/pip but this will work as a placeholder for now.
+
+```python
+from loki import Model, Result
+
+with Model() as m:
+    a, b = m.new_bool(), m.new_bool()
+    m.add_clause([a, b])
+    m.add_clause([-a])
+    if m.solve() == Result.SAT:
+        print(m.value(a), m.value(b))  # False True
+```
+
+```sh
+python3 python/examples/sudoku.py
+python3 python/examples/nqueens.py 30
+```
 
 ### building a model
 
@@ -197,6 +228,8 @@ odin test tests -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true # public API
 scripts/fetch_bench.sh            # download the SATLIB random sets into bench/
 scripts/fetch_bench.sh structured # and the structured ones (bmc, qg, ...)
 scripts/bench.sh                  # run them all and check every answer
+scripts/test_c.sh				  # test the c api
+scripts/test_python.sh            # test the python bindings
 ```
 
 ## what I'm working on / towards
@@ -215,7 +248,7 @@ scripts/bench.sh                  # run them all and check every answer
 - [x] root CG and MIR cuts at linearization level 2
 - [ ] make LP guidance selective by using it when the relaxation covers enough of the model and has a usable value for the selected variable
 - [ ] improve root row selection and cut selection to reduce time to a verified optimum on hard optimization models
-- [ ] a C API, so it can be used from other languages
+- [x] a C API, so it can be used from other languages
 
 My overall performance goal is to try and get something nearly on par with CP-SAT. Compare time to the first feasible solution and to a verified optimum across seeds and model families. Because of this...for now...we will keep `.Capped` as the default root policy and `lp_phase` off while testing whether stronger LP search improves those results reliably.
 

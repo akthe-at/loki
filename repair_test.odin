@@ -42,7 +42,7 @@ repair_respects_the_policy_at_the_trivial_bound :: proc(t: ^testing.T) {
 		tightened, require_tightened: bool,
 		budget, trivial_cap:          f64,
 		want_repair:                  bool,
-	}{
+	} {
 		{false, true, 1, 0, false},
 		{true, true, 1, 0, true},
 		{false, false, 1, tiny, false},
@@ -69,13 +69,16 @@ repair_respects_the_policy_at_the_trivial_bound :: proc(t: ^testing.T) {
 			lits[2] = excluded
 			n = 3
 		}
-		g := Goal{lits = lits[:n], weights = weights[:n]}
+		g := Goal {
+			lits    = lits[:n],
+			weights = weights[:n],
+		}
 		s := Search {
-			linearization_level           = 0,
-			no_lns                        = true,
+			linearization_level            = 0,
+			no_lns                         = true,
 			repair_budget                  = c.budget,
-			repair_require_tightened_bound  = c.require_tightened,
-			repair_trivial_bound_budget     = c.trivial_cap,
+			repair_require_tightened_bound = c.require_tightened,
+			repair_trivial_bound_budget    = c.trivial_cap,
 		}
 		r, cost, solution := model_minimize(&m, g, search = &s)
 		defer delete(solution)

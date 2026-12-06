@@ -20,7 +20,6 @@ SUM_LIMIT :: max(int) / 2
 // sum_fits reports whether abs(k) plus the absolute values of n weights stays
 // within SUM_LIMIT. weights may be nil, meaning a weight of 1 each. min(int)
 // never fits: abs(min(int)) overflows back to min(int).
-@(private)
 sum_fits :: proc(weights: []int, n: int, k: int) -> bool {
 	if k == min(int) || abs(k) > SUM_LIMIT {
 		return false
@@ -308,7 +307,6 @@ goal_range :: proc(m: ^Model, g: Goal) -> (low, span: i128) {
 // constant part (each coef times its smallest value) stays within SUM_LIMIT at
 // every step, so the bound constraint fits the solver's arithmetic (see
 // int_sum_fits). Worked out in i128, and allocates nothing.
-@(private)
 goal_fits :: proc(m: ^Model, g: Goal) -> bool {
 	limit := i128(SUM_LIMIT)
 	constant: i128
@@ -401,36 +399,36 @@ assume_at_most :: proc(
 // sum of positive Booleans), with no user integers, rules or conflict limit.
 Search :: struct {
 	// Settings
-	time_limit:             time.Duration, // for the whole call; 0 for none
-	max_conflicts:          int, // for the whole call; 0 for none
-	max_deterministic_time: f64, // for the whole call (see deterministic_time); 0 for none
-	stop:                   ^bool, // set to true (from any thread) to stop; read atomically
-	linearization_level:    Maybe(int), // nil keeps the solver's default (see Solver)
-	presolve:               bool, // simplify the formula before constructing the search solver
-	repair_budget:          f64, // deterministic work for one attempt at a one-slot gap; 0 disables
+	time_limit:                     time.Duration, // for the whole call; 0 for none
+	max_conflicts:                  int, // for the whole call; 0 for none
+	max_deterministic_time:         f64, // for the whole call (see deterministic_time); 0 for none
+	stop:                           ^bool, // set to true (from any thread) to stop; read atomically
+	linearization_level:            Maybe(int), // nil keeps the solver's default (see Solver)
+	presolve:                       bool, // simplify the formula before constructing the search solver
+	repair_budget:                  f64, // deterministic work for one attempt at a one-slot gap; 0 disables
 	repair_require_tightened_bound: bool, // repair only after propagation improves the objective bound
-	repair_trivial_bound_budget: f64, // optional cap on repair work at the trivial bound; 0 keeps the full budget
-	lp_phase:               bool, // Booleans tried first at the LP's values (see Solver.lp_phase)
-	lp_root:                LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
-	on_solution:            proc(data: rawptr, costs: []int), // called with each better solution's costs
-	data:                   rawptr, // passed to on_solution
-	no_lns:                 bool, // turns large neighbourhood search off (see lns.odin)
-	seed:                   u64, // for LNS's random choices; 0 picks a fixed one
+	repair_trivial_bound_budget:    f64, // optional cap on repair work at the trivial bound; 0 keeps the full budget
+	lp_phase:                       bool, // Booleans tried first at the LP's values (see Solver.lp_phase)
+	lp_root:                        LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
+	on_solution:                    proc(data: rawptr, costs: []int), // called with each better solution's costs
+	data:                           rawptr, // passed to on_solution
+	no_lns:                         bool, // turns large neighbourhood search off (see lns.odin)
+	seed:                           u64, // for LNS's random choices; 0 picks a fixed one
 
 	// Report
-	presolve_report:        Presolve_Report,
-	repair_report:          Repair_Report,
-	lp_time:                time.Duration,
-	first_incumbent_time:   time.Duration,
-	first_incumbent_work:   f64,
-	optimal:                bool, // the costs are proven best
-	bound:                  int, // no solution beats this on goals[0]: none costs less (model_maximize: is worth more)
-	solutions:              int, // the solutions found, each better than the one before
-	conflicts:              int, // over the whole call
-	deterministic_time:     f64, // over the whole call
-	lns_tries:              int, // LNS neighbourhoods searched
-	lns_improvements:       int, // LNS tries that found a better solution
-	lns_deterministic_time: f64, // the part of deterministic_time LNS tries took
+	presolve_report:                Presolve_Report,
+	repair_report:                  Repair_Report,
+	lp_time:                        time.Duration,
+	first_incumbent_time:           time.Duration,
+	first_incumbent_work:           f64,
+	optimal:                        bool, // the costs are proven best
+	bound:                          int, // no solution beats this on goals[0]: none costs less (model_maximize: is worth more)
+	solutions:                      int, // the solutions found, each better than the one before
+	conflicts:                      int, // over the whole call
+	deterministic_time:             f64, // over the whole call
+	lns_tries:                      int, // LNS neighbourhoods searched
+	lns_improvements:               int, // LNS tries that found a better solution
+	lns_deterministic_time:         f64, // the part of deterministic_time LNS tries took
 }
 
 // model_minimize_lex minimizes several goals in priority order: goals[0]
