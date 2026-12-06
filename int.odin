@@ -204,7 +204,6 @@ int_sum_fits :: proc(
 }
 
 // int_linear_fits is int_sum_fits for add_int_linear's integer terms.
-@(private)
 int_linear_fits :: proc(m: ^Model, vars: []Int_Var, coefs: []int, k: int) -> bool {
 	return int_sum_fits(m, nil, nil, vars, coefs, k)
 }
