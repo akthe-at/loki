@@ -532,9 +532,13 @@ propagate :: proc(s: ^Solver) -> Cref {
 		false_lit := lit_not(p)
 		s.search_work += 1 + len(s.watches[false_lit])
 
-		// Linear constraints first. Take p's weight off every constraint
-		// before checking any: once qhead has passed p, backtrack gives all of
-		// p's weights back, even if we return a conflict halfway through.
+		// Linear constraints first. Take p's weight off every constraint,
+		// Boolean and integer, before checking any: once qhead has passed p,
+		// backtrack gives all of p's weights back, even if we return a
+		// conflict halfway through.
+		if s.has_ints {
+			int_count(s, p)
+		}
 		if s.has_linears {
 			s.search_work += 2 * len(s.lin_watches[p])
 			for lw in s.lin_watches[p] {
