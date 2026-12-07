@@ -350,6 +350,14 @@ presolve_rewrite :: proc(
 		if len(lits) >= 2 &&
 		   k >= weights[0] &&
 		   k < weights[len(weights) - 1] + weights[len(weights) - 2] {
+			// Feed unconditional binary conflicts into clique discovery.
+			if len(lits) == 2 && len(enforcement) == 0 {
+				lits[0], lits[1] = lit_not(lits[0]), lit_not(lits[1])
+				append(&reduced.clauses, lits)
+				delete(weights)
+				delete(enforcement)
+				continue
+			}
 			slice.fill(weights, 1)
 			k = 1
 		}
