@@ -61,6 +61,34 @@ presolve_exhaustive :: proc(t: ^testing.T) {
 }
 
 @(test)
+presolve_finds_cliques_across_binary_linear_rows :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	a := new_bool_var(&m)
+	b := new_bool_var(&m)
+	c := new_bool_var(&m)
+	d := new_bool_var(&m)
+	guard := new_bool_var(&m)
+	add_linear(&m, {a, b}, {-1, -1}, .Ge, -1)
+	add_linear(&m, {a, c}, {4, 2}, .Le, 4)
+	add_linear(&m, {b, c}, nil, .Le, 1)
+	add_linear(&m, {a, d}, nil, .Le, 1, {guard})
+	add_linear(&m, {a, d, guard}, nil, .Le, 2)
+
+	reduced, report := formula_presolve(&m.formula)
+	defer formula_destroy(&reduced)
+	testing.expect_value(t, report.cliques, 1)
+	for mask in 0 ..< (1 << 5) {
+		values: [5]bool
+		for &value, i in values {
+			value = mask & (1 << uint(i)) != 0
+		}
+		testing.expect_value(t, formula_satisfied(reduced, values[:]),
+		                     formula_satisfied(m.formula, values[:]))
+	}
+}
+
+@(test)
 presolve_objective_coordinates :: proc(t: ^testing.T) {
 	for maximize in ([2]bool{false, true}) {
 		m: Model
