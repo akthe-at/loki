@@ -313,22 +313,29 @@ int_destroy :: proc(s: ^Solver) {
 	delete(s.int_max_range, a)
 }
 
-// int_propagate does the integer work for p, the literal propagate just took
-// off the trail: p's weight in the constraints it's a term of, the bound it
-// moves, the bound literals that follow from it, and then the constraints
-// that woke up. It returns a conflict, or NO_REASON.
+// int_count adds p's weight to every integer constraint it is a term of, and
+// wakes them for int_propagate. propagate calls it as soon as qhead passes p,
+// before anything can return a conflict: backtrack takes back the weights of
+// every literal qhead has passed, so a count skipped here would leave the
+// constraint's minimum activity too low, and a violated sum unnoticed.
 @(private)
-int_propagate :: proc(s: ^Solver, p: Literal) -> Cref {
+int_count :: proc(s: ^Solver, p: Literal) {
 	clear(&s.int_woken)
-	v := lit_var(p)
 	s.search_work += len(s.int_lit_watches[p])
-
-	// First every count, before anything can return a conflict: once qhead
-	// has passed p, backtrack takes all of them back.
 	for w in s.int_lit_watches[p] {
 		s.int_minact[w.con] += w.coef
 		append(&s.int_woken, w.con)
 	}
+}
+
+// int_propagate does the integer work for p, the literal propagate just took
+// off the trail: p's weight in the constraints it's a term of, the bound it
+// moves, the bound literals that follow from it, and then the constraints
+// that woke up. It returns a conflict, or NO_REASON. int_count must have
+// counted p first.
+@(private)
+int_propagate :: proc(s: ^Solver, p: Literal) -> Cref {
+	v := lit_var(p)
 	br := s.bound_of[v]
 	if br.x < 0 {
 		return int_check_woken(s)
