@@ -56,6 +56,14 @@ A file ending in `.opb` gets read as OPB. A few flags:
 
 An OPB file with a `min:` line gets optimized: each better answer prints `o <cost>` as it's found, and the end says `OPTIMUM FOUND`, or `SATISFIABLE` with the best one so far if a limit (or Ctrl-C) stopped it first.
 
+For coverage objectives, try the opt-in optimization profile:
+
+```sh
+./loki --format gophersat --opt-profile coverage --seed 0 --time-limit 25 objective.opb
+```
+
+The coverage profile enables presolve, level-2 linearization, a full root LP, LP-guided Boolean decisions, and up to two work units of exact repair for eligible one-unit gaps. `--opt-profile default` selects the usual search. `--seed` selects the neighbourhood search seed and defaults to 0. Both options require an OPB objective.
+
 Ctrl-C (or a `docker stop`) stops the solve cleanly too. Swapping loki in for [gophersat](https://github.com/crillab/gophersat)? `--format gophersat` copies its output exactly, quirks and all.
 
 ### as an Odin package

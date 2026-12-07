@@ -83,8 +83,11 @@ presolve_finds_cliques_across_binary_linear_rows :: proc(t: ^testing.T) {
 		for &value, i in values {
 			value = mask & (1 << uint(i)) != 0
 		}
-		testing.expect_value(t, formula_satisfied(reduced, values[:]),
-		                     formula_satisfied(m.formula, values[:]))
+		testing.expect_value(
+			t,
+			formula_satisfied(reduced, values[:]),
+			formula_satisfied(m.formula, values[:]),
+		)
 	}
 }
 

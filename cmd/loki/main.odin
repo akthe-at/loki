@@ -20,6 +20,8 @@ USAGE :: `usage: loki [options] <file.cnf | file.opb>
   --max-work S         stop after S seconds of deterministic time: counted work,
                        about a second each on a typical machine, the same on every run
   --time-limit S       stop after S seconds (like 2 or 0.5)
+  --opt-profile P      OPB optimization profile: default or coverage
+  --seed N             OPB optimization seed for neighbourhood search (default 0)
 
 A .opb file is read as OPB, anything else as DIMACS CNF. An OPB file with a
 min: line is optimized: each better solution prints "o <cost>", and the
@@ -63,9 +65,9 @@ main :: proc() {
 
 	path := ""
 	format := Format.Stats
-	max_conflicts := 0
-	max_work: f64
-	time_limit: time.Duration
+	search: loki.Search
+	coverage_profile := false
+	requires_objective := false
 	for i := 1; i < len(os.args); i += 1 {
 		arg := os.args[i]
 		switch arg {
@@ -91,21 +93,41 @@ main :: proc() {
 		case "--max-conflicts", "--max-work", "--time-limit":
 			ok := i + 1 < len(os.args)
 			if ok && arg == "--max-conflicts" {
-				max_conflicts, ok = strconv.parse_int(os.args[i + 1], 10)
-				ok &&= max_conflicts > 0
+				search.max_conflicts, ok = strconv.parse_int(os.args[i + 1], 10)
+				ok &&= search.max_conflicts > 0
 			} else if ok && arg == "--max-work" {
-				max_work, ok = strconv.parse_f64(os.args[i + 1])
-				ok &&= max_work > 0 && max_work < 1e9
+				search.max_deterministic_time, ok = strconv.parse_f64(os.args[i + 1])
+				ok &&= search.max_deterministic_time > 0 && search.max_deterministic_time < 1e9
 			} else if ok {
 				seconds: f64
 				seconds, ok = strconv.parse_f64(os.args[i + 1])
 				ok &&= seconds > 0 && seconds < 1e9
-				time_limit = time.Duration(seconds * f64(time.Second))
+				search.time_limit = time.Duration(seconds * f64(time.Second))
 			}
 			if !ok {
 				fmt.eprintf("loki: %s needs a number above 0\n\n%s", arg, USAGE)
 				os.exit(2)
 			}
+			i += 1
+		case "--opt-profile":
+			if i + 1 >= len(os.args) ||
+			   (os.args[i + 1] != "default" && os.args[i + 1] != "coverage") {
+				fmt.eprintf("loki: --opt-profile needs default or coverage\n\n%s", USAGE)
+				os.exit(2)
+			}
+			coverage_profile = os.args[i + 1] == "coverage"
+			requires_objective = true
+			i += 1
+		case "--seed":
+			ok := i + 1 < len(os.args)
+			if ok {
+				search.seed, ok = strconv.parse_u64(os.args[i + 1], 10)
+			}
+			if !ok {
+				fmt.eprintf("loki: --seed needs an unsigned 64-bit integer\n\n%s", USAGE)
+				os.exit(2)
+			}
+			requires_objective = true
 			i += 1
 		case "-h", "--help":
 			fmt.print(USAGE)
@@ -124,6 +146,10 @@ main :: proc() {
 	}
 
 	opb := strings.has_suffix(path, ".opb")
+	if requires_objective && !opb {
+		fmt.eprintln("loki: --opt-profile and --seed require an OPB objective")
+		os.exit(2)
+	}
 	if format == .Gophersat {
 		fmt.printf("c solving %s\n", path)
 	}
@@ -140,7 +166,14 @@ main :: proc() {
 			defer loki.model_destroy(&m)
 			libc.signal(libc.SIGINT, on_signal)
 			libc.signal(libc.SIGTERM, on_signal)
-			optimize(&m, objective, max_conflicts, max_work, time_limit, format)
+			if coverage_profile {
+				search.presolve = true
+				search.linearization_level = 2
+				search.lp_root = .Full
+				search.lp_phase = true
+				search.repair_budget = 2
+			}
+			optimize(&m, objective, &search, format)
 			return
 		}
 		f = m.formula
@@ -157,12 +190,16 @@ main :: proc() {
 		os.exit(1)
 	}
 	defer loki.formula_destroy(&f)
+	if requires_objective {
+		fmt.eprintln("loki: --opt-profile and --seed require an OPB objective")
+		os.exit(2)
+	}
 
 	s := loki.solver_make(&f)
 	defer loki.solver_destroy(&s)
-	s.max_conflicts = max_conflicts
-	s.max_deterministic_time = max_work
-	s.time_limit = time_limit
+	s.max_conflicts = search.max_conflicts
+	s.max_deterministic_time = search.max_deterministic_time
+	s.time_limit = search.time_limit
 	s.stop = &stop_requested
 	apply_env_settings(&s)
 	libc.signal(libc.SIGINT, on_signal)
@@ -178,27 +215,15 @@ main :: proc() {
 
 // optimize minimizes an OPB file's objective and prints the answer. The
 // solver settings from the environment don't apply here.
-optimize :: proc(
-	m: ^loki.Model,
-	objective: loki.Goal,
-	max_conflicts: int,
-	max_work: f64,
-	time_limit: time.Duration,
-	format: Format,
-) {
+optimize :: proc(m: ^loki.Model, objective: loki.Goal, search: ^loki.Search, format: Format) {
 	print_cost :: proc(data: rawptr, costs: []int) {
 		fmt.printf("o %d\n", costs[0])
 	}
-	search := loki.Search {
-		time_limit             = time_limit,
-		max_conflicts          = max_conflicts,
-		max_deterministic_time = max_work,
-		stop                   = &stop_requested,
-		on_solution            = print_cost,
-	}
+	search.stop = &stop_requested
+	search.on_solution = print_cost
 	n := int(m.formula.num_vars) // the file's variables; the solve adds its own
 	start := time.now()
-	result, cost, solution := loki.model_minimize(m, objective, context.allocator, &search)
+	result, cost, solution := loki.model_minimize(m, objective, context.allocator, search)
 	defer delete(solution)
 	elapsed := time.since(start)
 
