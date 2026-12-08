@@ -1,0 +1,159 @@
+/* options.c: limits, a stop from another thread, rules, assumptions, hints
+ * and ranked goals, through loki.h. Exit code 0 means every check passed. */
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "loki.h"
+
+static int failures = 0;
+
+static void check(int ok, const char *what) {
+    if (!ok) {
+        printf("FAIL: %s\n", what);
+        failures++;
+    }
+}
+
+/* 13 pigeons in 12 holes, at most one per hole as pairwise clauses: UNSAT,
+ * and far too hard to prove in a test. */
+static void pigeonhole(loki_model *m) {
+    enum { P = 13, H = 12 };
+    int32_t in[P][H];
+    for (int p = 0; p < P; p++) {
+        for (int h = 0; h < H; h++) {
+            in[p][h] = loki_new_bool(m);
+        }
+        loki_add_clause(m, in[p], H);
+    }
+    for (int h = 0; h < H; h++) {
+        for (int p = 0; p < P; p++) {
+            for (int q = p + 1; q < P; q++) {
+                int32_t pair[] = {-in[p][h], -in[q][h]};
+                loki_add_clause(m, pair, 2);
+            }
+        }
+    }
+}
+
+struct stopper {
+    loki_stop *stop;
+};
+
+static void *stop_soon(void *arg) {
+    struct timespec wait = {0, 50 * 1000 * 1000};
+    nanosleep(&wait, NULL);
+    loki_stop_request(((struct stopper *)arg)->stop);
+    return NULL;
+}
+
+static double seconds_since(struct timespec start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)(now.tv_sec - start.tv_sec) + (double)(now.tv_nsec - start.tv_nsec) / 1e9;
+}
+
+static void limits_and_stop(void) {
+    loki_model *m = loki_model_new();
+    pigeonhole(m);
+
+    loki_options o = LOKI_OPTIONS_INIT;
+    check(o.size == (int32_t)sizeof(loki_options) && o.time_limit == 0 && o.stop == NULL,
+          "LOKI_OPTIONS_INIT sets size and zeroes the rest");
+    o.max_conflicts = 100;
+    check(loki_solve_opts(m, &o) == LOKI_UNKNOWN, "a conflict limit stops the solve");
+    o.max_conflicts = 0;
+    o.time_limit = -1;
+    check(loki_solve_opts(m, &o) == LOKI_ERR_ARGUMENT, "a negative time limit is refused");
+    loki_options no_size = {0};
+    check(loki_solve_opts(m, &no_size) == LOKI_ERR_ARGUMENT, "options without a size are refused");
+
+    /* Another thread stops a solve with no limits of its own. */
+    loki_options s = LOKI_OPTIONS_INIT;
+    struct stopper st = {loki_stop_new()};
+    s.stop = st.stop;
+    pthread_t thread;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    pthread_create(&thread, NULL, stop_soon, &st);
+    check(loki_solve_opts(m, &s) == LOKI_UNKNOWN, "a stop from another thread ends the solve");
+    pthread_join(thread, NULL);
+    check(seconds_since(start) < 5, "the stop is seen soon");
+    check(loki_solve_opts(m, &s) == LOKI_UNKNOWN, "a set flag stays set");
+    loki_stop_free(st.stop);
+    loki_model_free(m);
+}
+
+static void rules_and_assumptions(void) {
+    loki_model *m = loki_model_new();
+    int32_t a = loki_new_bool(m), b = loki_new_bool(m);
+
+    int32_t only_a = loki_begin_rule(m, "only a");
+    int32_t not_b[] = {-b};
+    loki_add_clause(m, not_b, 1);
+    check(loki_end_rule(m) == LOKI_OK, "end a rule");
+    loki_begin_rule(m, "both");
+    int32_t ab[] = {a, b};
+    loki_add_linear(m, ab, NULL, 2, LOKI_EQ, 2);
+    loki_end_rule(m);
+
+    check(loki_solve(m) == LOKI_UNSAT, "the rules clash");
+    check(loki_broken_rules(m) == 2, "both rules are to blame");
+    int names = 0;
+    for (int32_t i = 0; i < loki_broken_rules(m); i++) {
+        const char *name = loki_broken_rule(m, i);
+        names += name != NULL && (strcmp(name, "only a") == 0 || strcmp(name, "both") == 0);
+    }
+    check(names == 2, "broken rules are named");
+    check(loki_failed(m, only_a) == 1, "a rule's label is a failed assumption");
+
+    loki_model *n = loki_model_new();
+    int32_t x = loki_new_bool(n), y = loki_new_bool(n);
+    int32_t not_both[] = {-x, -y};
+    loki_add_clause(n, not_both, 2);
+    int32_t both[] = {x, y};
+    check(loki_solve_assuming(n, both, 2, NULL) == LOKI_UNSAT, "assuming both is UNSAT");
+    check(loki_failed(n, x) == 1 && loki_failed(n, y) == 1, "both assumptions are to blame");
+    check(loki_solve_assuming(n, both, 1, NULL) == LOKI_SAT, "assuming x alone is SAT");
+    check(loki_value(n, y) == 0, "and y is false");
+
+    /* A whole hinted solution comes back as it is. */
+    check(loki_add_hint(n, -x) == LOKI_OK && loki_add_hint(n, y) == LOKI_OK, "add hints");
+    check(loki_solve(n) == LOKI_SAT && loki_value(n, x) == 0 && loki_value(n, y) == 1,
+          "the hints are tried first");
+    loki_model_free(n);
+    loki_model_free(m);
+}
+
+static void ranked_goals(void) {
+    loki_model *m = loki_model_new();
+    int32_t x = loki_new_int(m, 0, 9), y = loki_new_int(m, 0, 9);
+    int32_t xy[] = {x, y};
+    loki_add_int_linear(m, xy, NULL, 2, LOKI_GE, 10);
+
+    /* First the smallest x + y, then the smallest x among those. */
+    int64_t minus_y[] = {1};
+    loki_goal goals[2] = {{.vars = xy, .n_vars = 2}, {.vars = xy, .coefs = minus_y, .n_vars = 1}};
+    check(loki_minimize_lex(m, goals, 2, NULL) == LOKI_SAT, "minimize two goals");
+    int64_t v0 = -1, v1 = -1;
+    loki_goal_value(m, 0, &v0);
+    loki_goal_value(m, 1, &v1);
+    check(v0 == 10 && v1 == 1, "x + y = 10, then x = 1");
+    check(loki_optimal(m) == 1, "proven optimal");
+    int64_t bound = -1;
+    check(loki_objective_bound(m, &bound) == LOKI_OK && bound == 10, "the bound meets the cost");
+    loki_model_free(m);
+}
+
+int main(void) {
+    limits_and_stop();
+    rules_and_assumptions();
+    ranked_goals();
+    if (failures > 0) {
+        printf("%d checks failed\n", failures);
+        return 1;
+    }
+    printf("options: all checks passed\n");
+    return 0;
+}

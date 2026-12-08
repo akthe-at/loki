@@ -9,8 +9,11 @@
 package capi
 
 import loki ".."
+import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:strings"
+import "core:time"
 
 // C's int64_t carries loki's int; the two must be the same size.
 #assert(size_of(int) == size_of(i64))
@@ -29,7 +32,7 @@ ERR_COUNT :: -3 // a negative length
 ERR_NO_SOLUTION :: -4 // no solution to read: no Sat solve since the last change
 ERR_LIMIT :: -5 // the model is full: no more variables fit in an int32_t
 ERR_INT_VAR :: -6 // an integer variable the model doesn't have
-ERR_ARGUMENT :: -7 // an op that isn't LE, GE, or EQ, or an empty domain
+ERR_ARGUMENT :: -7 // a bad value: an op that isn't LE, GE or EQ, an empty domain, bad options, a rule out of place
 ERR_OVERFLOW :: -8 // numbers too large for loki's arithmetic (see loki.SUM_LIMIT)
 
 // ERROR_SIZE gives room for one message, NUL included.
@@ -39,13 +42,74 @@ LE :: 1
 GE :: 2
 EQ :: 3
 
-// Handle is what C sees as loki_model: a model plus its last solution.
+// Optimization profiles for Options.profile.
+PROFILE_DEFAULT :: 0
+PROFILE_COVERAGE :: 1 // see loki.search_coverage_profile
+
+// LIMIT_MAX is one more than the largest time_limit or max_work, in seconds,
+// that Options takes (as the CLI does): more would overflow a time.Duration.
+LIMIT_MAX :: 1e9
+
+// Handle is what C sees as loki_model: a model, a solver for it that is kept
+// from one solve to the next, and what the last call found.
 Handle :: struct {
-	model:     loki.Model,
-	solution:  []bool, // from the last loki_solve that said SAT; nil otherwise
-	objective: Maybe(int), // the objective of that solution, after loki_minimize or loki_maximize
-	error:     [ERROR_SIZE]u8, // NUL-terminated; empty after a call that succeeded
+	model:       loki.Model,
+	solver:      Maybe(loki.Solver), // for model as it was at solver_size; see solver_for
+	solver_size: Model_Size,
+	solution:    []bool, // from the last solve that said SAT; nil otherwise
+	costs:       []int, // each goal's value in that solution, after an optimization
+	optimal:     bool, // those values are proven best
+	bound:       Maybe(int), // no solution beats this on the first goal, after an optimization said SAT or UNKNOWN
+	unsat:       bool, // the last solve said UNSAT: failed and broken are its explanation
+	failed:      [dynamic]loki.Literal, // the assumptions to blame (rule labels among them)
+	broken:      [dynamic]cstring, // the names of the rules to blame, owned here
+	error:       [ERROR_SIZE]u8, // NUL-terminated; empty after a call that succeeded
 }
+
+// Model_Size is how much a model holds. A model only ever grows, so a change
+// to it, a hint included, changes its size: the kept solver must be remade.
+@(private)
+Model_Size :: struct {
+	vars, clauses, linears, int_domains, int_lits, int_linears, hints, int_hints, rules: int,
+}
+
+// Goal is loki_goal in loki.h: one objective.
+Goal :: struct {
+	lits:    [^]i32,
+	weights: [^]i64, // nil for 1 each
+	vars:    [^]i32,
+	coefs:   [^]i64, // nil for 1 each
+	n_lits:  i32,
+	n_vars:  i32,
+}
+#assert(size_of(Goal) == 40)
+
+// Stop is what C sees as loki_stop: a flag one thread sets to stop a solve
+// running on another.
+Stop :: struct {
+	requested: bool, // read and written atomically
+}
+
+// Options is loki_options in loki.h, field for field. size is the caller's
+// size_of(loki_options), so the struct can grow: a later version can tell an
+// older caller's smaller struct from its own and treat the missing fields as
+// zero. Every other zero field means no limit, seed 0 or the default profile.
+Options :: struct {
+	size:          i32, // size_of(Options) as the caller knows it
+	profile:       i32, // PROFILE_DEFAULT or PROFILE_COVERAGE (optimization only)
+	time_limit:    f64, // seconds for the whole call; 0 for none
+	max_work:      f64, // deterministic seconds (see loki.deterministic_time); 0 for none
+	max_conflicts: i64, // for the whole call; 0 for none
+	seed:          u64, // for LNS's random choices (optimization only)
+	stop:          ^Stop, // nil for none
+}
+#assert(size_of(Options) == 48)
+#assert(offset_of(Options, time_limit) == 8)
+#assert(offset_of(Options, stop) == 40)
+
+// OPTIONS_SIZES are the sizes loki_options has had; read_options takes any.
+@(private)
+OPTIONS_SIZES :: [?]i32{48}
 
 // Bound is which literal int_literal makes.
 @(private)
@@ -86,7 +150,12 @@ loki_model_free :: proc "c" (h: ^Handle) {
 	if h == nil {
 		return
 	}
-	delete(h.solution)
+	forget_solution(h)
+	delete(h.failed)
+	delete(h.broken)
+	if s, ok := &h.solver.?; ok {
+		loki.solver_destroy(s)
+	}
 	loki.model_destroy(&h.model)
 	free(h)
 }
@@ -140,23 +209,229 @@ loki_add_clause :: proc "c" (h: ^Handle, lits: [^]i32, n: i32) -> i32 {
 // for loki_value to read.
 @(export)
 loki_solve :: proc "c" (h: ^Handle) -> i32 {
+	return loki_solve_assuming(h, nil, 0, nil)
+}
+
+// loki_solve_opts is loki_solve within the limits of opts (nil for none). A
+// limit or a stop ends it with UNKNOWN. seed and profile don't apply. Errors:
+// ERR_NULL for a nil h, ERR_ARGUMENT for bad options (see read_options).
+@(export)
+loki_solve_opts :: proc "c" (h: ^Handle, opts: ^Options) -> i32 {
+	return loki_solve_assuming(h, nil, 0, opts)
+}
+
+// loki_solve_assuming is loki_solve_opts with lits[0..n-1] held true for this
+// solve only. h keeps its solver from one solve to the next while the model
+// stays the same, so what it learned carries over. On UNSAT, loki_failed and
+// loki_broken_rule say which assumptions and rules to blame. Errors: those of
+// loki_solve_opts and read_lits.
+@(export)
+loki_solve_assuming :: proc "c" (h: ^Handle, lits: [^]i32, n: i32, opts: ^Options) -> i32 {
 	context = capi_context()
 	if h == nil {
 		return ERR_NULL
 	}
 	begin(h)
+	search: loki.Search
+	if code := read_options(h, #procedure, opts, &search); code != OK {
+		return code
+	}
+	assumptions, code := read_lits(h, #procedure, lits, n)
+	if code != OK {
+		return code
+	}
+	defer delete(assumptions)
 	forget_solution(h)
 
-	result, solution := loki.model_solve(&h.model)
+	s := solver_for(h)
+	result, solution := loki.model_solver_solve(&h.model, s, assumptions, context.allocator, &search)
 	#partial switch result {
 	case .Sat:
 		h.solution = solution
 		return SAT
 	case .Unsat:
+		h.unsat = true
+		for f in s.failed_assumptions {
+			append(&h.failed, f)
+			if name, is_rule := loki.model_rule_name(&h.model, f); is_rule {
+				append(&h.broken, strings.clone_to_cstring(name))
+			}
+		}
 		return UNSAT
 	case:
 		return UNKNOWN
 	}
+}
+
+// solver_for returns h's kept solver, made anew if the model has changed
+// since it was made.
+@(private)
+solver_for :: proc(h: ^Handle) -> ^loki.Solver {
+	size := model_size(&h.model)
+	if s, ok := &h.solver.?; ok {
+		if size == h.solver_size {
+			return s
+		}
+		loki.solver_destroy(s)
+	}
+	h.solver = loki.model_solver_make(&h.model)
+	h.solver_size = size
+	return &h.solver.?
+}
+
+@(private)
+model_size :: proc(m: ^loki.Model) -> Model_Size {
+	f := &m.formula
+	return {
+		vars = int(f.num_vars),
+		clauses = len(f.clauses),
+		linears = len(f.linears),
+		int_domains = len(f.int_domains),
+		int_lits = len(f.int_lits),
+		int_linears = len(f.int_linears),
+		hints = len(m.hints),
+		int_hints = len(m.int_hints),
+		rules = len(m.rules),
+	}
+}
+
+// loki_failed returns 1 if lit is one of the assumptions the last solve, which
+// said UNSAT, blames, and 0 if not. Errors: ERR_NULL, ERR_LITERAL,
+// ERR_NO_SOLUTION if the last solve didn't say UNSAT.
+@(export)
+loki_failed :: proc "c" (h: ^Handle, lit: i32) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	l, ok := to_literal(h, lit)
+	if !ok {
+		return fail_literal(h, #procedure, lit)
+	}
+	if !h.unsat {
+		return fail(h, ERR_NO_SOLUTION, #procedure, "the last solve didn't say UNSAT")
+	}
+	for f in h.failed {
+		if f == l {
+			return 1
+		}
+	}
+	return 0
+}
+
+// loki_broken_rules returns how many rules the last solve, which said UNSAT,
+// blames: loki_broken_rule reads their names. 0 means the model is UNSAT
+// without any rule (or only the assumptions are to blame). Errors: ERR_NULL,
+// ERR_NO_SOLUTION if the last solve didn't say UNSAT.
+@(export)
+loki_broken_rules :: proc "c" (h: ^Handle) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if !h.unsat {
+		return fail(h, ERR_NO_SOLUTION, #procedure, "the last solve didn't say UNSAT")
+	}
+	return i32(len(h.broken))
+}
+
+// loki_broken_rule returns the name of broken rule i, from 0 up to
+// loki_broken_rules. The string belongs to h and lasts until its next solve
+// or change. On an error it returns nil: a nil h, an i out of range, or no
+// UNSAT to explain (see loki_last_error).
+@(export)
+loki_broken_rule :: proc "c" (h: ^Handle, i: i32) -> cstring {
+	context = capi_context()
+	if h == nil {
+		return nil
+	}
+	begin(h)
+	if !h.unsat {
+		fail(h, ERR_NO_SOLUTION, #procedure, "the last solve didn't say UNSAT")
+		return nil
+	}
+	if i < 0 || int(i) >= len(h.broken) {
+		fail(h, ERR_ARGUMENT, #procedure, "no broken rule %d of %d", i, len(h.broken))
+		return nil
+	}
+	return h.broken[i]
+}
+
+// loki_begin_rule starts a rule called name and returns its label: the
+// clauses and sums added until loki_end_rule hold only while the label is
+// true, and every solve assumes it. When a solve says UNSAT, loki_broken_rule
+// names the rules to blame. Errors: ERR_NULL (h or name); ERR_ARGUMENT if a
+// rule is already open (they don't nest); ERR_LIMIT. h keeps a copy of name.
+@(export)
+loki_begin_rule :: proc "c" (h: ^Handle, name: cstring) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if name == nil {
+		return fail(h, ERR_NULL, #procedure, "name is NULL")
+	}
+	if h.model.in_rule {
+		return fail(h, ERR_ARGUMENT, #procedure, "a rule is already open: rules don't nest")
+	}
+	if !has_room(h, 1) {
+		return fail(h, ERR_LIMIT, #procedure, "too many variables")
+	}
+	forget_solution(h)
+	return to_dimacs(loki.begin_rule(&h.model, string(name)))
+}
+
+// loki_end_rule ends the rule loki_begin_rule started and returns OK.
+// Errors: ERR_NULL, ERR_ARGUMENT if no rule is open.
+@(export)
+loki_end_rule :: proc "c" (h: ^Handle) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if !h.model.in_rule {
+		return fail(h, ERR_ARGUMENT, #procedure, "no rule is open")
+	}
+	loki.end_rule(&h.model)
+	return OK
+}
+
+// loki_add_hint suggests making lit true: the solves try it first. A hint is
+// only a start, never a constraint, so the last solution stays. Errors:
+// ERR_NULL, ERR_LITERAL.
+@(export)
+loki_add_hint :: proc "c" (h: ^Handle, lit: i32) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	l, ok := to_literal(h, lit)
+	if !ok {
+		return fail_literal(h, #procedure, lit)
+	}
+	loki.add_bool_hint(&h.model, l, true)
+	return OK
+}
+
+// loki_add_int_hint suggests value for integer variable x. See loki_add_hint.
+// Errors: ERR_NULL, ERR_INT_VAR.
+@(export)
+loki_add_int_hint :: proc "c" (h: ^Handle, x: i32, value: i64) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if !int_var_ok(h, x) {
+		return fail_int_var(h, #procedure, x)
+	}
+	loki.add_int_hint(&h.model, loki.Int_Var(x), int(value))
+	return OK
 }
 
 // loki_value returns 1 if lit is true in h's last solution and 0 if it's
@@ -195,13 +470,105 @@ to_literal :: proc(h: ^Handle, x: i32) -> (loki.Literal, bool) {
 	return loki.lit_from_dimacs(int(x)), true
 }
 
-// forget_solution drops h's last solution and its objective.
-// no longer be a solution.
+// forget_solution drops what the last solve found: its solution, the goals'
+// values, what is known about the optimum and the explanation of an UNSAT.
+// After a change to the model they may be wrong.
 @(private)
 forget_solution :: proc(h: ^Handle) {
 	delete(h.solution)
 	h.solution = nil
-	h.objective = nil
+	delete(h.costs)
+	h.costs = nil
+	h.optimal = false
+	h.bound = nil
+	h.unsat = false
+	clear(&h.failed)
+	for name in h.broken {
+		delete(name)
+	}
+	clear(&h.broken)
+}
+
+// read_options turns opts into search's settings and returns OK. A nil opts
+// leaves search as it is: no limits. Errors (ERR_ARGUMENT): a time_limit or
+// max_work that is negative, not a number or LIMIT_MAX or more; a negative
+// max_conflicts; a profile that isn't PROFILE_DEFAULT or PROFILE_COVERAGE.
+@(private)
+read_options :: proc(h: ^Handle, caller: string, opts: ^Options, search: ^loki.Search) -> i32 {
+	if opts == nil {
+		return OK
+	}
+	known := false
+	for size in OPTIONS_SIZES {
+		known ||= opts.size == size
+	}
+	if !known {
+		return fail(
+			h,
+			ERR_ARGUMENT,
+			caller,
+			"options size %d is not sizeof(loki_options) (%d): set it, or use LOKI_OPTIONS_INIT",
+			opts.size,
+			size_of(Options),
+		)
+	}
+	// Written so that NaN fails too.
+	if !(opts.time_limit >= 0 && opts.time_limit < LIMIT_MAX) {
+		return fail(h, ERR_ARGUMENT, caller, "time_limit %v is not 0 or more seconds below 1e9", opts.time_limit)
+	}
+	if !(opts.max_work >= 0 && opts.max_work < LIMIT_MAX) {
+		return fail(h, ERR_ARGUMENT, caller, "max_work %v is not 0 or more below 1e9", opts.max_work)
+	}
+	if opts.max_conflicts < 0 {
+		return fail(h, ERR_ARGUMENT, caller, "negative max_conflicts %d", opts.max_conflicts)
+	}
+	switch opts.profile {
+	case PROFILE_DEFAULT:
+	case PROFILE_COVERAGE:
+		loki.search_coverage_profile(search)
+	case:
+		return fail(
+			h,
+			ERR_ARGUMENT,
+			caller,
+			"profile %d is not LOKI_PROFILE_DEFAULT or LOKI_PROFILE_COVERAGE",
+			opts.profile,
+		)
+	}
+
+	search.time_limit = time.Duration(opts.time_limit * f64(time.Second))
+	search.max_deterministic_time = opts.max_work
+	search.max_conflicts = int(opts.max_conflicts)
+	search.seed = opts.seed
+	if opts.stop != nil {
+		search.stop = &opts.stop.requested
+	}
+	return OK
+}
+
+// loki_stop_new returns a new stop flag, not yet set, or nil if out of memory.
+// Free it with loki_stop_free.
+@(export)
+loki_stop_new :: proc "c" () -> ^Stop {
+	context = capi_context()
+	return new(Stop)
+}
+
+// loki_stop_request sets s. Any thread may call it at any time: a solve whose
+// options hold s stops soon after, and one that starts later stops at once.
+// A nil s does nothing.
+@(export)
+loki_stop_request :: proc "c" (s: ^Stop) {
+	if s != nil {
+		intrinsics.atomic_store(&s.requested, true)
+	}
+}
+
+// loki_stop_free frees s. No solve may still be using it. A nil s does nothing.
+@(export)
+loki_stop_free :: proc "c" (s: ^Stop) {
+	context = capi_context()
+	free(s)
 }
 
 // fail records the message for an error in h and returns code. caller is the
@@ -446,68 +813,90 @@ loki_int_value :: proc "c" (h: ^Handle, x: i32, value: ^i64) -> i32 {
 	return OK
 }
 
-// optimize is loki_minimize and loki_maximize: the objective is the sum of
-// weights[i] over the true lits[i], plus the sum of coefs[i] * vars[i]. On SAT
-// the best solution is kept, and its objective for loki_objective_value.
-// Errors: those of read_lits and read_int_vars; ERR_OVERFLOW if the
-// objective doesn't fit (see loki.goal_fits); ERR_LIMIT if the integer
-// variable the objective needs wouldn't fit.
+// optimize is every loki_minimize and loki_maximize: it minimizes the goals
+// in priority order (loki.model_minimize_lex), or maximizes the one goal. A
+// goal is the sum of weights[i] over the true lits[i], plus the sum of
+// coefs[i] * vars[i]. On SAT the best solution is kept, with each goal's
+// value for loki_goal_value. Errors: ERR_ARGUMENT for bad options or no goal;
+// those of read_lits and read_int_vars; ERR_OVERFLOW if a goal doesn't fit
+// (see loki.goal_fits); ERR_LIMIT if the integer variables the goals need
+// wouldn't fit. Nothing changes on an error.
 @(private)
-optimize :: proc(
-	h: ^Handle,
-	caller: string,
+optimize :: proc(h: ^Handle, caller: string, in_goals: []Goal, maximize: bool, opts: ^Options) -> i32 {
+	search: loki.Search
+	if code := read_options(h, caller, opts, &search); code != OK {
+		return code
+	}
+	if len(in_goals) == 0 {
+		return fail(h, ERR_ARGUMENT, caller, "no goals")
+	}
+	goals := make([]loki.Goal, len(in_goals))
+	defer {
+		for g in goals {
+			delete(g.lits)
+			delete(g.vars)
+		}
+		delete(goals)
+	}
+	for in_goal, i in in_goals {
+		code: i32
+		goals[i].lits, code = read_lits(h, caller, in_goal.lits, in_goal.n_lits)
+		if code != OK {
+			return code
+		}
+		goals[i].vars, code = read_int_vars(h, caller, in_goal.vars, in_goal.n_vars)
+		if code != OK {
+			return code
+		}
+		w, a := in_goal.weights, in_goal.coefs
+		goals[i].weights = transmute([]int)(w[:in_goal.n_lits] if w != nil else nil)
+		goals[i].coefs = transmute([]int)(a[:in_goal.n_vars] if a != nil else nil)
+		if !loki.goal_fits(&h.model, goals[i]) {
+			return fail(h, ERR_OVERFLOW, caller, "goal %d too large: see LOKI_SUM_LIMIT", i)
+		}
+	}
+	if len(h.model.ints) + len(goals) > int(max(i32)) {
+		return fail(h, ERR_LIMIT, caller, "too many integer variables")
+	}
+
+	forget_solution(h)
+	result: loki.Result
+	solution: []bool
+	if maximize {
+		value: int
+		result, value, solution = loki.model_maximize(&h.model, goals[0], context.allocator, &search)
+		if result == .Sat {
+			h.costs = make([]int, 1)
+			h.costs[0] = value
+		}
+	} else {
+		result, h.costs, solution = loki.model_minimize_lex(&h.model, goals, context.allocator, &search)
+	}
+	#partial switch result {
+	case .Sat:
+		h.solution = solution
+		h.optimal = search.optimal
+		h.bound = search.bound
+		return SAT
+	case .Unsat:
+		return UNSAT
+	case:
+		h.bound = search.bound
+		return UNKNOWN
+	}
+}
+
+// one_goal is the loki_goal for loki_minimize's and loki_maximize's arguments.
+@(private)
+one_goal :: proc "contextless" (
 	lits: [^]i32,
 	weights: [^]i64,
 	n_lits: i32,
 	vars: [^]i32,
 	coefs: [^]i64,
 	n_vars: i32,
-	maximize: bool,
-) -> i32 {
-	c, code := read_lits(h, caller, lits, n_lits)
-	if code != OK {
-		return code
-	}
-	defer delete(c)
-	xs: []loki.Int_Var
-	xs, code = read_int_vars(h, caller, vars, n_vars)
-	if code != OK {
-		return code
-	}
-	defer delete(xs)
-
-	goal := loki.Goal {
-		lits    = c,
-		weights = transmute([]int)(weights[:n_lits] if weights != nil else nil),
-		vars    = xs,
-		coefs   = transmute([]int)(coefs[:n_vars] if coefs != nil else nil),
-	}
-	if !loki.goal_fits(&h.model, goal) {
-		return fail(h, ERR_OVERFLOW, caller, "objective too large: see LOKI_SUM_LIMIT")
-	}
-	if len(h.model.ints) >= int(max(i32)) {
-		return fail(h, ERR_LIMIT, caller, "too many integer variables")
-	}
-
-	forget_solution(h)
-	result: loki.Result
-	value: int
-	solution: []bool
-	if maximize {
-		result, value, solution = loki.model_maximize(&h.model, goal)
-	} else {
-		result, value, solution = loki.model_minimize(&h.model, goal)
-	}
-	#partial switch result {
-	case .Sat:
-		h.solution = solution
-		h.objective = value
-		return SAT
-	case .Unsat:
-		return UNSAT
-	case:
-		return UNKNOWN
-	}
+) -> [1]Goal {
+	return {{lits = lits, weights = weights, n_lits = n_lits, vars = vars, coefs = coefs, n_vars = n_vars}}
 }
 
 // loki_minimize solves h for the smallest objective. See optimize. Each call
@@ -522,12 +911,7 @@ loki_minimize :: proc "c" (
 	coefs: [^]i64,
 	n_vars: i32,
 ) -> i32 {
-	context = capi_context()
-	if h == nil {
-		return ERR_NULL
-	}
-	begin(h)
-	return optimize(h, #procedure, lits, weights, n_lits, vars, coefs, n_vars, false)
+	return loki_minimize_opts(h, lits, weights, n_lits, vars, coefs, n_vars, nil)
 }
 
 // loki_maximize solves h for the largest objective. See optimize. Each call
@@ -542,17 +926,81 @@ loki_maximize :: proc "c" (
 	coefs: [^]i64,
 	n_vars: i32,
 ) -> i32 {
+	return loki_maximize_opts(h, lits, weights, n_lits, vars, coefs, n_vars, nil)
+}
+
+// loki_minimize_opts is loki_minimize within the limits and settings of opts
+// (nil for none). A limit or a stop ends it with SAT and the best solution so
+// far (loki_optimal says 0), or UNKNOWN if it found none. Errors: those of
+// loki_minimize, ERR_ARGUMENT for bad options (see read_options).
+@(export)
+loki_minimize_opts :: proc "c" (
+	h: ^Handle,
+	lits: [^]i32,
+	weights: [^]i64,
+	n_lits: i32,
+	vars: [^]i32,
+	coefs: [^]i64,
+	n_vars: i32,
+	opts: ^Options,
+) -> i32 {
 	context = capi_context()
 	if h == nil {
 		return ERR_NULL
 	}
 	begin(h)
-	return optimize(h, #procedure, lits, weights, n_lits, vars, coefs, n_vars, true)
+	goal := one_goal(lits, weights, n_lits, vars, coefs, n_vars)
+	return optimize(h, #procedure, goal[:], false, opts)
+}
+
+// loki_maximize_opts is loki_maximize with options. See loki_minimize_opts.
+@(export)
+loki_maximize_opts :: proc "c" (
+	h: ^Handle,
+	lits: [^]i32,
+	weights: [^]i64,
+	n_lits: i32,
+	vars: [^]i32,
+	coefs: [^]i64,
+	n_vars: i32,
+	opts: ^Options,
+) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	goal := one_goal(lits, weights, n_lits, vars, coefs, n_vars)
+	return optimize(h, #procedure, goal[:], true, opts)
+}
+
+// loki_minimize_lex minimizes goals[0..n-1] in priority order: goals[0]
+// first, then goals[1] among the solutions where goals[0] is at its best, and
+// so on. To maximize a goal, negate its weights and coefs. loki_goal_value
+// reads each goal's value; loki_objective_value, loki_optimal and
+// loki_objective_bound are about goals[0] (loki_optimal about all of them).
+// Errors: those of loki_minimize_opts, ERR_NULL for a NULL goals with n > 0,
+// ERR_COUNT for n < 0, ERR_ARGUMENT for n == 0. Each call adds one integer
+// variable and one constraint per goal to h.
+@(export)
+loki_minimize_lex :: proc "c" (h: ^Handle, goals: [^]Goal, n: i32, opts: ^Options) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if n < 0 {
+		return fail(h, ERR_COUNT, #procedure, "negative length %d", n)
+	}
+	if goals == nil && n > 0 {
+		return fail(h, ERR_NULL, #procedure, "goals is NULL")
+	}
+	return optimize(h, #procedure, goals[:n], false, opts)
 }
 
 // loki_objective_value writes the objective of h's last solution to value and
-// returns OK. Errors: ERR_NULL (h or value); ERR_NO_SOLUTION unless the last
-// solution came from loki_minimize or loki_maximize.
+// returns OK: after loki_minimize_lex, goals[0]'s. Errors: ERR_NULL (h or
+// value); ERR_NO_SOLUTION unless the last solution came from an optimization.
 @(export)
 loki_objective_value :: proc "c" (h: ^Handle, value: ^i64) -> i32 {
 	context = capi_context()
@@ -560,20 +1008,74 @@ loki_objective_value :: proc "c" (h: ^Handle, value: ^i64) -> i32 {
 		return ERR_NULL
 	}
 	begin(h)
-	if value == nil {
-		return fail(h, ERR_NULL, #procedure, "value is NULL")
-	}
-	objective, ok := h.objective.?
-	if !ok {
-		return fail(
-			h,
-			ERR_NO_SOLUTION,
-			#procedure,
-			"no objective value: minimize or maximize first",
-		)
-	}
+	return goal_value(h, #procedure, 0, value)
+}
 
-	value^ = i64(objective)
+// loki_goal_value writes goal k's value in h's last solution to value and
+// returns OK. Goal 0 is the only one after loki_minimize and loki_maximize.
+// Errors: ERR_NULL (h or value); ERR_NO_SOLUTION unless the last solution came
+// from an optimization; ERR_ARGUMENT for a k it didn't have.
+@(export)
+loki_goal_value :: proc "c" (h: ^Handle, k: i32, value: ^i64) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	return goal_value(h, #procedure, k, value)
+}
+
+@(private)
+goal_value :: proc(h: ^Handle, caller: string, k: i32, value: ^i64) -> i32 {
+	if value == nil {
+		return fail(h, ERR_NULL, caller, "value is NULL")
+	}
+	if h.costs == nil {
+		return fail(h, ERR_NO_SOLUTION, caller, "no objective value: minimize or maximize first")
+	}
+	if k < 0 || int(k) >= len(h.costs) {
+		return fail(h, ERR_ARGUMENT, caller, "no goal %d of %d", k, len(h.costs))
+	}
+	value^ = i64(h.costs[k])
+	return OK
+}
+
+// loki_optimal returns 1 if the objective of h's last solution is proven the
+// best, and 0 if a limit or a stop came first. Errors: ERR_NULL;
+// ERR_NO_SOLUTION unless the last solution came from an optimization.
+@(export)
+loki_optimal :: proc "c" (h: ^Handle) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if h.costs == nil {
+		return fail(h, ERR_NO_SOLUTION, #procedure, "no objective value: minimize or maximize first")
+	}
+	return 1 if h.optimal else 0
+}
+
+// loki_objective_bound writes the best objective any solution could have to
+// bound and returns OK: when minimizing, none costs less; when maximizing,
+// none is worth more. It equals the objective value once that is optimal.
+// Errors: ERR_NULL (h or bound); ERR_NO_SOLUTION unless the last call to
+// change h was an optimization and it said SAT or UNKNOWN.
+@(export)
+loki_objective_bound :: proc "c" (h: ^Handle, bound: ^i64) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if bound == nil {
+		return fail(h, ERR_NULL, #procedure, "bound is NULL")
+	}
+	b, ok := h.bound.?
+	if !ok {
+		return fail(h, ERR_NO_SOLUTION, #procedure, "no bound: minimize or maximize first")
+	}
+	bound^ = i64(b)
 	return OK
 }
 

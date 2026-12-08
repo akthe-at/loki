@@ -431,6 +431,18 @@ Search :: struct {
 	lns_deterministic_time:         f64, // the part of deterministic_time LNS tries took
 }
 
+// search_coverage_profile turns on the coverage optimization profile: presolve,
+// level-2 linearization, a full root LP, LP-guided Boolean decisions and two
+// work units of exact repair for one-slot gaps. The CLI's --opt-profile
+// coverage and the C API's LOKI_PROFILE_COVERAGE both use it.
+search_coverage_profile :: proc(search: ^Search) {
+	search.presolve = true
+	search.linearization_level = 2
+	search.lp_root = .Full
+	search.lp_phase = true
+	search.repair_budget = 2
+}
+
 // model_minimize_lex minimizes several goals in priority order: goals[0]
 // first, then goals[1] among the solutions where goals[0] is at its optimum,
 // and so on. It adds one constraint and one integer variable per goal to m,
@@ -931,22 +943,9 @@ model_explain :: proc(
 	solution: []bool,
 	broken: []string,
 ) {
-
-	s := solver_make(&m.formula)
+	s := model_solver_make(m)
 	defer solver_destroy(&s)
-	hints_apply(m, &s)
-
-	labels := make([]Literal, len(m.rules))
-	defer delete(labels)
-	for r, i in m.rules {
-		labels[i] = r.label
-	}
-
-	result = solve_with_assumptions(&s, labels)
-	if result == .Sat {
-		solution = solve_solution(m, &s, allocator)
-		return
-	}
+	result, solution = model_solver_solve(m, &s, nil, allocator)
 	if result != .Unsat {
 		return
 	}
@@ -954,15 +953,79 @@ model_explain :: proc(
 	// the failed labels, as rule names
 	broken = make([]string, len(s.failed_assumptions), allocator)
 	for f, i in s.failed_assumptions {
-		for r in m.rules {
-			if r.label == f {
-				broken[i] = r.name
-				break
-			}
+		broken[i], _ = model_rule_name(m, f)
+	}
+	return result, solution, broken
+}
+
+// model_rule_name returns the name of the rule whose label is l, and false if
+// no rule has that label. The name belongs to m.
+model_rule_name :: proc(m: ^Model, l: Literal) -> (string, bool) {
+	for r in m.rules {
+		if r.label == l {
+			return r.name, true
 		}
 	}
+	return "", false
+}
 
-	return result, solution, broken
+// model_solver_make returns a solver for m as it is now, with m's hints as
+// its first phases. Solve it with model_solver_solve, as many times as you
+// like: what it learns in one solve speeds up the next. It only fits m as it
+// was when made, so after any change to m (model_solver_solve can make one:
+// see there) make a new one. Free it with solver_destroy.
+model_solver_make :: proc(m: ^Model, allocator := context.allocator) -> Solver {
+	s := solver_make(&m.formula, allocator)
+	hints_apply(m, &s)
+	return s
+}
+
+// model_solver_solve solves s, made by model_solver_make for m, with every
+// rule in force and the assumptions (literals held true for this solve only).
+// On .Sat, solution[v] gives the value of variable v; the caller frees it with
+// delete. Reading an integer's value can add a literal to m, and then s no
+// longer fits m. On .Unsat, s.failed_assumptions holds the rule labels and
+// assumptions to blame (see model_rule_name); it is empty when m is Unsat
+// with none of them. search, if given, sets the limits for this solve
+// (time_limit, max_conflicts, max_deterministic_time, stop; the optimization
+// settings don't apply) and gets its conflicts and deterministic_time. A
+// limit ends the call with .Unknown.
+model_solver_solve :: proc(
+	m: ^Model,
+	s: ^Solver,
+	assumptions: []Literal,
+	allocator := context.allocator,
+	search: ^Search = nil,
+) -> (
+	result: Result,
+	solution: []bool,
+) {
+	start_conflicts, start_work := s.conflicts, deterministic_time(s)
+	if search != nil {
+		s.time_limit = search.time_limit
+		s.max_conflicts = search.max_conflicts
+		s.max_deterministic_time = search.max_deterministic_time
+		s.stop = search.stop
+	}
+	defer if search != nil {
+		search.conflicts = s.conflicts - start_conflicts
+		search.deterministic_time = deterministic_time(s) - start_work
+		// s may outlive search, and its stop flag with it.
+		s.time_limit, s.max_conflicts, s.max_deterministic_time, s.stop = 0, 0, 0, nil
+	}
+
+	all := make([]Literal, len(m.rules) + len(assumptions))
+	defer delete(all)
+	for r, i in m.rules {
+		all[i] = r.label
+	}
+	copy(all[len(m.rules):], assumptions)
+
+	result = solve_with_assumptions(s, all)
+	if result == .Sat {
+		solution = solve_solution(m, s, allocator)
+	}
+	return result, solution
 }
 
 // solve_solution is the solution s found for m, as model_solution makes it.
@@ -992,30 +1055,21 @@ model_destroy :: proc(m: ^Model) {
 
 // model_solve solves m with every rule in force. The formula is left unchanged.
 // On .Sat, solution[v] gives the value of variable v (zero-based).
-// The caller owns the solution and frees it with delete.
+// The caller owns the solution and frees it with delete. search, if given,
+// sets the limits (time_limit, max_conflicts, max_deterministic_time, stop;
+// the optimization settings don't apply) and gets conflicts and
+// deterministic_time. A limit ends the call with .Unknown.
 model_solve :: proc(
 	m: ^Model,
 	allocator := context.allocator,
+	search: ^Search = nil,
 ) -> (
 	result: Result,
 	solution: []bool,
 ) {
-
-	s := solver_make(&m.formula)
+	s := model_solver_make(m)
 	defer solver_destroy(&s)
-	hints_apply(m, &s)
-
-	labels := make([]Literal, len(m.rules))
-	defer delete(labels)
-	for r, i in m.rules {
-		labels[i] = r.label
-	}
-
-	result = solve_with_assumptions(&s, labels)
-	if result == .Sat {
-		solution = solve_solution(m, &s, allocator)
-	}
-	return result, solution
+	return model_solver_solve(m, &s, nil, allocator, search)
 }
 
 // Linear_Op is how add_linear compares the sum with k.

@@ -34,7 +34,11 @@ Clause minimization made loki about 18% faster overall (22.5 s → 18.4 s for al
 
 ## using it
 
-You need [Odin](https://odin-lang.org/) (I'm currently using `dev-2026-11` nightly).
+You need [Odin](https://odin-lang.org/) `dev-2026-12` and [zig](https://ziglang.org) (0.17), which does every C compile and link: Odin links through `scripts/zig-cc`, cgo and the C tests use it as `CC`. The scripts set that up themselves (`scripts/env.sh`); by hand, point Odin at it once:
+
+```sh
+export ODIN_CLANG_PATH=$PWD/scripts/zig-cc
+```
 
 ### command line
 
@@ -102,10 +106,17 @@ If you want more control (settings like restarts, phase saving or clause minimiz
 loki builds as a shared library with a C API, so other languages can use it too:
 
 ```sh
-scripts/test_c.sh       # builds build/libloki.so and runs the C tests
+scripts/test_c.sh # builds build/libloki.so and runs the C tests
 ```
 
 From C, include `include/loki.h` and link with `-lloki`. Every function checks its arguments and returns an error code instead of crashing your program; `loki_last_error(m)` says what went wrong.
+
+Everything the CLI's flags do is there too, plus a few things the CLI can't do:
+
+- **limits and stopping**: `loki_solve_opts`, `loki_minimize_opts` and friends take a `loki_options` (start from `LOKI_OPTIONS_INIT`): a time limit, deterministic work, conflicts, the seed, the coverage profile, and a `loki_stop` flag another thread can set. A stopped optimization keeps its best solution; `loki_optimal` and `loki_objective_bound` say how good it is.
+- **why is it Unsat?**: `loki_begin_rule` / `loki_end_rule` name groups of constraints, and `loki_broken_rule` names the ones that clash. `loki_solve_assuming` tries assumptions, and `loki_failed` says which ones are to blame. A model keeps its solver between solves while it doesn't change, so what it learned carries over.
+- **hints**: `loki_add_hint` and `loki_add_int_hint`, say last week's roster.
+- **ranked goals**: `loki_minimize_lex` minimizes several goals in priority order.
 
 From Python there's no compiler involved: `python/loki.py` loads the library with `ctypes`.
 
@@ -123,6 +134,8 @@ with Model() as m:
         print(m.value(a), m.value(b))  # False True
 ```
 
+Limits are keyword arguments (`m.minimize(lits, time_limit=25, profile="coverage")`), and a `Stop()` passed as `stop=` ends a solve from another thread. There's `solve(assumptions)` with `failed`, `with m.rule("name"):` with `broken_rules()`, `add_hint`, and `minimize_lex([Goal(...), ...])`.
+
 ```sh
 python3 python/examples/sudoku.py
 python3 python/examples/nqueens.py 30
@@ -130,7 +143,13 @@ python3 python/examples/nqueens.py 30
 
 ### from Go
 
-The Go package in `go/` links `build/libloki.a` straight into your program through cgo, so there's no shared library to ship alongside it. `scripts/test_go.sh` builds the library and runs the tests.
+The Go package in `go/` links a static `libloki.a` straight into your program through cgo, so there's no shared library to ship alongside it. The archives for linux/amd64 and linux/arm64 are committed in `go/lib` (with the header in `go/include`), so you don't need Odin, only a C compiler for cgo:
+
+```sh
+go get github.com/akthe-at/loki/go
+```
+
+They're rebuilt by `scripts/build_go_lib.sh` after any change to the Odin code or `loki.h`; the build is reproducible, and `scripts/test_go.sh` fails if the committed ones are out of date. The Go module lives in a subfolder, so its versions are tags like `go/v0.2.0`.
 
 ```go
 m := loki.NewModel()
@@ -140,11 +159,23 @@ b, _ := m.NewBool()
 _ = m.AddClause(a, b) // a or b
 ```
 
+Limits, the optimization profile and cancellation go through a context and `Options`, like the CLI's flags. A limit or a done context ends an optimization with the best solution so far:
+
+```go
+ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+defer cancel()
+r, err := m.MinimizeContext(ctx, loki.Goal{Lits: missed}, &loki.Options{Profile: loki.ProfileCoverage})
+// r == loki.Sat: ObjectiveValue is the best cost found, Optimal says whether
+// it's proven, ObjectiveBound how low it could still go.
+```
+
+The rest of the C API is there too: `Rule` / `BrokenRules` and `SolveAssuming` / `Failed` to find out why a model is Unsat, `AddHint` and `AddIntHint`, and `MinimizeLex` for goals in priority order.
+
 With [zig](https://ziglang.org) as the C compiler you get one static musl binary that runs on Alpine or in a `FROM scratch` image:
 
 ```sh
 CGO_ENABLED=1 CC="zig cc -target x86_64-linux-musl" \
-	go build -ldflags '-linkmode external -extldflags -static' ./examples/nqueens
+  go build -ldflags '-linkmode external -extldflags -static' ./examples/nqueens
 ```
 
 ### building a model
@@ -257,7 +288,10 @@ scripts/bench.sh                  # run them all and check every answer
 scripts/test_c.sh                 # test the c api
 scripts/test_python.sh            # test the python bindings
 scripts/test_go.sh                # the Go binding, and a static musl build with zig
+scripts/build_go_lib.sh           # rebuild go/lib and go/include after a change
 ```
+
+The two `odin test` lines need `ODIN_CLANG_PATH` set (see [using it](#using-it)); the scripts set it themselves.
 
 ## what I'm working on / towards
 
@@ -273,9 +307,9 @@ scripts/test_go.sh                # the Go binding, and a static musl build with
 - [x] opt-in Boolean branching guidance from the LP solution (`lp_phase` and `.Full_Guided`)
 - [x] a faster LP: bound flipping, cost perturbation, a sparse LU of its basis, dual steepest-edge pricing, and values updated after each pivot
 - [x] root CG and MIR cuts at linearization level 2
+- [x] a C API, so it can be used from other languages
 - [ ] make LP guidance selective by using it when the relaxation covers enough of the model and has a usable value for the selected variable
 - [ ] improve root row selection and cut selection to reduce time to a verified optimum on hard optimization models
-- [x] a C API, so it can be used from other languages
 
 My overall performance goal is to try and get something nearly on par with CP-SAT. Compare time to the first feasible solution and to a verified optimum across seeds and model families. Because of this...for now...we will keep `.Capped` as the default root policy and `lp_phase` off while testing whether stronger LP search improves those results reliably.
 

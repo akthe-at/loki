@@ -1,6 +1,14 @@
 // Package loki is a Go binding to loki, a constraint solver written in Odin.
 // It calls loki's C API (include/loki.h) through cgo, linked statically from
-// build/libloki.a (scripts/test_go.sh builds it).
+// lib/<os>_<arch>/libloki.a. Those archives are committed, built for
+// linux/amd64 and linux/arm64 by scripts/build_go_lib.sh, so `go get` needs
+// only a C compiler for cgo, not Odin.
+//
+// Solves take a context and Options: a limit or the context ending stops a
+// solve, and an optimization then keeps the best solution so far. Rules
+// (BeginRule) and assumptions (SolveAssuming) explain why a model is Unsat,
+// hints (AddHint) give the search a place to start, and MinimizeLex ranks
+// several goals.
 //
 // Boolean variables are Lits numbered from 1, and -x is the negation of x, as
 // in DIMACS. Integer variables are IntVars, numbered separately from 0. Every
@@ -12,18 +20,22 @@
 package loki
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../include
-#cgo amd64 LDFLAGS: ${SRCDIR}/../build/libloki.a
-#cgo arm64 LDFLAGS: ${SRCDIR}/../build/arm64/libloki.a
+#cgo CFLAGS: -I${SRCDIR}/include
+#cgo linux,amd64 LDFLAGS: ${SRCDIR}/lib/linux_amd64/libloki.a
+#cgo linux,arm64 LDFLAGS: ${SRCDIR}/lib/linux_arm64/libloki.a
+#include <stdlib.h>
 #include "loki.h"
 */
 import "C"
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -314,23 +326,94 @@ func (m *Model) IntEq(x IntVar, v int64) (Lit, error) {
 	}, x, v)
 }
 
-// Solve solves the model. After Sat, Value and IntValue read the solution.
-func (m *Model) Solve() (Result, error) {
+// Profile is a set of optimization settings for Options.
+type Profile int32
+
+const (
+	// ProfileDefault is the usual search.
+	ProfileDefault Profile = C.LOKI_PROFILE_DEFAULT
+	// ProfileCoverage turns on presolve, level-2 linearization, a full root
+	// LP, LP-guided decisions and exact repair of one-slot gaps: the CLI's
+	// --opt-profile coverage.
+	ProfileCoverage Profile = C.LOKI_PROFILE_COVERAGE
+)
+
+// Options are limits and settings for one solve. The zero value means no
+// limits and the default profile. The limits count the whole call.
+type Options struct {
+	TimeLimit    time.Duration // wall clock; 0 for none
+	MaxWork      float64       // deterministic seconds, the same on every run; 0 for none
+	MaxConflicts int64         // 0 for none
+	Seed         uint64        // large neighbourhood search seed (optimization only)
+	Profile      Profile       // optimization only
+}
+
+// run calls f with opts in C form, and stops it when ctx is done: a goroutine
+// waits for ctx and sets a C stop flag. If ctx is done before the call, it
+// returns Unknown and ctx's error without calling f.
+func (m *Model) run(ctx context.Context, opts *Options, f func(*C.loki_options) C.int32_t) (Result, error) {
 	if m.h == nil {
 		return Unknown, ErrClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return Unknown, err
+	}
 	defer runtime.KeepAlive(m)
-	r, err := m.check(C.loki_solve(m.h))
+
+	o := C.loki_options{size: C.sizeof_loki_options}
+	if opts != nil {
+		o.time_limit = C.double(opts.TimeLimit.Seconds())
+		o.max_work = C.double(opts.MaxWork)
+		o.max_conflicts = C.int64_t(opts.MaxConflicts)
+		o.seed = C.uint64_t(opts.Seed)
+		o.profile = C.int32_t(opts.Profile)
+	}
+	if ctx.Done() != nil {
+		stop := C.loki_stop_new()
+		if stop == nil {
+			panic("loki: out of memory")
+		}
+		o.stop = stop
+		// The defers run last first: the watcher is told to finish, it
+		// finishes, and only then is the flag it may set freed.
+		defer C.loki_stop_free(stop)
+		var watcher sync.WaitGroup
+		defer watcher.Wait()
+		done := make(chan struct{})
+		defer close(done)
+		watcher.Go(func() {
+			select {
+			case <-ctx.Done():
+				C.loki_stop_request(stop)
+			case <-done:
+			}
+		})
+	}
+	r, err := m.check(f(&o))
 	return Result(r), err
 }
 
-type optimizeFunc func(*C.loki_model, *C.int32_t, *C.int64_t, C.int32_t, *C.int32_t, *C.int64_t, C.int32_t) C.int32_t
+// Solve solves the model. After Sat, Value and IntValue read the solution.
+func (m *Model) Solve() (Result, error) {
+	return m.SolveContext(context.Background(), nil)
+}
 
-func (m *Model) optimize(f optimizeFunc, g Goal) (Result, error) {
+// SolveContext solves the model within the limits of opts (nil for none;
+// Seed and Profile don't apply). A limit, or ctx being done, ends it with
+// Unknown and a nil error; if ctx is done before it starts, it returns ctx's
+// error. After Sat, Value and IntValue read the solution.
+func (m *Model) SolveContext(ctx context.Context, opts *Options) (Result, error) {
+	return m.run(ctx, opts, func(o *C.loki_options) C.int32_t {
+		return C.loki_solve_opts(m.h, o)
+	})
+}
+
+type optimizeFunc func(*C.loki_model, *C.int32_t, *C.int64_t, C.int32_t, *C.int32_t, *C.int64_t, C.int32_t, *C.loki_options) C.int32_t
+
+func (m *Model) optimize(ctx context.Context, f optimizeFunc, g Goal, opts *Options) (Result, error) {
 	if m.h == nil {
 		return Unknown, ErrClosed
 	}
-	defer runtime.KeepAlive(m)
 	lp, ln, err := lits(g.Lits)
 	if err != nil {
 		return Unknown, err
@@ -347,23 +430,254 @@ func (m *Model) optimize(f optimizeFunc, g Goal) (Result, error) {
 	if err != nil {
 		return Unknown, err
 	}
-	r, err := m.check(f(m.h, lp, w, ln, vp, a, vn))
-	return Result(r), err
+	// The slices stay reachable through g until run returns.
+	defer runtime.KeepAlive(g)
+	return m.run(ctx, opts, func(o *C.loki_options) C.int32_t {
+		return f(m.h, lp, w, ln, vp, a, vn, o)
+	})
 }
 
 // Minimize solves for the smallest value of g. After Sat, ObjectiveValue
 // reads it. Each call adds one integer variable and one constraint.
 func (m *Model) Minimize(g Goal) (Result, error) {
-	return m.optimize(func(h *C.loki_model, lp *C.int32_t, w *C.int64_t, ln C.int32_t, vp *C.int32_t, a *C.int64_t, vn C.int32_t) C.int32_t {
-		return C.loki_minimize(h, lp, w, ln, vp, a, vn)
-	}, g)
+	return m.MinimizeContext(context.Background(), g, nil)
 }
 
 // Maximize solves for the largest value of g. See Minimize.
 func (m *Model) Maximize(g Goal) (Result, error) {
-	return m.optimize(func(h *C.loki_model, lp *C.int32_t, w *C.int64_t, ln C.int32_t, vp *C.int32_t, a *C.int64_t, vn C.int32_t) C.int32_t {
-		return C.loki_maximize(h, lp, w, ln, vp, a, vn)
-	}, g)
+	return m.MaximizeContext(context.Background(), g, nil)
+}
+
+// MinimizeContext is Minimize within the limits and settings of opts (nil
+// for none). A limit, or ctx being done, ends it with Sat and the best
+// solution so far (Optimal reports false), or Unknown if none was found, and
+// a nil error; if ctx is done before it starts, it returns ctx's error.
+func (m *Model) MinimizeContext(ctx context.Context, g Goal, opts *Options) (Result, error) {
+	return m.optimize(ctx, func(h *C.loki_model, lp *C.int32_t, w *C.int64_t, ln C.int32_t, vp *C.int32_t, a *C.int64_t, vn C.int32_t, o *C.loki_options) C.int32_t {
+		return C.loki_minimize_opts(h, lp, w, ln, vp, a, vn, o)
+	}, g, opts)
+}
+
+// MaximizeContext is Maximize with a context and options. See
+// MinimizeContext.
+func (m *Model) MaximizeContext(ctx context.Context, g Goal, opts *Options) (Result, error) {
+	return m.optimize(ctx, func(h *C.loki_model, lp *C.int32_t, w *C.int64_t, ln C.int32_t, vp *C.int32_t, a *C.int64_t, vn C.int32_t, o *C.loki_options) C.int32_t {
+		return C.loki_maximize_opts(h, lp, w, ln, vp, a, vn, o)
+	}, g, opts)
+}
+
+// Optimal reports whether the last solution's objective is proven the best:
+// false if a limit or ctx stopped Minimize or Maximize first.
+func (m *Model) Optimal() (bool, error) {
+	if m.h == nil {
+		return false, ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	v, err := m.check(C.loki_optimal(m.h))
+	return v == 1, err
+}
+
+// ObjectiveBound returns the best objective any solution could have: when
+// minimizing none costs less, when maximizing none is worth more. It equals
+// ObjectiveValue once that is optimal, and is there after Minimize or
+// Maximize says Sat or Unknown.
+func (m *Model) ObjectiveBound() (int64, error) {
+	if m.h == nil {
+		return 0, ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	var v C.int64_t
+	if _, err := m.check(C.loki_objective_bound(m.h, &v)); err != nil {
+		return 0, err
+	}
+	return int64(v), nil
+}
+
+// SolveAssuming is SolveContext with the assumptions held true for this solve
+// only. The model keeps its solver from one solve to the next while it is
+// unchanged (hints included), so what it learned carries over: many
+// assumptions can be tried cheaply. After Unsat, Failed and BrokenRules say
+// what to blame.
+func (m *Model) SolveAssuming(ctx context.Context, assumptions []Lit, opts *Options) (Result, error) {
+	if m.h == nil {
+		return Unknown, ErrClosed
+	}
+	p, n, err := lits(assumptions)
+	if err != nil {
+		return Unknown, err
+	}
+	defer runtime.KeepAlive(assumptions)
+	return m.run(ctx, opts, func(o *C.loki_options) C.int32_t {
+		return C.loki_solve_assuming(m.h, p, n, o)
+	})
+}
+
+// Failed reports whether the last solve, which was Unsat, blames assumption
+// l. A rule's label counts as an assumption.
+func (m *Model) Failed(l Lit) (bool, error) {
+	if m.h == nil {
+		return false, ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	v, err := m.check(C.loki_failed(m.h, C.int32_t(l)))
+	return v == 1, err
+}
+
+// BeginRule starts a rule called name and returns its label: every clause
+// and sum added until EndRule belongs to the rule, and holds only while the
+// label is true. Every solve holds every rule; when one is Unsat, BrokenRules
+// names the rules that clash. Rules don't nest.
+func (m *Model) BeginRule(name string) (Lit, error) {
+	if m.h == nil {
+		return 0, ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	cs := C.CString(name)
+	defer C.free(unsafe.Pointer(cs))
+	v, err := m.check(C.loki_begin_rule(m.h, cs))
+	return Lit(v), err
+}
+
+// EndRule ends the rule BeginRule started.
+func (m *Model) EndRule() error {
+	if m.h == nil {
+		return ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	_, err := m.check(C.loki_end_rule(m.h))
+	return err
+}
+
+// Rule calls add between BeginRule(name) and EndRule, and returns the rule's
+// label: the constraints add makes belong to the rule. The rule ends even if
+// add fails.
+func (m *Model) Rule(name string, add func() error) (Lit, error) {
+	label, err := m.BeginRule(name)
+	if err != nil {
+		return 0, err
+	}
+	addErr := add()
+	if err := m.EndRule(); err != nil {
+		return 0, err
+	}
+	return label, addErr
+}
+
+// BrokenRules returns the names of the rules the last solve, which was Unsat,
+// blames. None means the model is Unsat without them (or only assumptions are
+// to blame).
+func (m *Model) BrokenRules() ([]string, error) {
+	if m.h == nil {
+		return nil, ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	n, err := m.check(C.loki_broken_rules(m.h))
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, n)
+	for i := range names {
+		cs := C.loki_broken_rule(m.h, C.int32_t(i))
+		if cs == nil {
+			_, err := m.check(C.LOKI_ERR_ARGUMENT)
+			return nil, err
+		}
+		names[i] = C.GoString(cs)
+	}
+	return names, nil
+}
+
+// AddHint suggests making l true: solves try it first, but a solution may
+// break any hint. A known good answer (last week's roster) is a cheap start.
+func (m *Model) AddHint(l Lit) error {
+	if m.h == nil {
+		return ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	_, err := m.check(C.loki_add_hint(m.h, C.int32_t(l)))
+	return err
+}
+
+// AddIntHint suggests value for x. See AddHint.
+func (m *Model) AddIntHint(x IntVar, value int64) error {
+	if m.h == nil {
+		return ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	_, err := m.check(C.loki_add_int_hint(m.h, C.int32_t(x), C.int64_t(value)))
+	return err
+}
+
+// MinimizeLex minimizes goals in priority order: goals[0] first, then
+// goals[1] among the solutions where goals[0] is at its best, and so on. To
+// maximize a goal, negate its weights and coefs. GoalValue reads each goal's
+// value; ObjectiveValue and ObjectiveBound are about goals[0], Optimal about
+// all of them. Limits and ctx as for MinimizeContext. Each call adds one
+// integer variable and one constraint per goal.
+func (m *Model) MinimizeLex(ctx context.Context, goals []Goal, opts *Options) (Result, error) {
+	if m.h == nil {
+		return Unknown, ErrClosed
+	}
+	if len(goals) > 1<<31-1 {
+		return Unknown, fmt.Errorf("loki: %d goals don't fit in an int32", len(goals))
+	}
+	// The C goals hold pointers to the Go slices, so they live in C memory:
+	// cgo doesn't allow Go memory that holds Go pointers to be passed to C.
+	var cg *C.loki_goal
+	if len(goals) > 0 {
+		cg = (*C.loki_goal)(C.calloc(C.size_t(len(goals)), C.sizeof_loki_goal))
+		if cg == nil {
+			panic("loki: out of memory")
+		}
+		defer C.free(unsafe.Pointer(cg))
+	}
+	cs := unsafe.Slice(cg, len(goals))
+	pinner := runtime.Pinner{}
+	defer pinner.Unpin()
+	for i, g := range goals {
+		lp, ln, err := lits(g.Lits)
+		if err != nil {
+			return Unknown, err
+		}
+		w, err := numbers(g.Weights, ln, "weights")
+		if err != nil {
+			return Unknown, err
+		}
+		vp, vn, err := vars(g.Vars)
+		if err != nil {
+			return Unknown, err
+		}
+		a, err := numbers(g.Coefs, vn, "coefs")
+		if err != nil {
+			return Unknown, err
+		}
+		for _, p := range []unsafe.Pointer{unsafe.Pointer(lp), unsafe.Pointer(w), unsafe.Pointer(vp), unsafe.Pointer(a)} {
+			if p != nil {
+				pinner.Pin(p)
+			}
+		}
+		cs[i] = C.loki_goal{lits: lp, weights: w, vars: vp, coefs: a, n_lits: ln, n_vars: vn}
+	}
+	return m.run(ctx, opts, func(o *C.loki_options) C.int32_t {
+		return C.loki_minimize_lex(m.h, cg, C.int32_t(len(goals)), o)
+	})
+}
+
+// GoalValue returns goal k's value in the last solution: goal 0 is
+// ObjectiveValue, and MinimizeLex has one per goal.
+func (m *Model) GoalValue(k int) (int64, error) {
+	if m.h == nil {
+		return 0, ErrClosed
+	}
+	if k < 0 || k > 1<<31-1 {
+		return 0, fmt.Errorf("loki: no goal %d", k)
+	}
+	defer runtime.KeepAlive(m)
+	var v C.int64_t
+	if _, err := m.check(C.loki_goal_value(m.h, C.int32_t(k), &v)); err != nil {
+		return 0, err
+	}
+	return int64(v), nil
 }
 
 // Value reports whether l is true in the last solution.

@@ -20,6 +20,7 @@ LIMIT="${LIMIT:-0}"
 BIN="build/loki_bench"
 EXPECTED_FILE="bench/expected.txt"
 
+source scripts/env.sh
 mkdir -p build
 echo "building $BIN (-o:speed)..."
 odin build cmd/loki -o:speed -out:"$BIN" || exit 1

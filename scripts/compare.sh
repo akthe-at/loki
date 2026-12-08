@@ -34,6 +34,7 @@ if [ ${#labels[@]} -lt 1 ] || [ ${#sets[@]} -lt 1 ]; then
 	exit 1
 fi
 
+source scripts/env.sh
 mkdir -p build
 echo "building $BIN (-o:speed)..."
 odin build cmd/loki -o:speed -out:"$BIN" || exit 1

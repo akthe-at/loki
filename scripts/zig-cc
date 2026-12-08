@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# zig-cc runs "zig cc" with the arguments it gets: the C compiler and linker
+# for every build here. The scripts point Odin at it (ODIN_CLANG_PATH), cgo
+# (CC) and the C tests.
+#
+# One translation: Odin links a shared library with -Wl,-init,SYM and
+# -Wl,-fini,SYM, to run its runtime's startup when the library loads, and zig
+# cc doesn't take those flags. Here they become a constructor and a
+# destructor in a small C file compiled alongside, which the loader runs at
+# the same moments.
+#
+# LOKI_ZIG_TARGET, if set, is passed as -target (like x86_64-linux-musl).
+set -euo pipefail
+
+args=()
+init=""
+fini=""
+for arg in "$@"; do
+	case "$arg" in
+	-Wl,-init,*) init="${arg#-Wl,-init,}" ;;
+	-Wl,-fini,*) fini="${arg#-Wl,-fini,}" ;;
+	*) args+=("$arg") ;;
+	esac
+done
+
+target=()
+if [[ -n "${LOKI_ZIG_TARGET:-}" ]]; then
+	target=(-target "$LOKI_ZIG_TARGET")
+fi
+
+if [[ -n "$init$fini" ]]; then
+	dir=$(mktemp -d)
+	trap 'rm -rf "$dir"' EXIT
+	{
+		if [[ -n "$init" ]]; then
+			echo "void $init(void);"
+			echo "__attribute__((constructor)) static void loki_init(void) { $init(); }"
+		fi
+		if [[ -n "$fini" ]]; then
+			echo "void $fini(void);"
+			echo "__attribute__((destructor)) static void loki_fini(void) { $fini(); }"
+		fi
+	} > "$dir/init.c"
+	zig cc "${target[@]}" -fPIC -c "$dir/init.c" -o "$dir/init.o"
+	args+=("$dir/init.o")
+	# Not exec: the trap removes the folder once zig is done.
+	zig cc "${target[@]}" "${args[@]}"
+	exit
+fi
+exec zig cc "${target[@]}" "${args[@]}"

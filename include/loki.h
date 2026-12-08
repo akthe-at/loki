@@ -18,6 +18,7 @@
 #ifndef LOKI_H
 #define LOKI_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -39,7 +40,8 @@ extern "C" {
 #define LOKI_ERR_NO_SOLUTION (-4) /* no LOKI_SAT solve since the last change */
 #define LOKI_ERR_LIMIT (-5)       /* no more variables fit in an int32_t */
 #define LOKI_ERR_INT_VAR (-6)     /* an integer variable the model doesn't have */
-#define LOKI_ERR_ARGUMENT (-7)    /* an op that isn't LE/GE/EQ, or lo > hi */
+#define LOKI_ERR_ARGUMENT (-7)    /* a bad value: an op that isn't LE/GE/EQ, lo > hi,
+                                   * bad options, a rule out of place */
 #define LOKI_ERR_OVERFLOW (-8)    /* numbers too large: see LOKI_SUM_LIMIT */
 
 /* Comparisons for the sums. 0 is not one, so a forgotten op is an error. */
@@ -122,9 +124,115 @@ int32_t loki_int_eq(loki_model *m, int32_t x, int64_t v, int32_t *lit);
 int32_t loki_add_int_linear(loki_model *m, const int32_t *vars, const int64_t *coefs, int32_t n,
                             int32_t op, int64_t k);
 
+/* A stop flag: set it from any thread to stop a solve that runs with it in
+ * its options. Opaque. */
+typedef struct loki_stop loki_stop;
+
+/* A new stop flag, not yet set, or NULL if out of memory. Free it with
+ * loki_stop_free. One flag may serve any number of solves, but once set it
+ * stays set: a new solve needs a new flag. */
+loki_stop *loki_stop_new(void);
+
+/* Sets s: a solve running with s stops soon after, and one that starts with
+ * s later stops at once. Safe to call from any thread at any time while s
+ * exists. NULL does nothing. */
+void loki_stop_request(loki_stop *s);
+
+/* Frees s. No solve may still be running with it. NULL does nothing. */
+void loki_stop_free(loki_stop *s);
+
+/* Profiles for loki_options.profile. */
+#define LOKI_PROFILE_DEFAULT 0
+/* presolve, level-2 linearization, a full root LP, LP-guided decisions and
+ * exact repair of one-slot gaps: the CLI's --opt-profile coverage. */
+#define LOKI_PROFILE_COVERAGE 1
+
+/* Limits and settings for one solve. Start from LOKI_OPTIONS_INIT, which
+ * sets size and zeroes the rest: every zero field means no limit or the
+ * default. The limits count the whole call.
+ *
+ *     loki_options o = LOKI_OPTIONS_INIT;
+ *     o.time_limit = 25;
+ *
+ * size lets the struct grow: a later loki that adds fields still reads this
+ * one, and a size it doesn't know is LOKI_ERR_ARGUMENT. */
+typedef struct loki_options {
+  int32_t size;          /* sizeof(loki_options) */
+  int32_t profile;       /* LOKI_PROFILE_DEFAULT or LOKI_PROFILE_COVERAGE
+                          * (optimization) */
+  double time_limit;     /* seconds of wall clock; 0 for none */
+  double max_work;       /* seconds of deterministic work, the same on every
+                          * run (about a second each on a typical machine);
+                          * 0 for none */
+  int64_t max_conflicts; /* 0 for none */
+  uint64_t seed;         /* large neighbourhood search seed (optimization) */
+  loki_stop *stop;       /* NULL for none */
+} loki_options;
+
+#define LOKI_OPTIONS_INIT {.size = (int32_t)sizeof(loki_options)}
+
 /* Solves m: LOKI_SAT, LOKI_UNSAT or LOKI_UNKNOWN, or LOKI_ERR_NULL.
  * After LOKI_SAT, loki_value reads the solution. */
 int32_t loki_solve(loki_model *m);
+
+/* loki_solve within the limits of opts (NULL for none): a limit or a stop
+ * ends it with LOKI_UNKNOWN. seed and profile don't apply. Errors:
+ * LOKI_ERR_NULL, LOKI_ERR_ARGUMENT (an unknown size or profile, a negative
+ * limit, a time_limit or max_work that is NaN or 1e9 or more; nothing
+ * changes). */
+int32_t loki_solve_opts(loki_model *m, const loki_options *opts);
+
+/* loki_solve_opts with lits[0..n-1] held true for this solve only. m keeps
+ * its solver from one solve to the next while the model stays unchanged
+ * (hints included), so what it learned carries over: try many assumptions
+ * cheaply. On LOKI_UNSAT, loki_failed and loki_broken_rule say what to
+ * blame. Errors: those of loki_solve_opts and loki_add_clause. */
+int32_t loki_solve_assuming(loki_model *m, const int32_t *lits, int32_t n,
+                            const loki_options *opts);
+
+/* 1 if lit is one of the assumptions the last solve, which said LOKI_UNSAT,
+ * blames, 0 if not. With none blamed, the model is UNSAT on its own (or
+ * its rules are: see loki_broken_rules). Errors: LOKI_ERR_NULL,
+ * LOKI_ERR_LITERAL, LOKI_ERR_NO_SOLUTION if the last solve didn't say
+ * LOKI_UNSAT. */
+int32_t loki_failed(loki_model *m, int32_t lit);
+
+/* Rules: named groups of constraints, to find out why a model is UNSAT.
+ * Every clause and sum added between loki_begin_rule and loki_end_rule
+ * belongs to the rule, and every solve holds all rules. When one says
+ * LOKI_UNSAT, loki_broken_rules and loki_broken_rule name rules that can't
+ * all hold together. */
+
+/* Starts a rule called name and returns its label: a literal, true when the
+ * rule holds. m keeps a copy of name. Errors: LOKI_ERR_NULL (m or name),
+ * LOKI_ERR_ARGUMENT (a rule is already open: they don't nest),
+ * LOKI_ERR_LIMIT. Drops the last solution. */
+int32_t loki_begin_rule(loki_model *m, const char *name);
+
+/* Ends the open rule and returns LOKI_OK. Errors: LOKI_ERR_NULL,
+ * LOKI_ERR_ARGUMENT (no rule is open). */
+int32_t loki_end_rule(loki_model *m);
+
+/* How many rules the last solve, which said LOKI_UNSAT, blames; 0 if the
+ * model is UNSAT without any. Errors: LOKI_ERR_NULL, LOKI_ERR_NO_SOLUTION
+ * if the last solve didn't say LOKI_UNSAT. */
+int32_t loki_broken_rules(loki_model *m);
+
+/* The name of blamed rule i, from 0 below loki_broken_rules. The string
+ * belongs to m and lasts until its next solve or change. NULL on an error
+ * (see loki_last_error): a NULL m, an i out of range, no UNSAT. */
+const char *loki_broken_rule(loki_model *m, int32_t i);
+
+/* Hints: values for the solves to try first, like last week's roster. A
+ * hint is never a constraint: a solution may break any of them, and adding
+ * one keeps the last solution. */
+
+/* Suggests making lit true. Errors: LOKI_ERR_NULL, LOKI_ERR_LITERAL. */
+int32_t loki_add_hint(loki_model *m, int32_t lit);
+
+/* Suggests value for integer variable x. Errors: LOKI_ERR_NULL,
+ * LOKI_ERR_INT_VAR. */
+int32_t loki_add_int_hint(loki_model *m, int32_t x, int64_t value);
 
 /* Solve m for the smallest (largest) objective: the sum of weights[i] over
  * the true lits[i], plus the sum of coefs[i] * vars[i]. weights and coefs
@@ -139,6 +247,41 @@ int32_t loki_minimize(loki_model *m, const int32_t *lits, const int64_t *weights
 int32_t loki_maximize(loki_model *m, const int32_t *lits, const int64_t *weights, int32_t n_lits,
                       const int32_t *vars, const int64_t *coefs, int32_t n_vars);
 
+/* One objective for loki_minimize_lex: the sum of weights[i] over the true
+ * lits[i], plus the sum of coefs[i] * vars[i]. weights and coefs may be
+ * NULL, meaning 1 each. */
+typedef struct loki_goal {
+  const int32_t *lits;
+  const int64_t *weights;
+  const int32_t *vars;
+  const int64_t *coefs;
+  int32_t n_lits;
+  int32_t n_vars;
+} loki_goal;
+
+/* loki_minimize and loki_maximize within the limits and settings of opts
+ * (NULL for none). A limit or a stop ends them with LOKI_SAT and the best
+ * solution so far (loki_optimal says 0), or LOKI_UNKNOWN if none was found.
+ * Errors: theirs, and LOKI_ERR_ARGUMENT for bad options as for
+ * loki_solve_opts. */
+int32_t loki_minimize_opts(loki_model *m, const int32_t *lits, const int64_t *weights,
+                           int32_t n_lits, const int32_t *vars, const int64_t *coefs,
+                           int32_t n_vars, const loki_options *opts);
+int32_t loki_maximize_opts(loki_model *m, const int32_t *lits, const int64_t *weights,
+                           int32_t n_lits, const int32_t *vars, const int64_t *coefs,
+                           int32_t n_vars, const loki_options *opts);
+
+/* Minimizes goals[0..n-1] in priority order: goals[0] first, then goals[1]
+ * among the solutions where goals[0] is at its best, and so on. To maximize
+ * a goal, negate its weights and coefs. loki_goal_value reads each goal's
+ * value; loki_objective_value and loki_objective_bound are about goals[0],
+ * loki_optimal about all of them. Results and limits as for
+ * loki_minimize_opts. Errors: theirs, LOKI_ERR_NULL (goals with n > 0),
+ * LOKI_ERR_COUNT (n < 0), LOKI_ERR_ARGUMENT (n == 0). Each call adds one
+ * integer variable and one constraint per goal to m. */
+int32_t loki_minimize_lex(loki_model *m, const loki_goal *goals, int32_t n,
+                          const loki_options *opts);
+
 /* 1 if lit is true in the last solution, 0 if it's false.
  * Errors, checked in this order: LOKI_ERR_NULL, LOKI_ERR_LITERAL,
  * LOKI_ERR_NO_SOLUTION (no LOKI_SAT solve yet, or the model changed
@@ -150,10 +293,28 @@ int32_t loki_value(loki_model *m, int32_t lit);
  * LOKI_ERR_INT_VAR, LOKI_ERR_NO_SOLUTION. */
 int32_t loki_int_value(loki_model *m, int32_t x, int64_t *value);
 
-/* Writes the objective of the last solution to *value and returns LOKI_OK.
- * Errors: LOKI_ERR_NULL (m or value), LOKI_ERR_NO_SOLUTION unless the last
- * solution came from loki_minimize or loki_maximize. */
+/* Writes the objective of the last solution to *value and returns LOKI_OK
+ * (after loki_minimize_lex, goals[0]'s). Errors: LOKI_ERR_NULL (m or
+ * value), LOKI_ERR_NO_SOLUTION unless the last solution came from an
+ * optimization. */
 int32_t loki_objective_value(loki_model *m, int64_t *value);
+
+/* Writes goal k's value in the last solution to *value and returns LOKI_OK;
+ * goal 0 is loki_objective_value. Errors: those of loki_objective_value,
+ * LOKI_ERR_ARGUMENT (no goal k). */
+int32_t loki_goal_value(loki_model *m, int32_t k, int64_t *value);
+
+/* 1 if the objective of the last solution is proven the best, 0 if a limit
+ * or a stop came first. Errors: LOKI_ERR_NULL, LOKI_ERR_NO_SOLUTION unless
+ * the last solution came from loki_minimize or loki_maximize. */
+int32_t loki_optimal(loki_model *m);
+
+/* Writes the best objective any solution could have to *bound and returns
+ * LOKI_OK: when minimizing none costs less, when maximizing none is worth
+ * more. Equal to the objective once it's optimal. Errors: LOKI_ERR_NULL
+ * (m or bound), LOKI_ERR_NO_SOLUTION unless the last solve was
+ * loki_minimize or loki_maximize and said LOKI_SAT or LOKI_UNKNOWN. */
+int32_t loki_objective_bound(loki_model *m, int64_t *bound);
 
 #ifdef __cplusplus
 }

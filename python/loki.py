@@ -10,6 +10,11 @@ loki for Python: a ctypes binding to libloki.so, loki's C API.
         if m.solve() == Result.SAT:
             print(m.value(a), m.value(b))  # False True
 
+Every solve takes limits as keyword arguments (time_limit=2.5, max_work=10,
+max_conflicts=..., and for optimizations seed= and profile="coverage"), and
+stop=Stop() to end it from another thread: ctypes lets go of the GIL while
+loki runs. A limit ends an optimization with the best solution so far.
+
 Boolean variables are plain ints, numbered from 1, and -x is the negation of
 x, as in DIMACS. Integer variables are IntVar objects, so the two can't be
 mixed up. Every error the library reports is raised as a LokiError carrying
@@ -19,13 +24,14 @@ The library is found at $LOKI_LIBRARY, or else at build/libloki.so next to
 this file's parent folder (scripts/test_python.sh builds it).
 """
 
+import contextlib
 import ctypes
 import enum
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
-__all__ = ["IntVar", "LokiError", "Model", "Result"]
+__all__ = ["Goal", "IntVar", "LokiError", "Model", "Result", "Stop"]
 
 
 class Result(enum.IntEnum):
@@ -52,14 +58,63 @@ class IntVar:
     index: int
 
 
+@dataclass(frozen=True)
+class Goal:
+    """
+    One objective for Model.minimize_lex.
+
+    It is the sum of weights over the true lits, plus coefs times int_vars;
+    None means 1 each.
+    """
+
+    lits: Iterable[int] = ()
+    weights: Iterable[int] | None = None
+    int_vars: Iterable[IntVar] = ()
+    coefs: Iterable[int] | None = None
+
+
 # The comparisons, as the C API numbers them.
 _OPS = {"<=": 1, ">=": 2, "==": 3}
+
+# The optimization profiles, as the C API numbers them.
+_PROFILES = {"default": 0, "coverage": 1}
 
 _I32 = ctypes.c_int32
 _I64 = ctypes.c_int64
 _I32P = ctypes.POINTER(ctypes.c_int32)
 _I64P = ctypes.POINTER(ctypes.c_int64)
 _HANDLE = ctypes.c_void_p
+_STOP = ctypes.c_void_p
+
+
+class _Options(ctypes.Structure):
+    """loki_options, field for field."""
+
+    _fields_ = [
+        ("size", _I32),
+        ("profile", _I32),
+        ("time_limit", ctypes.c_double),
+        ("max_work", ctypes.c_double),
+        ("max_conflicts", _I64),
+        ("seed", ctypes.c_uint64),
+        ("stop", _STOP),
+    ]
+
+
+class _Goal(ctypes.Structure):
+    """loki_goal, field for field."""
+
+    _fields_ = [
+        ("lits", _I32P),
+        ("weights", _I64P),
+        ("vars", _I32P),
+        ("coefs", _I64P),
+        ("n_lits", _I32),
+        ("n_vars", _I32),
+    ]
+
+
+_OPTS = ctypes.POINTER(_Options)
 
 # Every function's argument and result types. Without them ctypes assumes
 # every result is a C int (32 bits): a 64-bit pointer would come back cut in
@@ -84,6 +139,29 @@ _SIGNATURES = {
     "loki_value": ([_HANDLE, _I32], _I32),
     "loki_int_value": ([_HANDLE, _I32, _I64P], _I32),
     "loki_objective_value": ([_HANDLE, _I64P], _I32),
+    "loki_stop_new": ([], _STOP),
+    "loki_stop_request": ([_STOP], None),
+    "loki_stop_free": ([_STOP], None),
+    "loki_solve_assuming": ([_HANDLE, _I32P, _I32, _OPTS], _I32),
+    "loki_failed": ([_HANDLE, _I32], _I32),
+    "loki_begin_rule": ([_HANDLE, ctypes.c_char_p], _I32),
+    "loki_end_rule": ([_HANDLE], _I32),
+    "loki_broken_rules": ([_HANDLE], _I32),
+    "loki_broken_rule": ([_HANDLE, _I32], ctypes.c_char_p),
+    "loki_add_hint": ([_HANDLE, _I32], _I32),
+    "loki_add_int_hint": ([_HANDLE, _I32, _I64], _I32),
+    "loki_minimize_opts": (
+        [_HANDLE, _I32P, _I64P, _I32, _I32P, _I64P, _I32, _OPTS],
+        _I32,
+    ),
+    "loki_maximize_opts": (
+        [_HANDLE, _I32P, _I64P, _I32, _I32P, _I64P, _I32, _OPTS],
+        _I32,
+    ),
+    "loki_minimize_lex": ([_HANDLE, ctypes.POINTER(_Goal), _I32, _OPTS], _I32),
+    "loki_goal_value": ([_HANDLE, _I32, _I64P], _I32),
+    "loki_optimal": ([_HANDLE], _I32),
+    "loki_objective_bound": ([_HANDLE, _I64P], _I32),
 }
 
 
@@ -162,6 +240,84 @@ def _index(x: IntVar) -> int:
         msg = f"expected an IntVar, not {type(x).__name__}"
         raise TypeError(msg)
     return x.index
+
+
+class Stop:
+    """
+    A flag that stops a solve: pass it as stop= and call request().
+
+    request() may come from any thread, before or during the solve. Once set
+    it stays set, so make a new Stop for the next solve. Close it with
+    close(), or use it in a with block; it must outlive the solves using it.
+    """
+
+    def __init__(self) -> None:
+        """Make a flag, not yet set."""
+        self._s = _lib.loki_stop_new()
+        if not self._s:
+            msg = "loki_stop_new returned NULL"
+            raise MemoryError(msg)
+
+    def request(self) -> None:
+        """Set the flag: a solve using it stops soon after."""
+        if not self._s:
+            msg = "the stop flag is closed"
+            raise ValueError(msg)
+        _lib.loki_stop_request(self._s)
+
+    def close(self) -> None:
+        """Free the flag. Calling it again does nothing."""
+        if self._s:
+            _lib.loki_stop_free(self._s)
+            self._s = None
+
+    def __enter__(self) -> "Stop":
+        """Use the flag in a with block, which closes it at the end."""
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        """Close the flag at the end of a with block."""
+        self.close()
+
+    def __del__(self) -> None:
+        """Free a flag that was never closed."""
+        if getattr(self, "_s", None) and _lib is not None:
+            self.close()
+
+
+def _options(
+    time_limit: float,
+    max_work: float,
+    max_conflicts: int,
+    seed: int,
+    profile: str,
+    stop: Stop | None,
+) -> _Options:
+    """Turn the keyword limits into loki_options; loki checks the numbers."""
+    try:
+        p = _PROFILES[profile]
+    except KeyError:
+        msg = f"profile must be 'default' or 'coverage', not {profile!r}"
+        raise ValueError(msg) from None
+    if not 0 <= seed < 2**64:
+        msg = f"seed {seed} doesn't fit in a uint64"
+        raise OverflowError(msg)
+    if stop is not None and not isinstance(stop, Stop):
+        msg = f"stop must be a Stop, not {type(stop).__name__}"
+        raise TypeError(msg)
+    s = stop._s if stop is not None else None
+    if stop is not None and not s:
+        msg = "the stop flag is closed"
+        raise ValueError(msg)
+    return _Options(
+        size=ctypes.sizeof(_Options),
+        profile=p,
+        time_limit=float(time_limit),
+        max_work=float(max_work),
+        max_conflicts=_i64(max_conflicts, "max_conflicts"),
+        seed=seed,
+        stop=s,
+    )
 
 
 class Model:
@@ -304,29 +460,90 @@ class Model:
 
     # Solving
 
-    def solve(self) -> Result:
-        """Solve the model. After SAT, value and int_value read the solution."""
-        return Result(self._check(_lib.loki_solve(self._handle())))
+    def solve(
+        self,
+        assumptions: Iterable[int] = (),
+        *,
+        time_limit: float = 0,
+        max_work: float = 0,
+        max_conflicts: int = 0,
+        stop: Stop | None = None,
+    ) -> Result:
+        """
+        Solve the model, with the assumptions held true for this solve only.
+
+        After SAT, value and int_value read the solution; after UNSAT,
+        failed and broken_rules say what to blame. A limit or stop ends it
+        with UNKNOWN. While the model is unchanged the solver is kept, so
+        what it learned carries over to the next solve.
+        """
+        h = self._handle()
+        lits = list(assumptions)
+        o = _options(time_limit, max_work, max_conflicts, 0, "default", stop)
+        code = _lib.loki_solve_assuming(
+            h, _array32(lits, "literal"), len(lits), ctypes.byref(o)
+        )
+        return Result(self._check(code))
+
+    def failed(self, lit: int) -> bool:
+        """Return whether the last solve, which said UNSAT, blames assumption lit."""
+        code = _lib.loki_failed(self._handle(), _i32(lit, "literal"))
+        return self._check(code) == 1
+
+    # Rules
+
+    @contextlib.contextmanager
+    def rule(self, name: str) -> Iterator[int]:
+        """
+        Make the constraints added in the with block a rule called name.
+
+        It yields the rule's label, a literal. Every solve holds every rule;
+        when one says UNSAT, broken_rules names the rules that clash.
+        """
+        h = self._handle()
+        label = self._check(_lib.loki_begin_rule(h, name.encode()))
+        try:
+            yield label
+        finally:
+            self._check(_lib.loki_end_rule(h))
+
+    def broken_rules(self) -> list[str]:
+        """Return the names of the rules the last solve, which said UNSAT, blames."""
+        h = self._handle()
+        n = self._check(_lib.loki_broken_rules(h))
+        return [_lib.loki_broken_rule(h, i).decode() for i in range(n)]
+
+    # Hints
+
+    def add_hint(self, lit: int) -> None:
+        """Suggest making lit true: solves try it first, but needn't keep it."""
+        self._check(_lib.loki_add_hint(self._handle(), _i32(lit, "literal")))
+
+    def add_int_hint(self, x: IntVar, value: int) -> None:
+        """Suggest value for x. See add_hint."""
+        h = self._handle()
+        self._check(_lib.loki_add_int_hint(h, _index(x), _i64(value, "value")))
+
+    # Optimizing
 
     def _optimize(
         self,
         f: Callable[..., int],
-        lits: Iterable[int],
-        weights: Iterable[int] | None,
-        int_vars: Iterable[IntVar],
-        coefs: Iterable[int] | None,
+        goal: Goal,
+        o: _Options,
     ) -> Result:
         h = self._handle()
-        lits = list(lits)
-        xs = [_index(x) for x in int_vars]
+        lits = list(goal.lits)
+        xs = [_index(x) for x in goal.int_vars]
         code = f(
             h,
             _array32(lits, "literal"),
-            _array64(weights, len(lits), "weight"),
+            _array64(goal.weights, len(lits), "weight"),
             len(lits),
             _array32(xs, "variable"),
-            _array64(coefs, len(xs), "coef"),
+            _array64(goal.coefs, len(xs), "coef"),
             len(xs),
+            ctypes.byref(o),
         )
         return Result(self._check(code))
 
@@ -336,14 +553,27 @@ class Model:
         weights: Iterable[int] | None = None,
         int_vars: Iterable[IntVar] = (),
         coefs: Iterable[int] | None = None,
+        *,
+        time_limit: float = 0,
+        max_work: float = 0,
+        max_conflicts: int = 0,
+        seed: int = 0,
+        profile: str = "default",
+        stop: Stop | None = None,
     ) -> Result:
         """
         Solve for the smallest objective.
 
         The objective is the sum of weights over the true lits, plus coefs
-        times int_vars (None: 1 each). After SAT, objective_value reads it.
+        times int_vars (None: 1 each). After SAT, objective_value reads it,
+        optimal says whether it's proven and objective_bound how low it
+        could go. A limit or stop ends it with SAT and the best solution so
+        far, or UNKNOWN if none was found. profile is "default" or
+        "coverage".
         """
-        return self._optimize(_lib.loki_minimize, lits, weights, int_vars, coefs)
+        o = _options(time_limit, max_work, max_conflicts, seed, profile, stop)
+        goal = Goal(lits, weights, int_vars, coefs)
+        return self._optimize(_lib.loki_minimize_opts, goal, o)
 
     def maximize(
         self,
@@ -351,9 +581,58 @@ class Model:
         weights: Iterable[int] | None = None,
         int_vars: Iterable[IntVar] = (),
         coefs: Iterable[int] | None = None,
+        *,
+        time_limit: float = 0,
+        max_work: float = 0,
+        max_conflicts: int = 0,
+        seed: int = 0,
+        profile: str = "default",
+        stop: Stop | None = None,
     ) -> Result:
         """Solve for the largest objective. See minimize."""
-        return self._optimize(_lib.loki_maximize, lits, weights, int_vars, coefs)
+        o = _options(time_limit, max_work, max_conflicts, seed, profile, stop)
+        goal = Goal(lits, weights, int_vars, coefs)
+        return self._optimize(_lib.loki_maximize_opts, goal, o)
+
+    def minimize_lex(
+        self,
+        goals: Iterable[Goal],
+        *,
+        time_limit: float = 0,
+        max_work: float = 0,
+        max_conflicts: int = 0,
+        seed: int = 0,
+        profile: str = "default",
+        stop: Stop | None = None,
+    ) -> Result:
+        """
+        Minimize goals in priority order: the first, then the next among the best.
+
+        To maximize a goal, negate its weights and coefs. goal_value reads
+        each goal's value. Limits as for minimize.
+        """
+        h = self._handle()
+        o = _options(time_limit, max_work, max_conflicts, seed, profile, stop)
+        goals = list(goals)
+        arrays = []  # the C arrays, kept alive until the call returns
+        c_goals = (_Goal * len(goals))()
+        for g, c in zip(goals, c_goals, strict=True):
+            lits = list(g.lits)
+            xs = [_index(x) for x in g.int_vars]
+            parts = (
+                _array32(lits, "literal"),
+                _array64(g.weights, len(lits), "weight"),
+                _array32(xs, "variable"),
+                _array64(g.coefs, len(xs), "coef"),
+            )
+            arrays.append(parts)
+            c.lits, c.weights, c.vars, c.coefs = (
+                ctypes.cast(a, t) if a is not None else None
+                for a, t in zip(parts, (_I32P, _I64P, _I32P, _I64P), strict=True)
+            )
+            c.n_lits, c.n_vars = len(lits), len(xs)
+        code = _lib.loki_minimize_lex(h, c_goals, len(goals), ctypes.byref(o))
+        return Result(self._check(code))
 
     # Reading the solution
 
@@ -374,4 +653,22 @@ class Model:
         h = self._handle()
         out = _I64()
         self._check(_lib.loki_objective_value(h, ctypes.byref(out)))
+        return out.value
+
+    def goal_value(self, k: int) -> int:
+        """Return goal k's value in the last solution from minimize_lex."""
+        h = self._handle()
+        out = _I64()
+        self._check(_lib.loki_goal_value(h, _i32(k, "goal"), ctypes.byref(out)))
+        return out.value
+
+    def optimal(self) -> bool:
+        """Return whether the last solution's objective is proven the best."""
+        return self._check(_lib.loki_optimal(self._handle())) == 1
+
+    def objective_bound(self) -> int:
+        """Return the best objective any solution could have (see minimize)."""
+        h = self._handle()
+        out = _I64()
+        self._check(_lib.loki_objective_bound(h, ctypes.byref(out)))
         return out.value

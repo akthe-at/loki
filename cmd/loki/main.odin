@@ -167,11 +167,7 @@ main :: proc() {
 			libc.signal(libc.SIGINT, on_signal)
 			libc.signal(libc.SIGTERM, on_signal)
 			if coverage_profile {
-				search.presolve = true
-				search.linearization_level = 2
-				search.lp_root = .Full
-				search.lp_phase = true
-				search.repair_budget = 2
+				loki.search_coverage_profile(&search)
 			}
 			optimize(&m, objective, &search, format)
 			return

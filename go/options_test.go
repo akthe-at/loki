@@ -1,0 +1,161 @@
+package loki
+
+import (
+	"context"
+	"errors"
+	"math"
+	"testing"
+	"time"
+)
+
+// pigeons puts n+1 pigeons into n holes, at most one per hole (pairwise
+// clauses, which no LP or clique sees). Without escape it is the pigeonhole
+// problem: Unsat, and far too hard to prove for n = 12. With escape, each
+// pigeon may be let off instead, and the returned "let off" literals are the
+// objective: the optimum is 1, and proving it is just as hard.
+func pigeons(t *testing.T, m *Model, n int, escape bool) []Lit {
+	t.Helper()
+	in := make([][]Lit, n+1)
+	var off []Lit
+	for p := range in {
+		for range n {
+			in[p] = append(in[p], must(m.NewBool()))
+		}
+		some := append([]Lit(nil), in[p]...)
+		if escape {
+			x := must(m.NewBool())
+			off = append(off, x)
+			some = append(some, x)
+		}
+		noErr(t, m.AddClause(some...))
+	}
+	for h := range n {
+		for p := range in {
+			for q := p + 1; q < len(in); q++ {
+				noErr(t, m.AddClause(-in[p][h], -in[q][h]))
+			}
+		}
+	}
+	return off
+}
+
+func TestOptionsAreChecked(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	a := must(m.NewBool())
+	ctx := context.Background()
+	for _, o := range []Options{
+		{TimeLimit: -time.Second},
+		{MaxWork: -1},
+		{MaxWork: math.NaN()},
+		{MaxConflicts: -1},
+		{Profile: 9},
+	} {
+		_, err := m.SolveContext(ctx, &o)
+		var e *Error
+		if !errors.As(err, &e) || e.Code != -7 {
+			t.Errorf("SolveContext(%+v): got %v, want LOKI_ERR_ARGUMENT", o, err)
+		}
+		if _, err := m.MinimizeContext(ctx, Goal{Lits: []Lit{a}}, &o); err == nil {
+			t.Errorf("MinimizeContext(%+v) accepted it", o)
+		}
+	}
+}
+
+func TestOptimalAndBound(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	if _, err := m.Optimal(); err == nil {
+		t.Fatal("Optimal before any optimization: want an error")
+	}
+	x, y := must(m.NewInt(0, 5)), must(m.NewInt(0, 5))
+	noErr(t, m.AddIntLinear([]IntVar{x, y}, nil, Ge, 4))
+	g := Goal{Vars: []IntVar{x, y}, Coefs: []int64{3, 2}}
+	for _, p := range []Profile{ProfileDefault, ProfileCoverage} {
+		r := must(m.MinimizeContext(context.Background(), g, &Options{Profile: p, Seed: 3}))
+		if r != Sat || must(m.ObjectiveValue()) != 8 || !must(m.Optimal()) || must(m.ObjectiveBound()) != 8 {
+			t.Fatalf("profile %d: got %v, cost %d, bound %d; want Sat, proven 8", p, r,
+				must(m.ObjectiveValue()), must(m.ObjectiveBound()))
+		}
+	}
+	if r := must(m.Maximize(g)); r != Sat || must(m.ObjectiveBound()) != 25 {
+		t.Fatalf("maximize: %v, bound %d; want Sat, 25", r, must(m.ObjectiveBound()))
+	}
+}
+
+func TestLimitsStopASolve(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	pigeons(t, m, 12, false)
+	ctx := context.Background()
+	for _, o := range []Options{{MaxConflicts: 200}, {MaxWork: 0.01}, {TimeLimit: 50 * time.Millisecond}} {
+		if r := must(m.SolveContext(ctx, &o)); r != Unknown {
+			t.Errorf("%+v: got %v, want Unknown", o, r)
+		}
+	}
+}
+
+// The context stops a solve that has no limits of its own, soon after it is
+// done.
+func TestContextStopsASolve(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	off := pigeons(t, m, 12, true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	r := must(m.MinimizeContext(ctx, Goal{Lits: off}, nil))
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("took %v to stop", took)
+	}
+	if r != Sat {
+		t.Fatalf("got %v, want Sat with the best solution so far", r)
+	}
+	cost, bound := must(m.ObjectiveValue()), must(m.ObjectiveBound())
+	if must(m.Optimal()) || cost < 1 || bound >= cost {
+		t.Fatalf("optimal %v, cost %d, bound %d; want not optimal, bound < cost, cost >= 1",
+			must(m.Optimal()), cost, bound)
+	}
+
+	// The model is fine afterwards: with no pigeon let off, it is the
+	// pigeonhole problem, which a conflict limit stops.
+	for _, l := range off {
+		noErr(t, m.AddClause(-l))
+	}
+	r, err := m.SolveContext(context.Background(), &Options{MaxConflicts: 100})
+	noErr(t, err)
+	if r != Unknown {
+		t.Fatalf("pigeonhole with a conflict limit: got %v, want Unknown", r)
+	}
+
+	// Cancelled from another goroutine, the plain way.
+	ctx, cancel = context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if r := must(m.SolveContext(ctx, nil)); r != Unknown {
+		t.Fatalf("cancelled: got %v, want Unknown", r)
+	}
+}
+
+func TestDoneContextSkipsTheSolve(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	a := must(m.NewBool())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if r, err := m.SolveContext(ctx, nil); r != Unknown || !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, %v; want Unknown, context.Canceled", r, err)
+	}
+	if r, err := m.MinimizeContext(ctx, Goal{Lits: []Lit{a}}, nil); r != Unknown || !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, %v; want Unknown, context.Canceled", r, err)
+	}
+	// A context that finishes right after a solve doesn't touch the next one.
+	ctx, cancel = context.WithCancel(context.Background())
+	if r := must(m.SolveContext(ctx, nil)); r != Sat {
+		t.Fatalf("got %v, want Sat", r)
+	}
+	cancel()
+	if r := must(m.Solve()); r != Sat {
+		t.Fatalf("got %v, want Sat", r)
+	}
+}

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Builds libloki.so from capi/, then runs the Python binding's tests and its
-# examples. -B keeps Python from writing __pycache__ folders into the repo.
+# Builds libloki.so from capi/ (with zig: see scripts/env.sh), then runs the
+# Python binding's tests and its examples. -B keeps Python from writing
+# __pycache__ folders into the repo.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/env.sh
 mkdir -p build
 
 # The tests check behaviour, not speed, so the library is built without

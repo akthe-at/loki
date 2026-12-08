@@ -9,6 +9,8 @@ import itertools
 import os
 import random
 import sys
+import threading
+import time
 import unittest
 from collections.abc import Callable
 
@@ -16,11 +18,24 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 
 import loki  # noqa: E402 (after the sys.path setup)
-from loki import IntVar, LokiError, Model, Result  # noqa: E402 (after the sys.path setup)
+from loki import (  # noqa: E402 (after the sys.path setup)
+    Goal,
+    IntVar,
+    LokiError,
+    Model,
+    Result,
+    Stop,
+)
 
 from examples import nqueens, sudoku  # noqa: E402 (after the sys.path setup)
 
-ERR_LITERAL, ERR_INT_VAR, ERR_ARGUMENT, ERR_OVERFLOW = -2, -6, -7, -8
+ERR_LITERAL, ERR_NO_SOLUTION, ERR_INT_VAR, ERR_ARGUMENT, ERR_OVERFLOW = (
+    -2,
+    -4,
+    -6,
+    -7,
+    -8,
+)
 
 
 class Counting:
@@ -43,6 +58,8 @@ class Counting:
     def __getattr__(self, name: str) -> Callable[..., object]:
         """Return lib's function name, wrapped to count or check it."""
         f = getattr(self._lib, name)
+        if name.startswith("loki_stop_"):
+            return f  # a stop flag, not a model
         if name == "loki_model_new":
 
             def new() -> int:
@@ -298,6 +315,167 @@ class TestSumsAndIntegers(unittest.TestCase):
                 got = sum(w * m.value(p) for w, p in zip(ow, ps, strict=True))
                 got += sum(c * m.int_value(x) for c, x in zip(oc, xs, strict=True))
                 self.assertEqual(got, best)
+
+
+def pigeons(m: Model, n: int, *, escape: bool) -> list[int]:
+    """
+    Put n + 1 pigeons into n holes, at most one per hole, as pairwise clauses.
+
+    Without escape it is UNSAT and, for n = 12, far too hard to prove. With
+    escape each pigeon may be let off instead: the returned "let off"
+    literals are the objective, whose optimum, 1, is just as hard to prove.
+    """
+    off = []
+    holes = []
+    for _ in range(n + 1):
+        row = [m.new_bool() for _ in range(n)]
+        holes.append(row)
+        if escape:
+            off.append(m.new_bool())
+            m.add_clause([*row, off[-1]])
+        else:
+            m.add_clause(row)
+    for h in range(n):
+        for p, q in itertools.combinations(range(n + 1), 2):
+            m.add_clause([-holes[p][h], -holes[q][h]])
+    return off
+
+
+class TestLimits(unittest.TestCase):
+    """Limits, stop flags, and what is known about the optimum."""
+
+    def test_limits_end_a_solve(self) -> None:
+        """Each limit ends a solve too hard to finish with UNKNOWN."""
+        with Model() as m:
+            pigeons(m, 12, escape=False)
+            self.assertEqual(m.solve(max_conflicts=100), Result.UNKNOWN)
+            self.assertEqual(m.solve(max_work=0.01), Result.UNKNOWN)
+            self.assertEqual(m.solve(time_limit=0.05), Result.UNKNOWN)
+
+    def test_bad_limits_are_refused(self) -> None:
+        """loki refuses a bad number; Python a bad type or profile."""
+        with Model() as m:
+            a = m.new_bool()
+            for bad in (
+                {"time_limit": -1},
+                {"max_work": float("nan")},
+                {"max_conflicts": -1},
+            ):
+                with self.assertRaises(LokiError) as e:
+                    m.solve(**bad)
+                self.assertEqual(e.exception.code, ERR_ARGUMENT)
+            with self.assertRaises(ValueError):
+                m.minimize([a], profile="fast")
+            with self.assertRaises(OverflowError):
+                m.minimize([a], seed=-1)
+            with self.assertRaises(TypeError):
+                m.solve(stop=1)  # ty: ignore[invalid-argument-type] (on purpose)
+            closed = Stop()
+            closed.close()
+            with self.assertRaises(ValueError):
+                m.solve(stop=closed)
+
+    def test_stop_from_another_thread(self) -> None:
+        """A stop ends an optimization with the best solution so far."""
+        with Model() as m, Stop() as stop:
+            off = pigeons(m, 12, escape=True)
+            threading.Timer(0.1, stop.request).start()
+            start = time.monotonic()
+            r = m.minimize(off, stop=stop)
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertEqual(r, Result.SAT)
+            self.assertFalse(m.optimal())
+            self.assertGreaterEqual(m.objective_value(), 1)
+            self.assertLess(m.objective_bound(), m.objective_value())
+            # Once set, it stays set.
+            self.assertEqual(m.solve(stop=stop), Result.UNKNOWN)
+
+    def test_optimal_and_bound(self) -> None:
+        """A finished optimization is proven, with the bound at the optimum."""
+        with Model() as m:
+            x, y = m.new_int(0, 5), m.new_int(0, 5)
+            m.add_int_linear([x, y], ">=", 4)
+            for profile in ("default", "coverage"):
+                r = m.minimize(int_vars=[x, y], coefs=[3, 2], profile=profile, seed=5)
+                self.assertEqual(r, Result.SAT)
+                self.assertEqual(m.objective_value(), 8)
+                self.assertTrue(m.optimal())
+                self.assertEqual(m.objective_bound(), 8)
+            self.assertEqual(m.solve(), Result.SAT)
+            with self.assertRaises(LokiError) as e:
+                m.optimal()
+            self.assertEqual(e.exception.code, ERR_NO_SOLUTION)
+
+
+class TestExplaining(unittest.TestCase):
+    """Assumptions, rules and hints."""
+
+    def test_assumptions(self) -> None:
+        """Assumptions last one solve; failed names the ones to blame."""
+        with Model() as m:
+            a, b, c = m.new_bool(), m.new_bool(), m.new_bool()
+            m.add_clause([-a, -b])
+            self.assertEqual(m.solve([a]), Result.SAT)
+            self.assertFalse(m.value(b))
+            self.assertEqual(m.solve([a, c, b]), Result.UNSAT)
+            self.assertTrue(m.failed(a))
+            self.assertTrue(m.failed(b))
+            self.assertFalse(m.failed(c))
+            self.assertEqual(m.solve(), Result.SAT)
+            with self.assertRaises(LokiError):
+                m.failed(a)
+
+    def test_rules(self) -> None:
+        """broken_rules names the rules that clash."""
+        with Model() as m:
+            a, b = m.new_bool(), m.new_bool()
+            with m.rule("a off") as label:
+                m.add_clause([-a])
+            self.assertGreater(label, b)
+            with m.rule("need a"):
+                m.add_linear([a, b], ">=", 2, weights=[2, 1])
+            with m.rule("unrelated"):
+                m.add_clause([b])
+            with self.assertRaises(LokiError), m.rule("outer"), m.rule("nested"):
+                pass
+            self.assertEqual(m.solve(), Result.UNSAT)
+            self.assertEqual(sorted(m.broken_rules()), ["a off", "need a"])
+
+    def test_hints(self) -> None:
+        """A whole hinted solution comes back as it is."""
+        with Model() as m:
+            lits = [m.new_bool() for _ in range(12)]
+            x = m.new_int(0, 50)
+            want = [lit if i % 2 else -lit for i, lit in enumerate(lits)]
+            for lit in want:
+                m.add_hint(lit)
+            m.add_int_hint(x, 31)
+            self.assertEqual(m.solve(), Result.SAT)
+            self.assertTrue(all(m.value(lit) for lit in want))
+            self.assertEqual(m.int_value(x), 31)
+            with self.assertRaises(LokiError):
+                m.add_hint(99)
+
+
+class TestLex(unittest.TestCase):
+    """Goals in priority order."""
+
+    def test_minimize_lex(self) -> None:
+        """The smallest x + y, then the largest y among those."""
+        with Model() as m:
+            x, y = m.new_int(0, 9), m.new_int(0, 9)
+            m.add_int_linear([x, y], ">=", 10)
+            goals = [Goal(int_vars=[x, y]), Goal(int_vars=[y], coefs=[-1])]
+            self.assertEqual(m.minimize_lex(goals), Result.SAT)
+            self.assertEqual(m.goal_value(0), 10)
+            self.assertEqual(m.goal_value(1), -9)
+            self.assertEqual((m.int_value(x), m.int_value(y)), (1, 9))
+            self.assertTrue(m.optimal())
+            with self.assertRaises(LokiError):
+                m.goal_value(2)
+            with self.assertRaises(LokiError) as e:
+                m.minimize_lex([])
+            self.assertEqual(e.exception.code, ERR_ARGUMENT)
 
 
 class TestLifetime(unittest.TestCase):
