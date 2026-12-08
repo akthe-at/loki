@@ -101,7 +101,6 @@ If you want more control (settings like restarts, phase saving or clause minimiz
 
 loki builds as a shared library with a C API, so other languages can use it too:
 
-
 ```sh
 scripts/test_c.sh       # builds build/libloki.so and runs the C tests
 ```
@@ -127,6 +126,25 @@ with Model() as m:
 ```sh
 python3 python/examples/sudoku.py
 python3 python/examples/nqueens.py 30
+```
+
+### from Go
+
+The Go package in `go/` links `build/libloki.a` straight into your program through cgo, so there's no shared library to ship alongside it. `scripts/test_go.sh` builds the library and runs the tests.
+
+```go
+m := loki.NewModel()
+defer m.Close()
+a, _ := m.NewBool()
+b, _ := m.NewBool()
+_ = m.AddClause(a, b) // a or b
+```
+
+With [zig](https://ziglang.org) as the C compiler you get one static musl binary that runs on Alpine or in a `FROM scratch` image:
+
+```sh
+CGO_ENABLED=1 CC="zig cc -target x86_64-linux-musl" \
+	go build -ldflags '-linkmode external -extldflags -static' ./examples/nqueens
 ```
 
 ### building a model
@@ -236,8 +254,9 @@ odin test tests -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true # public API
 scripts/fetch_bench.sh            # download the SATLIB random sets into bench/
 scripts/fetch_bench.sh structured # and the structured ones (bmc, qg, ...)
 scripts/bench.sh                  # run them all and check every answer
-scripts/test_c.sh				  # test the c api
+scripts/test_c.sh                 # test the c api
 scripts/test_python.sh            # test the python bindings
+scripts/test_go.sh                # the Go binding, and a static musl build with zig
 ```
 
 ## what I'm working on / towards
