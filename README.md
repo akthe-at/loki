@@ -265,6 +265,19 @@ defer delete(solution)
 n := loki.int_value(&m, slices, solution)
 ```
 
+Use `add_max_equality`, `add_min_equality`, or `add_abs_equality` to tie a new integer to the maximum, minimum, or absolute value of other integers. You can then optimize that integer. For example, if `nights` holds the number of nights each doctor works, you can minimize the largest workload.
+
+```odin
+most := loki.new_int_var(&m, 0, 28)
+loki.add_max_equality(&m, most, nights)
+result, best, solution := loki.model_minimize(&m, {vars = {most}})
+defer delete(solution)
+```
+
+These three constraints use native propagation by default. For example, the solver can cap the largest workload as soon as it knows each doctor's upper bound. Build with `-define:LOKI_NATIVE_LIN_MAX=false` to compare with the encoding based on linear constraints and Boolean literals.
+
+`add_mixed_linear` sums literals and integers in one constraint. For example, it can set `nights[d]` equal to the number of shifts assigned to doctor `d`.
+
 There are a few bigger ones in `examples/`:
 
 ```sh
@@ -272,6 +285,8 @@ odin run examples/sudoku
 odin run examples/nqueens -- 8
 odin run examples/roster
 odin run examples/nights -- 4   # 2 doctors, 7 nights, at most 4 each (try 3: Unsat, and it says which rules clash)
+odin run examples/fairness -o:speed # 4 doctors, 28 nights (try -- --targets for individual workload targets)
+odin run examples/makespan      # minimize the latest completion time across two chains of jobs
 odin run examples/stations      # cheapest set of fire stations that reaches every town
 odin run examples/year -o:speed # 40 doctors, a whole year of shifts (add -- --counter to see the old way)
 odin run examples/knapsack      # load a van for the most money: integer amounts, a roof box you can rent (try -- --random 10 --seed 3)
