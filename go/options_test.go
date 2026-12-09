@@ -83,6 +83,45 @@ func TestOptimalAndBound(t *testing.T) {
 	}
 }
 
+func TestFirstSolutionTimeAndCount(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	if _, err := m.FirstSolutionTime(); err == nil {
+		t.Fatal("FirstSolutionTime before any optimization: want an error")
+	}
+	if _, err := m.SolutionCount(); err == nil {
+		t.Fatal("SolutionCount before any optimization: want an error")
+	}
+	off := pigeons(t, m, 5, true)
+	start := time.Now()
+	if r := must(m.Minimize(Goal{Lits: off})); r != Sat {
+		t.Fatalf("got %v, want Sat", r)
+	}
+	elapsed := time.Since(start)
+	if d := must(m.FirstSolutionTime()); d <= 0 || d > elapsed {
+		t.Fatalf("first solution after %v, the call took %v", d, elapsed)
+	}
+	if n := must(m.SolutionCount()); n < 1 {
+		t.Fatalf("%d solutions, want at least 1", n)
+	}
+
+	// A change to the model drops both.
+	must(m.NewBool())
+	if _, err := m.FirstSolutionTime(); err == nil {
+		t.Fatal("FirstSolutionTime after a change: want an error")
+	}
+	if _, err := m.SolutionCount(); err == nil {
+		t.Fatal("SolutionCount after a change: want an error")
+	}
+	m.Close()
+	if _, err := m.FirstSolutionTime(); err != ErrClosed {
+		t.Fatalf("FirstSolutionTime after Close: got %v, want ErrClosed", err)
+	}
+	if _, err := m.SolutionCount(); err != ErrClosed {
+		t.Fatalf("SolutionCount after Close: got %v, want ErrClosed", err)
+	}
+}
+
 func TestLimitsStopASolve(t *testing.T) {
 	m := NewModel()
 	defer m.Close()

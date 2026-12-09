@@ -316,6 +316,18 @@ int32_t loki_optimal(loki_model *m);
  * loki_minimize or loki_maximize and said LOKI_SAT or LOKI_UNKNOWN. */
 int32_t loki_objective_bound(loki_model *m, int64_t *bound);
 
+/* Writes to *seconds how long the last optimization took to find its first
+ * solution, counted from when the solver started on it (presolve included,
+ * checking the arguments not), and returns LOKI_OK. Errors: LOKI_ERR_NULL
+ * (m or seconds), LOKI_ERR_NO_SOLUTION unless the last solution came from an
+ * optimization. */
+int32_t loki_first_solution_time(loki_model *m, double *seconds);
+
+/* Writes to *count how many solutions the last optimization found, each
+ * better than the one before (at least 1), and returns LOKI_OK. Errors: those
+ * of loki_first_solution_time. */
+int32_t loki_solution_count(loki_model *m, int64_t *count);
+
 #ifdef __cplusplus
 }
 #endif

@@ -146,10 +146,38 @@ static void ranked_goals(void) {
     loki_model_free(m);
 }
 
+/* How soon an optimization found its first solution, and how many it found. */
+static void first_solution(void) {
+    loki_model *m = loki_model_new();
+    double seconds = -1;
+    int64_t count = -1;
+    check(loki_first_solution_time(m, &seconds) == LOKI_ERR_NO_SOLUTION, "no time before optimizing");
+    check(loki_solution_count(m, &count) == LOKI_ERR_NO_SOLUTION, "no count before optimizing");
+
+    int32_t x = loki_new_int(m, 0, 9), y = loki_new_int(m, 0, 9);
+    int32_t xy[] = {x, y};
+    loki_add_int_linear(m, xy, NULL, 2, LOKI_GE, 10);
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    check(loki_minimize(m, NULL, NULL, 0, xy, NULL, 2) == LOKI_SAT, "minimize x + y");
+    double elapsed = seconds_since(start);
+    check(loki_first_solution_time(m, &seconds) == LOKI_OK, "the first solution's time");
+    check(seconds > 0 && seconds <= elapsed, "it is within the call");
+    check(loki_solution_count(m, &count) == LOKI_OK && count >= 1, "at least one solution");
+    check(loki_first_solution_time(m, NULL) == LOKI_ERR_NULL, "a NULL seconds");
+    check(loki_solution_count(m, NULL) == LOKI_ERR_NULL, "a NULL count");
+
+    loki_new_bool(m);
+    check(loki_first_solution_time(m, &seconds) == LOKI_ERR_NO_SOLUTION, "a change drops the time");
+    check(loki_solution_count(m, &count) == LOKI_ERR_NO_SOLUTION, "and the count");
+    loki_model_free(m);
+}
+
 int main(void) {
     limits_and_stop();
     rules_and_assumptions();
     ranked_goals();
+    first_solution();
     if (failures > 0) {
         printf("%d checks failed\n", failures);
         return 1;

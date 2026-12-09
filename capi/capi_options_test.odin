@@ -3,6 +3,7 @@ package capi
 import "core:math"
 import "core:mem"
 import "core:testing"
+import "core:time"
 
 @(private = "file")
 begin_tracking :: proc(t: ^mem.Tracking_Allocator) {
@@ -237,6 +238,68 @@ capi_stop_flag :: proc(t: ^testing.T) {
 	bound: i64
 	testing.expect_value(t, loki_objective_bound(h, &bound), OK)
 	testing.expect_value(t, bound, 0)
+}
+
+// After an optimization says SAT, loki_first_solution_time and
+// loki_solution_count report how soon it found a solution and how many better
+// ones it found. An UNKNOWN, a plain solve or a change to the model drops them.
+@(test)
+capi_first_solution_time_and_count :: proc(t: ^testing.T) {
+	tr: mem.Tracking_Allocator
+	begin_tracking(&tr)
+	defer end_tracking(t, &tr)
+
+	h := loki_model_new()
+	defer loki_model_free(h)
+	seconds: f64
+	count: i64
+	testing.expect_value(t, loki_first_solution_time(h, &seconds), ERR_NO_SOLUTION)
+	testing.expect_value(t, loki_solution_count(h, &count), ERR_NO_SOLUTION)
+
+	off := pigeons(h, 6, 5, true)
+	defer delete(off)
+	start := time.tick_now()
+	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil), SAT)
+	elapsed := time.duration_seconds(time.tick_since(start))
+	testing.expect_value(t, loki_first_solution_time(h, &seconds), OK)
+	testing.expectf(t, seconds > 0 && seconds <= elapsed, "first solution at %fs, call took %fs", seconds, elapsed)
+	testing.expect_value(t, loki_solution_count(h, &count), OK)
+	testing.expectf(t, count >= 1, "%d solutions", count)
+	testing.expect_value(t, loki_first_solution_time(h, nil), ERR_NULL)
+	testing.expect_value(t, loki_solution_count(h, nil), ERR_NULL)
+	testing.expect_value(t, loki_first_solution_time(nil, &seconds), ERR_NULL)
+	testing.expect_value(t, loki_solution_count(nil, &count), ERR_NULL)
+
+	// Maximizing and loki_minimize_lex report them too.
+	testing.expect_value(t, loki_maximize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil), SAT)
+	testing.expect_value(t, loki_first_solution_time(h, &seconds), OK)
+	testing.expect_value(t, loki_solution_count(h, &count), OK)
+	testing.expectf(t, count >= 1, "%d solutions", count)
+	goal := one_goal(raw_data(off[:]), nil, i32(len(off)), nil, nil, 0)
+	testing.expect_value(t, loki_minimize_lex(h, &goal[0], 1, nil), SAT)
+	testing.expect_value(t, loki_first_solution_time(h, &seconds), OK)
+	testing.expect_value(t, loki_solution_count(h, &count), OK)
+
+	// A plain solve drops them, and so does any change to the model.
+	testing.expect_value(t, loki_solve(h), SAT)
+	testing.expect_value(t, loki_first_solution_time(h, &seconds), ERR_NO_SOLUTION)
+	testing.expect_value(t, loki_solution_count(h, &count), ERR_NO_SOLUTION)
+	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil), SAT)
+	loki_new_bool(h)
+	testing.expect_value(t, loki_first_solution_time(h, &seconds), ERR_NO_SOLUTION)
+	testing.expect_value(t, loki_solution_count(h, &count), ERR_NO_SOLUTION)
+
+	// An optimization that found nothing has nothing to report.
+	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil), SAT)
+	stop := loki_stop_new()
+	defer loki_stop_free(stop)
+	loki_stop_request(stop)
+	o := opt({
+		stop = stop,
+	})
+	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, &o), UNKNOWN)
+	testing.expect_value(t, loki_first_solution_time(h, &seconds), ERR_NO_SOLUTION)
+	testing.expect_value(t, loki_solution_count(h, &count), ERR_NO_SOLUTION)
 }
 
 // A limit that ends an optimization after its first solutions leaves the best

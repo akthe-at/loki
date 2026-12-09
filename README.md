@@ -113,7 +113,7 @@ From C, include `include/loki.h` and link with `-lloki`. Every function checks i
 
 Everything the CLI's flags do is there too, plus a few things the CLI can't do:
 
-- **limits and stopping**: `loki_solve_opts`, `loki_minimize_opts` and friends take a `loki_options` (start from `LOKI_OPTIONS_INIT`): a time limit, deterministic work, conflicts, the seed, the coverage profile, and a `loki_stop` flag another thread can set. A stopped optimization keeps its best solution; `loki_optimal` and `loki_objective_bound` say how good it is.
+- **limits and stopping**: `loki_solve_opts`, `loki_minimize_opts` and friends take a `loki_options` (start from `LOKI_OPTIONS_INIT`): a time limit, deterministic work, conflicts, the seed, the coverage profile, and a `loki_stop` flag another thread can set. A stopped optimization keeps its best solution; `loki_optimal` and `loki_objective_bound` say how good it is, and `loki_first_solution_time` and `loki_solution_count` how soon it found a solution and how many better ones followed (the CLI's `o` lines).
 - **why is it Unsat?**: `loki_begin_rule` / `loki_end_rule` name groups of constraints, and `loki_broken_rule` names the ones that clash. `loki_solve_assuming` tries assumptions, and `loki_failed` says which ones are to blame. A model keeps its solver between solves while it doesn't change, so what it learned carries over.
 - **hints**: `loki_add_hint` and `loki_add_int_hint`, say last week's roster.
 - **ranked goals**: `loki_minimize_lex` minimizes several goals in priority order.
@@ -134,7 +134,7 @@ with Model() as m:
         print(m.value(a), m.value(b))  # False True
 ```
 
-Limits are keyword arguments (`m.minimize(lits, time_limit=25, profile="coverage")`), and a `Stop()` passed as `stop=` ends a solve from another thread. There's `solve(assumptions)` with `failed`, `with m.rule("name"):` with `broken_rules()`, `add_hint`, and `minimize_lex([Goal(...), ...])`.
+Limits are keyword arguments (`m.minimize(lits, time_limit=25, profile="coverage")`), and a `Stop()` passed as `stop=` ends a solve from another thread. There's `solve(assumptions)` with `failed`, `with m.rule("name"):` with `broken_rules()`, `add_hint`, and `minimize_lex([Goal(...), ...])`. After an optimization, `first_solution_time()` and `solution_count()` say how soon it found a solution and how many it found.
 
 ```sh
 python3 python/examples/sudoku.py
@@ -166,7 +166,8 @@ ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 defer cancel()
 r, err := m.MinimizeContext(ctx, loki.Goal{Lits: missed}, &loki.Options{Profile: loki.ProfileCoverage})
 // r == loki.Sat: ObjectiveValue is the best cost found, Optimal says whether
-// it's proven, ObjectiveBound how low it could still go.
+// it's proven, ObjectiveBound how low it could still go, FirstSolutionTime
+// how soon a solution turned up and SolutionCount how many did.
 ```
 
 The rest of the C API is there too: `Rule` / `BrokenRules` and `SolveAssuming` / `Failed` to find out why a model is Unsat, `AddHint` and `AddIntHint`, and `MinimizeLex` for goals in priority order.

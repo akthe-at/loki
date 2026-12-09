@@ -60,6 +60,8 @@ Handle :: struct {
 	costs:       []int, // each goal's value in that solution, after an optimization
 	optimal:     bool, // those values are proven best
 	bound:       Maybe(int), // no solution beats this on the first goal, after an optimization said SAT or UNKNOWN
+	first_time:  time.Duration, // from the start of the optimization that found costs to its first solution
+	solutions:   int, // the solutions that optimization found, each better than the one before
 	unsat:       bool, // the last solve said UNSAT: failed and broken are its explanation
 	failed:      [dynamic]loki.Literal, // the assumptions to blame (rule labels among them)
 	broken:      [dynamic]cstring, // the names of the rules to blame, owned here
@@ -471,7 +473,8 @@ to_literal :: proc(h: ^Handle, x: i32) -> (loki.Literal, bool) {
 }
 
 // forget_solution drops what the last solve found: its solution, the goals'
-// values, what is known about the optimum and the explanation of an UNSAT.
+// values, what is known about the optimum and how it was found, and the
+// explanation of an UNSAT.
 // After a change to the model they may be wrong.
 @(private)
 forget_solution :: proc(h: ^Handle) {
@@ -481,6 +484,8 @@ forget_solution :: proc(h: ^Handle) {
 	h.costs = nil
 	h.optimal = false
 	h.bound = nil
+	h.first_time = 0
+	h.solutions = 0
 	h.unsat = false
 	clear(&h.failed)
 	for name in h.broken {
@@ -877,6 +882,8 @@ optimize :: proc(h: ^Handle, caller: string, in_goals: []Goal, maximize: bool, o
 		h.solution = solution
 		h.optimal = search.optimal
 		h.bound = search.bound
+		h.first_time = search.first_incumbent_time
+		h.solutions = search.solutions
 		return SAT
 	case .Unsat:
 		return UNSAT
@@ -1076,6 +1083,48 @@ loki_objective_bound :: proc "c" (h: ^Handle, bound: ^i64) -> i32 {
 		return fail(h, ERR_NO_SOLUTION, #procedure, "no bound: minimize or maximize first")
 	}
 	bound^ = i64(b)
+	return OK
+}
+
+// loki_first_solution_time writes to seconds how long the last optimization
+// took to find its first solution, from when the solver started on it
+// (presolve included, reading the arguments not), and returns OK. Errors:
+// ERR_NULL (h or seconds); ERR_NO_SOLUTION unless the last solution came from
+// an optimization.
+@(export)
+loki_first_solution_time :: proc "c" (h: ^Handle, seconds: ^f64) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if seconds == nil {
+		return fail(h, ERR_NULL, #procedure, "seconds is NULL")
+	}
+	if h.costs == nil {
+		return fail(h, ERR_NO_SOLUTION, #procedure, "no solution: minimize or maximize first")
+	}
+	seconds^ = time.duration_seconds(h.first_time)
+	return OK
+}
+
+// loki_solution_count writes to count how many solutions the last
+// optimization found, each better than the one before (at least 1), and
+// returns OK. Errors: those of loki_first_solution_time.
+@(export)
+loki_solution_count :: proc "c" (h: ^Handle, count: ^i64) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if count == nil {
+		return fail(h, ERR_NULL, #procedure, "count is NULL")
+	}
+	if h.costs == nil {
+		return fail(h, ERR_NO_SOLUTION, #procedure, "no solution: minimize or maximize first")
+	}
+	count^ = i64(h.solutions)
 	return OK
 }
 

@@ -32,6 +32,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -491,6 +492,37 @@ func (m *Model) ObjectiveBound() (int64, error) {
 		return 0, err
 	}
 	return int64(v), nil
+}
+
+// FirstSolutionTime returns how long the last Minimize, Maximize or
+// MinimizeLex took to find its first solution, counted from when the solver
+// started on it (presolve included, checking the goals not). It is there
+// after one said Sat.
+func (m *Model) FirstSolutionTime() (time.Duration, error) {
+	if m.h == nil {
+		return 0, ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	var s C.double
+	if _, err := m.check(C.loki_first_solution_time(m.h, &s)); err != nil {
+		return 0, err
+	}
+	return time.Duration(math.Round(float64(s) * float64(time.Second))), nil
+}
+
+// SolutionCount returns how many solutions the last Minimize, Maximize or
+// MinimizeLex found, each better than the one before: at least 1. It is
+// there after one said Sat.
+func (m *Model) SolutionCount() (int64, error) {
+	if m.h == nil {
+		return 0, ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	var n C.int64_t
+	if _, err := m.check(C.loki_solution_count(m.h, &n)); err != nil {
+		return 0, err
+	}
+	return int64(n), nil
 }
 
 // SolveAssuming is SolveContext with the assumptions held true for this solve

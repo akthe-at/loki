@@ -406,6 +406,26 @@ class TestLimits(unittest.TestCase):
                 m.optimal()
             self.assertEqual(e.exception.code, ERR_NO_SOLUTION)
 
+    def test_first_solution_time_and_count(self) -> None:
+        """An optimization reports how soon it found a solution, and how many."""
+        with Model() as m:
+            for report in (m.first_solution_time, m.solution_count):
+                with self.assertRaises(LokiError) as e:
+                    report()
+                self.assertEqual(e.exception.code, ERR_NO_SOLUTION)
+            off = pigeons(m, 5, escape=True)
+            start = time.monotonic()
+            self.assertEqual(m.minimize(off), Result.SAT)
+            elapsed = time.monotonic() - start
+            self.assertGreater(m.first_solution_time(), 0)
+            self.assertLessEqual(m.first_solution_time(), elapsed)
+            self.assertGreaterEqual(m.solution_count(), 1)
+            m.new_bool()
+            for report in (m.first_solution_time, m.solution_count):
+                with self.assertRaises(LokiError) as e:
+                    report()
+                self.assertEqual(e.exception.code, ERR_NO_SOLUTION)
+
 
 class TestExplaining(unittest.TestCase):
     """Assumptions, rules and hints."""

@@ -162,6 +162,8 @@ _SIGNATURES = {
     "loki_goal_value": ([_HANDLE, _I32, _I64P], _I32),
     "loki_optimal": ([_HANDLE], _I32),
     "loki_objective_bound": ([_HANDLE, _I64P], _I32),
+    "loki_first_solution_time": ([_HANDLE, ctypes.POINTER(ctypes.c_double)], _I32),
+    "loki_solution_count": ([_HANDLE, _I64P], _I32),
 }
 
 
@@ -671,4 +673,26 @@ class Model:
         h = self._handle()
         out = _I64()
         self._check(_lib.loki_objective_bound(h, ctypes.byref(out)))
+        return out.value
+
+    def first_solution_time(self) -> float:
+        """Return the seconds the last optimization took to find a solution.
+
+        Counted from when the solver started on it (presolve included,
+        checking the arguments not); there after minimize, maximize or
+        minimize_lex returned SAT.
+        """
+        h = self._handle()
+        out = ctypes.c_double()
+        self._check(_lib.loki_first_solution_time(h, ctypes.byref(out)))
+        return out.value
+
+    def solution_count(self) -> int:
+        """Return how many solutions the last optimization found (at least 1).
+
+        Each was better than the one before.
+        """
+        h = self._handle()
+        out = _I64()
+        self._check(_lib.loki_solution_count(h, ctypes.byref(out)))
         return out.value
