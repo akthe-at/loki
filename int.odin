@@ -176,7 +176,6 @@ int_value :: proc(m: ^Model, x: Int_Var, solution: []bool) -> int {
 // at every step. Then every sum the propagator works out stays within
 // max(int). It works in i128, which holds any product of two ints, and
 // allocates nothing. weights and coefs may be nil, meaning 1 each.
-@(private)
 int_sum_fits :: proc(
 	m: ^Model,
 	lits: []Literal,
@@ -196,7 +195,7 @@ int_sum_fits :: proc(
 		lo, hi := i128(dom_min(d)), i128(dom_max(d))
 		constant += a * lo
 		spread += abs(a) * (hi - lo)
-		if abs(constant) > limit {
+		if spread > limit || abs(constant) > limit {
 			return false
 		}
 	}

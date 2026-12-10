@@ -117,6 +117,7 @@ Everything the CLI's flags do is there too, plus a few things the CLI can't do:
 - **why is it Unsat?**: `loki_begin_rule` / `loki_end_rule` name groups of constraints, and `loki_broken_rule` names the ones that clash. `loki_solve_assuming` tries assumptions, and `loki_failed` says which ones are to blame. A model keeps its solver between solves while it doesn't change, so what it learned carries over.
 - **hints**: `loki_add_hint` and `loki_add_int_hint`, say last week's roster.
 - **ranked goals**: `loki_minimize_lex` minimizes several goals in priority order.
+- **integer modeling helpers** (v0.8.0): `loki_add_max_equality(m, target, vars, n)`, `loki_add_min_equality(m, target, vars, n)`, and `loki_add_abs_equality(m, target, x)` constrain a target integer variable. `loki_add_mixed_linear(m, lits, weights, n_lits, vars, coefs, n_vars, op, k)` compares the weights of true literals plus the weighted integer terms with `k`. Pass `NULL` for unit weights or coefficients. All four helpers honor an enclosing rule.
 
 From Python there's no compiler involved: `python/loki.py` loads the library with `ctypes`.
 
@@ -135,6 +136,8 @@ with Model() as m:
 ```
 
 Limits are keyword arguments (`m.minimize(lits, time_limit=25, profile="coverage")`), and a `Stop()` passed as `stop=` ends a solve from another thread. There's `solve(assumptions)` with `failed`, `with m.rule("name"):` with `broken_rules()`, `add_hint`, and `minimize_lex([Goal(...), ...])`. After an optimization, `first_solution_time()` and `solution_count()` say how soon it found a solution and how many it found.
+
+Use `m.add_max_equality(target, int_vars)`, `m.add_min_equality(target, int_vars)`, or `m.add_abs_equality(target, x)` for integer equalities. To count two Boolean literals into an integer variable `count`, use `m.add_mixed_linear([a, b], [count], "==", 0, coefs=[-1])`. Omitted weights and coefficients default to 1.
 
 ```sh
 python3 python/examples/sudoku.py
@@ -171,6 +174,8 @@ r, err := m.MinimizeContext(ctx, loki.Goal{Lits: missed}, &loki.Options{Profile:
 ```
 
 The rest of the C API is there too: `Rule` / `BrokenRules` and `SolveAssuming` / `Failed` to find out why a model is Unsat, `AddHint` and `AddIntHint`, and `MinimizeLex` for goals in priority order.
+
+Use `m.AddMaxEquality(target, xs)`, `m.AddMinEquality(target, xs)`, or `m.AddAbsEquality(target, x)` for integer equalities. `m.AddMixedLinear([]loki.Lit{a, b}, nil, []loki.IntVar{count}, []int64{-1}, loki.Eq, 0)` sets `count` to the number of true literals in `a, b`. Nil weights and coefficients default to 1.
 
 With [zig](https://ziglang.org) as the C compiler you get one static musl binary that runs on Alpine or in a `FROM scratch` image:
 

@@ -341,6 +341,88 @@ def pigeons(m: Model, n: int, *, escape: bool) -> list[int]:
     return off
 
 
+class TestModelingHelpers(unittest.TestCase):
+    """Test extrema, absolute value and mixed sums through the C library."""
+
+    def test_extrema_abs_and_weighted_sum(self) -> None:
+        """Check negative extrema, absolute value across zero and a mixed sum."""
+        with Model() as m:
+            x, y = m.new_int(-5, -5), m.new_int(-2, -2)
+            largest, smallest = m.new_int(-10, 10), m.new_int(-10, 10)
+            signed, magnitude = m.new_int(-3, 3), m.new_int(0, 10)
+            worked, off = m.new_bool(), m.new_bool()
+            total = m.new_int(0, 30)
+            m.add_max_equality(largest, iter([x, y]))
+            m.add_min_equality(smallest, [x, y])
+            m.add_abs_equality(magnitude, signed)
+            m.add_clause([worked])
+            m.add_clause([-off])
+            m.add_mixed_linear(
+                [worked, off], [x, total], "==", 0, weights=[8, 12], coefs=[-2, -1]
+            )
+            for value in (-3, 0, 3):
+                with self.subTest(value=value):
+                    self.assertEqual(m.solve([m.int_eq(signed, value)]), Result.SAT)
+                    self.assertEqual(m.int_value(largest), -2)
+                    self.assertEqual(m.int_value(smallest), -5)
+                    self.assertEqual(m.int_value(magnitude), abs(value))
+                    self.assertEqual(m.int_value(total), 18)
+
+    def test_validation(self) -> None:
+        """Reject invalid arguments and keep the last solution."""
+        with Model() as m:
+            x, lit = m.new_int(0, 1), m.new_bool()
+            bad = IntVar(-1)
+            self.assertEqual(m.solve(), Result.SAT)
+            for add in (m.add_max_equality, m.add_min_equality):
+                with self.assertRaises(LokiError) as err:
+                    add(x, [])
+                self.assertEqual(err.exception.code, ERR_ARGUMENT)
+                with self.assertRaises(LokiError) as err:
+                    add(x, [bad])
+                self.assertEqual(err.exception.code, ERR_INT_VAR)
+            with self.assertRaises(LokiError) as err:
+                m.add_abs_equality(bad, x)
+            self.assertEqual(err.exception.code, ERR_INT_VAR)
+            with self.assertRaises(LokiError) as err:
+                m.add_mixed_linear([0], [x], "==", 0)
+            self.assertEqual(err.exception.code, ERR_LITERAL)
+            with self.assertRaises(LokiError) as err:
+                m.add_mixed_linear([lit], [bad], "==", 0)
+            self.assertEqual(err.exception.code, ERR_INT_VAR)
+            with self.assertRaises(ValueError):
+                m.add_mixed_linear([lit], [x], "==", 0, weights=[])
+            with self.assertRaises(ValueError):
+                m.add_mixed_linear([lit], [x], "==", 0, coefs=[1, 2])
+            with self.assertRaises(LokiError) as err:
+                m.add_mixed_linear([lit], [x], "==", 0, weights=[2**63 - 1])
+            self.assertEqual(err.exception.code, ERR_OVERFLOW)
+            self.assertIn(m.int_value(x), (0, 1))
+
+    def test_helpers_inside_rules(self) -> None:
+        """Require both conflicting rules to appear in the explanation."""
+        for kind in ("max", "min", "abs", "mixed"):
+            with self.subTest(kind=kind), Model() as m:
+                x, target = m.new_int(0, 0), m.new_int(-2, 2)
+                lit = m.new_bool()
+                m.add_clause([lit])
+                with m.rule("helper"):
+                    if kind == "max":
+                        m.add_max_equality(target, [x])
+                    elif kind == "min":
+                        m.add_min_equality(target, [x])
+                    elif kind == "abs":
+                        m.add_abs_equality(target, x)
+                    else:
+                        m.add_mixed_linear([lit], [target], "==", 1)
+                self.assertEqual(m.solve(), Result.SAT)
+                self.assertEqual(m.int_value(target), 0)
+                with m.rule("pin"):
+                    m.add_int_linear([target], "==", -1 if kind == "min" else 1)
+                self.assertEqual(m.solve(), Result.UNSAT)
+                self.assertCountEqual(m.broken_rules(), ["helper", "pin"])
+
+
 class TestLimits(unittest.TestCase):
     """Limits, stop flags, and what is known about the optimum."""
 
@@ -353,17 +435,18 @@ class TestLimits(unittest.TestCase):
             self.assertEqual(m.solve(time_limit=0.05), Result.UNKNOWN)
 
     def test_bad_limits_are_refused(self) -> None:
-        """loki refuses a bad number; Python a bad type or profile."""
+        """Reject invalid limits, options and stop flags."""
         with Model() as m:
             a = m.new_bool()
-            for bad in (
-                {"time_limit": -1},
-                {"max_work": float("nan")},
-                {"max_conflicts": -1},
+            for option, solve in (
+                ("time_limit", lambda: m.solve(time_limit=-1)),
+                ("max_work", lambda: m.solve(max_work=float("nan"))),
+                ("max_conflicts", lambda: m.solve(max_conflicts=-1)),
             ):
-                with self.assertRaises(LokiError) as e:
-                    m.solve(**bad)
-                self.assertEqual(e.exception.code, ERR_ARGUMENT)
+                with self.subTest(option=option):
+                    with self.assertRaises(LokiError) as e:
+                        solve()
+                    self.assertEqual(e.exception.code, ERR_ARGUMENT)
             with self.assertRaises(ValueError):
                 m.minimize([a], profile="fast")
             with self.assertRaises(OverflowError):

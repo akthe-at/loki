@@ -292,6 +292,72 @@ func (m *Model) AddIntLinear(xs []IntVar, coefs []int64, op Op, k int64) error {
 	return err
 }
 
+type extremeFunc func(*C.loki_model, C.int32_t, *C.int32_t, C.int32_t) C.int32_t
+
+func (m *Model) addExtremeEquality(f extremeFunc, target IntVar, xs []IntVar) error {
+	if m.h == nil {
+		return ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	p, n, err := vars(xs)
+	if err != nil {
+		return err
+	}
+	_, err = m.check(f(m.h, C.int32_t(target), p, n))
+	return err
+}
+
+// AddMaxEquality requires target to equal the largest of the nonempty xs.
+func (m *Model) AddMaxEquality(target IntVar, xs []IntVar) error {
+	return m.addExtremeEquality(func(h *C.loki_model, y C.int32_t, p *C.int32_t, n C.int32_t) C.int32_t {
+		return C.loki_add_max_equality(h, y, p, n)
+	}, target, xs)
+}
+
+// AddMinEquality requires target to equal the smallest of the nonempty xs.
+func (m *Model) AddMinEquality(target IntVar, xs []IntVar) error {
+	return m.addExtremeEquality(func(h *C.loki_model, y C.int32_t, p *C.int32_t, n C.int32_t) C.int32_t {
+		return C.loki_add_min_equality(h, y, p, n)
+	}, target, xs)
+}
+
+// AddAbsEquality requires target to equal the absolute value of x.
+func (m *Model) AddAbsEquality(target, x IntVar) error {
+	if m.h == nil {
+		return ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	_, err := m.check(C.loki_add_abs_equality(m.h, C.int32_t(target), C.int32_t(x)))
+	return err
+}
+
+// AddMixedLinear compares the weights of the true ls plus the sum of
+// coefs[i] * xs[i] with k using op. Nil weights or coefs mean 1 each.
+func (m *Model) AddMixedLinear(ls []Lit, weights []int64, xs []IntVar, coefs []int64, op Op, k int64) error {
+	if m.h == nil {
+		return ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	p, nl, err := lits(ls)
+	if err != nil {
+		return err
+	}
+	w, err := numbers(weights, nl, "weights")
+	if err != nil {
+		return err
+	}
+	q, nx, err := vars(xs)
+	if err != nil {
+		return err
+	}
+	a, err := numbers(coefs, nx, "coefs")
+	if err != nil {
+		return err
+	}
+	_, err = m.check(C.loki_add_mixed_linear(m.h, p, w, nl, q, a, nx, C.int32_t(op), C.int64_t(k)))
+	return err
+}
+
 type boundFunc func(*C.loki_model, C.int32_t, C.int64_t, *C.int32_t) C.int32_t
 
 func (m *Model) intLit(f boundFunc, x IntVar, v int64) (Lit, error) {

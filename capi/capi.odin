@@ -72,7 +72,7 @@ Handle :: struct {
 // to it, a hint included, changes its size: the kept solver must be remade.
 @(private)
 Model_Size :: struct {
-	vars, clauses, linears, int_domains, int_lits, int_linears, hints, int_hints, rules: int,
+	vars, clauses, linears, int_domains, int_lits, int_linears, int_maxes, hints, int_hints, rules: int,
 }
 
 // Goal is loki_goal in loki.h: one objective.
@@ -297,6 +297,7 @@ model_size :: proc(m: ^loki.Model) -> Model_Size {
 		int_domains = len(f.int_domains),
 		int_lits = len(f.int_lits),
 		int_linears = len(f.int_linears),
+		int_maxes = len(f.int_maxes),
 		hints = len(m.hints),
 		int_hints = len(m.int_hints),
 		rules = len(m.rules),
@@ -808,6 +809,138 @@ loki_add_int_linear :: proc "c" (
 	forget_solution(h)
 	loki.add_int_linear(&h.model, xs, transmute([]int)a, o, int(k))
 
+	return OK
+}
+
+// loki_add_max_equality requires target to equal the largest of vars.
+@(export)
+loki_add_max_equality :: proc "c" (h: ^Handle, target: i32, vars: [^]i32, n: i32) -> i32 {
+	context = capi_context()
+	return add_extreme_equality(h, #procedure, target, vars, n, true)
+}
+
+// loki_add_min_equality requires target to equal the smallest of vars.
+@(export)
+loki_add_min_equality :: proc "c" (h: ^Handle, target: i32, vars: [^]i32, n: i32) -> i32 {
+	context = capi_context()
+	return add_extreme_equality(h, #procedure, target, vars, n, false)
+}
+
+@(private)
+add_extreme_equality :: proc(
+	h: ^Handle,
+	caller: string,
+	target: i32,
+	vars: [^]i32,
+	n: i32,
+	maximum: bool,
+) -> i32 {
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if n == 0 {
+		return fail(h, ERR_ARGUMENT, caller, "no variables")
+	}
+	if !int_var_ok(h, target) {
+		return fail_int_var(h, caller, target)
+	}
+	xs, code := read_int_vars(h, caller, vars, n)
+	if code != OK {
+		return code
+	}
+	defer delete(xs)
+
+	y := loki.Int_Var(target)
+	if !loki.differences_fit(&h.model, y, xs) {
+		return fail(h, ERR_OVERFLOW, caller, "numbers too large: see LOKI_SUM_LIMIT")
+	}
+	when !loki.LOKI_NATIVE_LIN_MAX {
+		if !has_room(h, int(n)) {
+			return fail(h, ERR_LIMIT, caller, "too many variables")
+		}
+	}
+
+	forget_solution(h)
+	if maximum {
+		loki.add_max_equality(&h.model, y, xs)
+	} else {
+		loki.add_min_equality(&h.model, y, xs)
+	}
+	return OK
+}
+
+// loki_add_abs_equality requires target to equal the absolute value of x.
+@(export)
+loki_add_abs_equality :: proc "c" (h: ^Handle, target, x: i32) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	if !int_var_ok(h, target) {
+		return fail_int_var(h, #procedure, target)
+	}
+	if !int_var_ok(h, x) {
+		return fail_int_var(h, #procedure, x)
+	}
+	y, input := loki.Int_Var(target), loki.Int_Var(x)
+	if !loki.abs_equality_fits(&h.model, y, input) {
+		return fail(h, ERR_OVERFLOW, #procedure, "numbers too large: see LOKI_SUM_LIMIT")
+	}
+	when !loki.LOKI_NATIVE_LIN_MAX {
+		if !has_room(h, 1) {
+			return fail(h, ERR_LIMIT, #procedure, "too many variables")
+		}
+	}
+
+	forget_solution(h)
+	loki.add_abs_equality(&h.model, y, input)
+	return OK
+}
+
+// loki_add_mixed_linear compares the weights of the true lits plus the sum of
+// coefs[i] * vars[i] with k. A nil weights or coefs means 1 for each term.
+@(export)
+loki_add_mixed_linear :: proc "c" (
+	h: ^Handle,
+	lits: [^]i32,
+	weights: [^]i64,
+	n_lits: i32,
+	vars: [^]i32,
+	coefs: [^]i64,
+	n_vars: i32,
+	op: i32,
+	k: i64,
+) -> i32 {
+	context = capi_context()
+	if h == nil {
+		return ERR_NULL
+	}
+	begin(h)
+	ls, lit_code := read_lits(h, #procedure, lits, n_lits)
+	if lit_code != OK {
+		return lit_code
+	}
+	defer delete(ls)
+	xs, var_code := read_int_vars(h, #procedure, vars, n_vars)
+	if var_code != OK {
+		return var_code
+	}
+	defer delete(xs)
+
+	o, ok := to_op(op)
+	if !ok {
+		return fail(h, ERR_ARGUMENT, #procedure, "op %d is not LOKI_LE, LOKI_GE or LOKI_EQ", op)
+	}
+	w := transmute([]int)weights[:n_lits] if weights != nil else nil
+	a := transmute([]int)coefs[:n_vars] if coefs != nil else nil
+	if !loki.int_sum_fits(&h.model, ls, w, xs, a, int(k)) {
+		return fail(h, ERR_OVERFLOW, #procedure, "numbers too large: see LOKI_SUM_LIMIT")
+	}
+
+	forget_solution(h)
+	loki.add_mixed_linear(&h.model, ls, w, xs, a, o, int(k))
 	return OK
 }
 

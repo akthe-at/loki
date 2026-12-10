@@ -124,6 +124,33 @@ int32_t loki_int_eq(loki_model *m, int32_t x, int64_t v, int32_t *lit);
 int32_t loki_add_int_linear(loki_model *m, const int32_t *vars, const int64_t *coefs, int32_t n,
                             int32_t op, int64_t k);
 
+/* The following four constraints return LOKI_OK and drop the last solution
+ * on success. On error the model and its last solution are unchanged.
+ * Inside a rule each constraint holds only while the rule is in force.
+ * Arrays are read only during the call.
+ *
+ * Max and min set target to the largest or smallest of vars, respectively.
+ * Errors: LOKI_ERR_NULL (m, or vars with n > 0), LOKI_ERR_COUNT (n < 0),
+ * LOKI_ERR_ARGUMENT (n == 0), LOKI_ERR_INT_VAR, LOKI_ERR_OVERFLOW,
+ * LOKI_ERR_LIMIT if the encoding needs more Boolean variables. */
+int32_t loki_add_max_equality(loki_model *m, int32_t target, const int32_t *vars, int32_t n);
+int32_t loki_add_min_equality(loki_model *m, int32_t target, const int32_t *vars, int32_t n);
+
+/* Sets target to the absolute value of x. Errors: LOKI_ERR_NULL (m),
+ * LOKI_ERR_INT_VAR, LOKI_ERR_OVERFLOW, LOKI_ERR_LIMIT if the encoding
+ * needs another Boolean variable. */
+int32_t loki_add_abs_equality(loki_model *m, int32_t target, int32_t x);
+
+/* Compares the sum of weights over true lits plus coefs[i] * vars[i] with
+ * k using LOKI_LE, LOKI_GE or LOKI_EQ. A NULL weights or coefs means 1 each.
+ * Otherwise weights contains n_lits entries and coefs contains n_vars.
+ * Either term count may be zero. Errors: LOKI_ERR_NULL (m or a term array
+ * with a positive count), LOKI_ERR_COUNT, LOKI_ERR_LITERAL,
+ * LOKI_ERR_INT_VAR, LOKI_ERR_ARGUMENT (op), LOKI_ERR_OVERFLOW. */
+int32_t loki_add_mixed_linear(loki_model *m, const int32_t *lits, const int64_t *weights,
+                             int32_t n_lits, const int32_t *vars, const int64_t *coefs,
+                             int32_t n_vars, int32_t op, int64_t k);
+
 /* A stop flag: set it from any thread to stop a solve that runs with it in
  * its options. Opaque. */
 typedef struct loki_stop loki_stop;

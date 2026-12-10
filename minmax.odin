@@ -61,7 +61,6 @@ add_min_equality :: proc(m: ^Model, target: Int_Var, vars: []Int_Var) {
 // differences_fit reports whether target - x fits for every x of vars (see
 // int_sum_fits). x - target is the same check: negating both coefficients
 // changes no size.
-@(private)
 differences_fit :: proc(m: ^Model, target: Int_Var, vars: []Int_Var) -> bool {
 	for x in vars {
 		if !int_linear_fits(m, {target, x}, {1, -1}, 0) {
@@ -114,12 +113,11 @@ add_extreme_equality :: proc(m: ^Model, target: Int_Var, vars: []Int_Var, sign: 
 // ¬[x >= 0] picks -x. So no new literal is needed, and fixing target to 3
 // leaves x two values, -3 and 3.
 add_abs_equality :: proc(m: ^Model, target: Int_Var, x: Int_Var) {
-	plus := [2]int{1, -1} // target - x
-	minus := [2]int{1, 1} // target + x
-	if !int_linear_fits(m, {target, x}, plus[:], 0) ||
-	   !int_linear_fits(m, {target, x}, minus[:], 0) {
+	if !abs_equality_fits(m, target, x) {
 		panic("loki: add_abs_equality: numbers too large: see SUM_LIMIT")
 	}
+	plus := [2]int{1, -1} // target - x
+	minus := [2]int{1, 1} // target + x
 	add_int_linear(m, {target, x}, plus[:], .Ge, 0)
 	add_int_linear(m, {target, x}, minus[:], .Ge, 0)
 
@@ -130,4 +128,10 @@ add_abs_equality :: proc(m: ^Model, target: Int_Var, x: Int_Var) {
 		add_int_linear(m, {target, x}, plus[:], .Le, 0, {nonneg})
 		add_int_linear(m, {target, x}, minus[:], .Le, 0, {lit_not(nonneg)})
 	}
+}
+
+// abs_equality_fits reports whether both target - x and target + x fit.
+abs_equality_fits :: proc(m: ^Model, target, x: Int_Var) -> bool {
+	return int_linear_fits(m, {target, x}, {1, -1}, 0) &&
+	       int_linear_fits(m, {target, x}, {1, 1}, 0)
 }

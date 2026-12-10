@@ -28,7 +28,7 @@ import contextlib
 import ctypes
 import enum
 import os
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
 
 __all__ = ["Goal", "IntVar", "LokiError", "Model", "Result", "Stop"]
@@ -133,6 +133,13 @@ _SIGNATURES = {
     "loki_int_le": ([_HANDLE, _I32, _I64, _I32P], _I32),
     "loki_int_eq": ([_HANDLE, _I32, _I64, _I32P], _I32),
     "loki_add_int_linear": ([_HANDLE, _I32P, _I64P, _I32, _I32, _I64], _I32),
+    "loki_add_max_equality": ([_HANDLE, _I32, _I32P, _I32], _I32),
+    "loki_add_min_equality": ([_HANDLE, _I32, _I32P, _I32], _I32),
+    "loki_add_abs_equality": ([_HANDLE, _I32, _I32], _I32),
+    "loki_add_mixed_linear": (
+        [_HANDLE, _I32P, _I64P, _I32, _I32P, _I64P, _I32, _I32, _I64],
+        _I32,
+    ),
     "loki_solve": ([_HANDLE], _I32),
     "loki_minimize": ([_HANDLE, _I32P, _I64P, _I32, _I32P, _I64P, _I32], _I32),
     "loki_maximize": ([_HANDLE, _I32P, _I64P, _I32, _I32P, _I64P, _I32], _I32),
@@ -460,6 +467,66 @@ class Model:
         )
         self._check(code)
 
+    def _add_extreme_equality(
+        self, f: Callable[..., int], target: IntVar, int_vars: Iterable[IntVar]
+    ) -> None:
+        h = self._handle()
+        xs = [_index(x) for x in int_vars]
+        self._check(
+            f(h, _i32(_index(target), "target"), _array32(xs, "variable"), len(xs))
+        )
+
+    def add_max_equality(self, target: IntVar, int_vars: Iterable[IntVar]) -> None:
+        """Require target to equal the largest of the nonempty int_vars."""
+        self._add_extreme_equality(_lib.loki_add_max_equality, target, int_vars)
+
+    def add_min_equality(self, target: IntVar, int_vars: Iterable[IntVar]) -> None:
+        """Require target to equal the smallest of the nonempty int_vars."""
+        self._add_extreme_equality(_lib.loki_add_min_equality, target, int_vars)
+
+    def add_abs_equality(self, target: IntVar, x: IntVar) -> None:
+        """Require target to equal the absolute value of x."""
+        self._check(
+            _lib.loki_add_abs_equality(
+                self._handle(),
+                _i32(_index(target), "target"),
+                _i32(_index(x), "variable"),
+            )
+        )
+
+    def add_mixed_linear(
+        self,
+        lits: Iterable[int],
+        int_vars: Iterable[IntVar],
+        op: str,
+        k: int,
+        weights: Iterable[int] | None = None,
+        coefs: Iterable[int] | None = None,
+    ) -> None:
+        """
+        Compare the weights of true lits plus the sum of coefs[i] * int_vars[i] with k.
+
+        op is '<=', '>=' or '=='. None for weights or coefs means 1 each.
+        """
+        h = self._handle()
+        lits = list(lits)
+        xs = [_index(x) for x in int_vars]
+        w = _array64(weights, len(lits), "weight")
+        a = _array64(coefs, len(xs), "coef")
+        self._check(
+            _lib.loki_add_mixed_linear(
+                h,
+                _array32(lits, "literal"),
+                w,
+                len(lits),
+                _array32(xs, "variable"),
+                a,
+                len(xs),
+                _op(op),
+                _i64(k, "k"),
+            )
+        )
+
     # Solving
 
     def solve(
@@ -495,7 +562,7 @@ class Model:
     # Rules
 
     @contextlib.contextmanager
-    def rule(self, name: str) -> Iterator[int]:
+    def rule(self, name: str) -> Generator[int, None, None]:
         """
         Make the constraints added in the with block a rule called name.
 
@@ -676,7 +743,8 @@ class Model:
         return out.value
 
     def first_solution_time(self) -> float:
-        """Return the seconds the last optimization took to find a solution.
+        """
+        Return the seconds the last optimization took to find a solution.
 
         Counted from when the solver started on it (presolve included,
         checking the arguments not); there after minimize, maximize or
@@ -688,7 +756,8 @@ class Model:
         return out.value
 
     def solution_count(self) -> int:
-        """Return how many solutions the last optimization found (at least 1).
+        """
+        Return how many solutions the last optimization found (at least 1).
 
         Each was better than the one before.
         """
