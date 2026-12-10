@@ -380,11 +380,7 @@ opb_model_missing_file :: proc(t: ^testing.T) {
 @(test)
 opb_decision_parser_refuses_any_objective :: proc(t: ^testing.T) {
 	H :: "* #variable= 1 #constraint= 1\n"
-	for text in ([]string {
-			H + "min: +1 x1\n+1 x1 >= 1 ;\n",
-			H + "min: +4611686018427387903 x1 -4611686018427387903 x1 ;\n+1 x1 >= 1 ;\n",
-			H + "min: ;\n+1 x1 >= 1 ;\n",
-		}) {
+	for text in ([]string{H + "min: +1 x1\n+1 x1 >= 1 ;\n", H + "min: +4611686018427387903 x1 -4611686018427387903 x1 ;\n+1 x1 >= 1 ;\n", H + "min: ;\n+1 x1 >= 1 ;\n"}) {
 		f, err := loki.parse_opb_string(text)
 		testing.expectf(t, err == .Objective_Not_Supported, "%q: %v", text, err)
 		loki.formula_destroy(&f)

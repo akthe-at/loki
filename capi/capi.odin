@@ -246,7 +246,13 @@ loki_solve_assuming :: proc "c" (h: ^Handle, lits: [^]i32, n: i32, opts: ^Option
 	forget_solution(h)
 
 	s := solver_for(h)
-	result, solution := loki.model_solver_solve(&h.model, s, assumptions, context.allocator, &search)
+	result, solution := loki.model_solver_solve(
+		&h.model,
+		s,
+		assumptions,
+		context.allocator,
+		&search,
+	)
 	#partial switch result {
 	case .Sat:
 		h.solution = solution
@@ -519,10 +525,22 @@ read_options :: proc(h: ^Handle, caller: string, opts: ^Options, search: ^loki.S
 	}
 	// Written so that NaN fails too.
 	if !(opts.time_limit >= 0 && opts.time_limit < LIMIT_MAX) {
-		return fail(h, ERR_ARGUMENT, caller, "time_limit %v is not 0 or more seconds below 1e9", opts.time_limit)
+		return fail(
+			h,
+			ERR_ARGUMENT,
+			caller,
+			"time_limit %v is not 0 or more seconds below 1e9",
+			opts.time_limit,
+		)
 	}
 	if !(opts.max_work >= 0 && opts.max_work < LIMIT_MAX) {
-		return fail(h, ERR_ARGUMENT, caller, "max_work %v is not 0 or more below 1e9", opts.max_work)
+		return fail(
+			h,
+			ERR_ARGUMENT,
+			caller,
+			"max_work %v is not 0 or more below 1e9",
+			opts.max_work,
+		)
 	}
 	if opts.max_conflicts < 0 {
 		return fail(h, ERR_ARGUMENT, caller, "negative max_conflicts %d", opts.max_conflicts)
@@ -827,7 +845,13 @@ loki_int_value :: proc "c" (h: ^Handle, x: i32, value: ^i64) -> i32 {
 // (see loki.goal_fits); ERR_LIMIT if the integer variables the goals need
 // wouldn't fit. Nothing changes on an error.
 @(private)
-optimize :: proc(h: ^Handle, caller: string, in_goals: []Goal, maximize: bool, opts: ^Options) -> i32 {
+optimize :: proc(
+	h: ^Handle,
+	caller: string,
+	in_goals: []Goal,
+	maximize: bool,
+	opts: ^Options,
+) -> i32 {
 	search: loki.Search
 	if code := read_options(h, caller, opts, &search); code != OK {
 		return code
@@ -869,13 +893,23 @@ optimize :: proc(h: ^Handle, caller: string, in_goals: []Goal, maximize: bool, o
 	solution: []bool
 	if maximize {
 		value: int
-		result, value, solution = loki.model_maximize(&h.model, goals[0], context.allocator, &search)
+		result, value, solution = loki.model_maximize(
+			&h.model,
+			goals[0],
+			context.allocator,
+			&search,
+		)
 		if result == .Sat {
 			h.costs = make([]int, 1)
 			h.costs[0] = value
 		}
 	} else {
-		result, h.costs, solution = loki.model_minimize_lex(&h.model, goals, context.allocator, &search)
+		result, h.costs, solution = loki.model_minimize_lex(
+			&h.model,
+			goals,
+			context.allocator,
+			&search,
+		)
 	}
 	#partial switch result {
 	case .Sat:
@@ -903,7 +937,16 @@ one_goal :: proc "contextless" (
 	coefs: [^]i64,
 	n_vars: i32,
 ) -> [1]Goal {
-	return {{lits = lits, weights = weights, n_lits = n_lits, vars = vars, coefs = coefs, n_vars = n_vars}}
+	return {
+		{
+			lits = lits,
+			weights = weights,
+			n_lits = n_lits,
+			vars = vars,
+			coefs = coefs,
+			n_vars = n_vars,
+		},
+	}
 }
 
 // loki_minimize solves h for the smallest objective. See optimize. Each call
@@ -1058,7 +1101,12 @@ loki_optimal :: proc "c" (h: ^Handle) -> i32 {
 	}
 	begin(h)
 	if h.costs == nil {
-		return fail(h, ERR_NO_SOLUTION, #procedure, "no objective value: minimize or maximize first")
+		return fail(
+			h,
+			ERR_NO_SOLUTION,
+			#procedure,
+			"no objective value: minimize or maximize first",
+		)
 	}
 	return 1 if h.optimal else 0
 }
