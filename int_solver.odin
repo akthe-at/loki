@@ -146,6 +146,9 @@ solver_new_var :: proc(s: ^Solver) -> Var {
 	append(&s.activity, 0)
 	append(&s.trail_pos, 0)
 	append(&s.bound_of, Bound_Ref{x = -1})
+	if len(s.max_var_watches) != 0 {
+		append(&s.max_reasons, Max_Reason{})
+	}
 	append(&s.chain_from, NO_LITERAL)
 	for _ in 0 ..< 2 {
 		append(&s.watches, make([dynamic]Watch, s.allocator))

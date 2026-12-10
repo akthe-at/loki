@@ -165,6 +165,10 @@ Solver :: struct {
 	has_ints:               bool,
 	int_lb:                 []int, // by Int_Var: bounds, counting the trail before qhead
 	int_ub:                 []int,
+	max_var_watches:        [][dynamic]int,
+	max_guard_watches:      [][dynamic]int,
+	max_reasons:            [dynamic]Max_Reason,
+	max_conflict:           Max_Reason,
 	int_lb_entry:           []i32, // by Int_Var: its latest int_trail entry per side, or -1
 	int_ub_entry:           []i32,
 	int_phase:              []Maybe(int), // by Int_Var: the value to try first (see solver_set_int_phase)
@@ -374,7 +378,7 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 	}
 
 	// After the heap: checking a constraint can make bound literals.
-	if !int_init(&s) {
+	if !int_init(&s) || !max_init(&s) {
 		s.proven_unsat = true
 	}
 	return s
@@ -417,6 +421,7 @@ solver_destroy :: proc(s: ^Solver) {
 	delete(s.int_lit_watches)
 	delete(s.bound_of)
 	delete(s.chain_from)
+	max_destroy(s)
 	int_destroy(s)
 	lp_destroy_state(s)
 	heap_destroy(&s.order)
@@ -553,6 +558,11 @@ propagate :: proc(s: ^Solver) -> Cref {
 		if s.has_ints {
 			if confl := int_propagate(s, p); confl != NO_REASON {
 				return confl
+			}
+			if len(s.max_var_watches) != 0 {
+				if confl := max_wake(s, p); confl != NO_REASON {
+					return confl
+				}
 			}
 		}
 
@@ -1427,6 +1437,9 @@ reason_lits :: proc(s: ^Solver, v: Var) -> []Literal {
 		return clause_lits(s, r)
 	}
 	pos := s.trail_pos[v]
+	if r == MAX_REASON {
+		return max_explain(s, s.max_reasons[v], s.trail[pos], pos)
+	}
 	if r == CHAIN_REASON {
 		s.chain_buffer = {s.trail[pos], lit_not(s.chain_from[v])}
 		return s.chain_buffer[:]
@@ -1444,6 +1457,9 @@ reason_lits :: proc(s: ^Solver, v: Var) -> []Literal {
 conflict_lits :: proc(s: ^Solver, confl: Cref) -> []Literal {
 	if confl & LINEAR_BIT == 0 {
 		return clause_lits(s, confl)
+	}
+	if confl == MAX_REASON {
+		return max_explain(s, s.max_conflict, NO_LITERAL, s.qhead)
 	}
 	if confl == PAIR_CONFLICT {
 		return s.pair_conflict[:]

@@ -189,7 +189,12 @@ capi_hints_are_tried_first :: proc(t: ^testing.T) {
 	testing.expect_value(t, loki_add_int_hint(h, x, 37), OK)
 	testing.expect_value(t, loki_solve(h), SAT)
 	for l, i in lits {
-		testing.expectf(t, loki_value(h, l) == (1 if i % 3 == 0 else 0), "variable %d ignored its hint", l)
+		testing.expectf(
+			t,
+			loki_value(h, l) == (1 if i % 3 == 0 else 0),
+			"variable %d ignored its hint",
+			l,
+		)
 	}
 	v: i64
 	testing.expect_value(t, loki_int_value(h, x, &v), OK)
@@ -251,7 +256,11 @@ capi_minimize_lex :: proc(t: ^testing.T) {
 	bad := [2]Goal{goals[0], {lits = raw_data(bad_lit[:]), n_lits = 1}}
 	testing.expect_value(t, loki_minimize_lex(h, raw_data(bad[:]), 2, nil), ERR_LITERAL)
 	big := [3]i64{max(i64), 1, 1}
-	bad[1] = {lits = raw_data(ann[:]), weights = raw_data(big[:]), n_lits = 3}
+	bad[1] = {
+		lits    = raw_data(ann[:]),
+		weights = raw_data(big[:]),
+		n_lits  = 3,
+	}
 	testing.expect_value(t, loki_minimize_lex(h, raw_data(bad[:]), 2, nil), ERR_OVERFLOW)
 	testing.expect_value(t, loki_goal_value(h, 0, &v), OK) // still the last solution
 }

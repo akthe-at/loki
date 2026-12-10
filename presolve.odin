@@ -269,6 +269,10 @@ formula_presolve :: proc(
 		append(&reduced.int_domains, slice.clone(d))
 	}
 	append(&reduced.int_lits, ..original.int_lits[:])
+	reduced.int_maxes = make([dynamic]Int_Max, allocator)
+	for c in original.int_maxes {
+		append(&reduced.int_maxes, Int_Max{c.target, slice.clone(c.inputs), c.guard})
+	}
 
 	s := solver_make(original)
 	s.phase_saving = false

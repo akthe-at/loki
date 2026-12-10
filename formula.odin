@@ -72,6 +72,7 @@ Formula :: struct {
 	int_domains: [dynamic][]Interval,
 	int_lits:    [dynamic]Int_Lit,
 	int_linears: [dynamic]Int_Linear,
+	int_maxes:   [dynamic]Int_Max,
 }
 
 // formula_satisfied reports whether every clause and linear constraint in f
@@ -101,6 +102,22 @@ formula_satisfied :: proc(f: Formula, assignment: []bool) -> bool {
 	}
 	for c in f.int_linears {
 		if !int_linear_satisfied(c, assignment, values) {
+			return false
+		}
+	}
+	for c in f.int_maxes {
+		if c.guard != NO_LITERAL && !lit_is_true(c.guard, assignment) {
+			continue
+		}
+		target := c.target.sign * values[c.target.x]
+		reachable := false
+		for input in c.inputs {
+			if target <= input.sign * values[input.x] {
+				reachable = true
+				break
+			}
+		}
+		if !reachable {
 			return false
 		}
 	}
@@ -177,6 +194,10 @@ formula_destroy :: proc(f: ^Formula) {
 		delete(c.enforcement, allocator)
 	}
 	delete(f.int_linears)
+	for c in f.int_maxes {
+		delete(c.inputs, f.int_maxes.allocator)
+	}
+	delete(f.int_maxes)
 }
 
 // clause_allocator returns the allocator f's clauses are made with: the one its

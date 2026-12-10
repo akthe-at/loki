@@ -118,7 +118,11 @@ capi_options_are_checked :: proc(t: ^testing.T) {
 			o,
 		)
 	}
-	testing.expect_value(t, string(loki_last_error(h)), "loki_maximize_opts: profile -1 is not LOKI_PROFILE_DEFAULT or LOKI_PROFILE_COVERAGE")
+	testing.expect_value(
+		t,
+		string(loki_last_error(h)),
+		"loki_maximize_opts: profile -1 is not LOKI_PROFILE_DEFAULT or LOKI_PROFILE_COVERAGE",
+	)
 	// A refused call changes nothing: the solution of the last good one stays.
 	testing.expectf(t, loki_value(h, a) >= 0, "the solution is gone: %s", loki_last_error(h))
 	testing.expect_value(t, loki_solve_opts(nil, &zero), ERR_NULL)
@@ -145,10 +149,7 @@ capi_optimal_and_bound :: proc(t: ^testing.T) {
 
 	// Each profile finds and proves the same optimum.
 	for profile in ([]i32{PROFILE_DEFAULT, PROFILE_COVERAGE}) {
-		o := opt({
-			profile = profile,
-			seed    = 7,
-		})
+		o := opt({profile = profile, seed = 7})
 		testing.expect_value(
 			t,
 			loki_minimize_opts(h, nil, nil, 0, raw_data(vars), raw_data(coefs), 2, &o),
@@ -190,18 +191,12 @@ capi_limits_stop_a_solve :: proc(t: ^testing.T) {
 	off := pigeons(h, 13, 12, false)
 	delete(off)
 
-	o := opt({
-		max_conflicts = 200,
-	})
+	o := opt({max_conflicts = 200})
 	testing.expect_value(t, loki_solve_opts(h, &o), UNKNOWN)
 	testing.expect_value(t, loki_value(h, 1), ERR_NO_SOLUTION)
-	o = opt({
-		max_work = 0.01,
-	})
+	o = opt({max_work = 0.01})
 	testing.expect_value(t, loki_solve_opts(h, &o), UNKNOWN)
-	o = opt({
-		time_limit = 0.05,
-	})
+	o = opt({time_limit = 0.05})
 	testing.expect_value(t, loki_solve_opts(h, &o), UNKNOWN)
 }
 
@@ -221,19 +216,25 @@ capi_stop_flag :: proc(t: ^testing.T) {
 
 	stop := loki_stop_new()
 	defer loki_stop_free(stop)
-	o := opt({
-		stop = stop,
-	})
+	o := opt({stop = stop})
 	// Not set yet: the solve runs to the end.
 	testing.expect_value(t, loki_solve_opts(h, &o), SAT)
-	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, &o), SAT)
+	testing.expect_value(
+		t,
+		loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, &o),
+		SAT,
+	)
 	testing.expect_value(t, loki_optimal(h), 1)
 
 	// Set before the call: it stops at once, but the bound of the goal
 	// alone is still known.
 	loki_stop_request(stop)
 	testing.expect_value(t, loki_solve_opts(h, &o), UNKNOWN)
-	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, &o), UNKNOWN)
+	testing.expect_value(
+		t,
+		loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, &o),
+		UNKNOWN,
+	)
 	testing.expect_value(t, loki_optimal(h), ERR_NO_SOLUTION)
 	bound: i64
 	testing.expect_value(t, loki_objective_bound(h, &bound), OK)
@@ -259,10 +260,20 @@ capi_first_solution_time_and_count :: proc(t: ^testing.T) {
 	off := pigeons(h, 6, 5, true)
 	defer delete(off)
 	start := time.tick_now()
-	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil), SAT)
+	testing.expect_value(
+		t,
+		loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil),
+		SAT,
+	)
 	elapsed := time.duration_seconds(time.tick_since(start))
 	testing.expect_value(t, loki_first_solution_time(h, &seconds), OK)
-	testing.expectf(t, seconds > 0 && seconds <= elapsed, "first solution at %fs, call took %fs", seconds, elapsed)
+	testing.expectf(
+		t,
+		seconds > 0 && seconds <= elapsed,
+		"first solution at %fs, call took %fs",
+		seconds,
+		elapsed,
+	)
 	testing.expect_value(t, loki_solution_count(h, &count), OK)
 	testing.expectf(t, count >= 1, "%d solutions", count)
 	testing.expect_value(t, loki_first_solution_time(h, nil), ERR_NULL)
@@ -271,7 +282,11 @@ capi_first_solution_time_and_count :: proc(t: ^testing.T) {
 	testing.expect_value(t, loki_solution_count(nil, &count), ERR_NULL)
 
 	// Maximizing and loki_minimize_lex report them too.
-	testing.expect_value(t, loki_maximize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil), SAT)
+	testing.expect_value(
+		t,
+		loki_maximize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil),
+		SAT,
+	)
 	testing.expect_value(t, loki_first_solution_time(h, &seconds), OK)
 	testing.expect_value(t, loki_solution_count(h, &count), OK)
 	testing.expectf(t, count >= 1, "%d solutions", count)
@@ -284,20 +299,30 @@ capi_first_solution_time_and_count :: proc(t: ^testing.T) {
 	testing.expect_value(t, loki_solve(h), SAT)
 	testing.expect_value(t, loki_first_solution_time(h, &seconds), ERR_NO_SOLUTION)
 	testing.expect_value(t, loki_solution_count(h, &count), ERR_NO_SOLUTION)
-	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil), SAT)
+	testing.expect_value(
+		t,
+		loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil),
+		SAT,
+	)
 	loki_new_bool(h)
 	testing.expect_value(t, loki_first_solution_time(h, &seconds), ERR_NO_SOLUTION)
 	testing.expect_value(t, loki_solution_count(h, &count), ERR_NO_SOLUTION)
 
 	// An optimization that found nothing has nothing to report.
-	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil), SAT)
+	testing.expect_value(
+		t,
+		loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, nil),
+		SAT,
+	)
 	stop := loki_stop_new()
 	defer loki_stop_free(stop)
 	loki_stop_request(stop)
-	o := opt({
-		stop = stop,
-	})
-	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, &o), UNKNOWN)
+	o := opt({stop = stop})
+	testing.expect_value(
+		t,
+		loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, &o),
+		UNKNOWN,
+	)
 	testing.expect_value(t, loki_first_solution_time(h, &seconds), ERR_NO_SOLUTION)
 	testing.expect_value(t, loki_solution_count(h, &count), ERR_NO_SOLUTION)
 }
@@ -315,10 +340,12 @@ capi_limit_keeps_best_solution :: proc(t: ^testing.T) {
 	off := pigeons(h, 13, 12, true)
 	defer delete(off)
 
-	o := opt({
-		max_work = 0.5,
-	})
-	testing.expect_value(t, loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, &o), SAT)
+	o := opt({max_work = 0.5})
+	testing.expect_value(
+		t,
+		loki_minimize_opts(h, raw_data(off[:]), nil, i32(len(off)), nil, nil, 0, &o),
+		SAT,
+	)
 	value, bound: i64
 	testing.expect_value(t, loki_objective_value(h, &value), OK)
 	testing.expect_value(t, loki_objective_bound(h, &bound), OK)
