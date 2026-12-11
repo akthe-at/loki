@@ -35,9 +35,9 @@ PAIR_CONFLICT :: Cref(max(u32) - 2)
 @(private)
 INT_BIT :: Cref(1) << 30
 
-// MAX_INT_LINEARS keeps an index clear of CHAIN_REASON and PAIR_CONFLICT.
+// MAX_INT_LINEARS keeps integer row indices below the reserved reasons.
 @(private)
-MAX_INT_LINEARS :: int(INT_BIT) - 4
+MAX_INT_LINEARS :: int(ALL_DIFF_REASON &~ (LINEAR_BIT | INT_BIT))
 
 // Value_Lit is one bound literal of an integer variable: lit is [x >= value].
 @(private)
@@ -148,6 +148,9 @@ solver_new_var :: proc(s: ^Solver) -> Var {
 	append(&s.bound_of, Bound_Ref{x = -1})
 	if len(s.max_var_watches) != 0 {
 		append(&s.max_reasons, Max_Reason{})
+	}
+	if s.all_diff_reasons.allocator.procedure != nil {
+		append(&s.all_diff_reasons, nil)
 	}
 	append(&s.chain_from, NO_LITERAL)
 	for _ in 0 ..< 2 {

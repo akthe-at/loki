@@ -274,6 +274,16 @@ formula_presolve :: proc(
 		append(&reduced.int_maxes, Int_Max{c.target, slice.clone(c.inputs), c.guard})
 	}
 
+	if len(original.int_all_differents) > 0 {
+		reduced.int_all_differents = make([dynamic]Int_All_Different, allocator)
+		for c in original.int_all_differents {
+			append(
+				&reduced.int_all_differents,
+				Int_All_Different{slice.clone(c.vars, allocator), c.guard},
+			)
+		}
+	}
+
 	s := solver_make(original)
 	s.phase_saving = false
 	s.deadline, s.stop = deadline, stop

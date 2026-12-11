@@ -72,7 +72,16 @@ Handle :: struct {
 // to it, a hint included, changes its size: the kept solver must be remade.
 @(private)
 Model_Size :: struct {
-	vars, clauses, linears, int_domains, int_lits, int_linears, int_maxes, hints, int_hints, rules: int,
+	vars,
+	clauses,
+	linears,
+	int_domains,
+	int_lits,
+	int_linears,
+	int_maxes,
+	hints,
+	int_hints,
+	rules: int,
 }
 
 // Goal is loki_goal in loki.h: one objective.
