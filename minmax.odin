@@ -132,6 +132,8 @@ add_abs_equality :: proc(m: ^Model, target: Int_Var, x: Int_Var) {
 
 // abs_equality_fits reports whether both target - x and target + x fit.
 abs_equality_fits :: proc(m: ^Model, target, x: Int_Var) -> bool {
-	return int_linear_fits(m, {target, x}, {1, -1}, 0) &&
-	       int_linear_fits(m, {target, x}, {1, 1}, 0)
+	return(
+		int_linear_fits(m, {target, x}, {1, -1}, 0) &&
+		int_linear_fits(m, {target, x}, {1, 1}, 0) \
+	)
 }
