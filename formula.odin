@@ -66,13 +66,14 @@ Int_Linear :: struct {
 // them. int_lits lists the bound literals the formula knows about; a solver
 // makes more as it needs them.
 Formula :: struct {
-	clauses:     [dynamic]Clause,
-	linears:     [dynamic]Linear,
-	num_vars:    u32,
-	int_domains: [dynamic][]Interval,
-	int_lits:    [dynamic]Int_Lit,
-	int_linears: [dynamic]Int_Linear,
-	int_maxes:   [dynamic]Int_Max,
+	clauses:            [dynamic]Clause,
+	linears:            [dynamic]Linear,
+	num_vars:           u32,
+	int_domains:        [dynamic][]Interval,
+	int_lits:           [dynamic]Int_Lit,
+	int_linears:        [dynamic]Int_Linear,
+	int_maxes:          [dynamic]Int_Max,
+	int_all_differents: [dynamic]Int_All_Different,
 }
 
 // formula_satisfied reports whether every clause and linear constraint in f
@@ -198,6 +199,10 @@ formula_destroy :: proc(f: ^Formula) {
 		delete(c.inputs, f.int_maxes.allocator)
 	}
 	delete(f.int_maxes)
+	for c in f.int_all_differents {
+		delete(c.vars, f.int_all_differents.allocator)
+	}
+	delete(f.int_all_differents)
 }
 
 // clause_allocator returns the allocator f's clauses are made with: the one its

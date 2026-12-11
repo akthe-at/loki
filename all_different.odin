@@ -6,6 +6,20 @@ add_all_different :: proc(m: ^Model, vars: []Int_Var) {
 		return
 	}
 
+	unique := true
+	seen := make(map[Int_Var]bool)
+	defer delete(seen)
+	for x in vars {
+		if seen[x] {
+			unique = false
+			break
+		}
+		seen[x] = true
+	}
+	if unique {
+		all_diff_add(m, vars)
+	}
+
 	groups := make(map[int][dynamic]Literal)
 	defer {
 		for _, group in groups {

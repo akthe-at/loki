@@ -17,14 +17,20 @@ All_Diff_Step :: struct {
 
 // bounds contains one valid inclusive interval per input, in input order.
 @(private)
-all_diff_scan :: proc(bounds: []Interval) -> All_Diff_Step {
+all_diff_scan :: proc(bounds: []Interval, work: ^int = nil) -> All_Diff_Step {
 	for left in bounds {
 		for right in bounds {
+			if work != nil {
+				work^ += 1
+			}
 			lo, hi := left.lo, right.hi
 			if lo > hi {
 				continue
 			}
 
+			if work != nil {
+				work^ += len(bounds)
+			}
 			counter: int
 			for input in bounds {
 				if input.lo >= lo && input.hi <= hi {
@@ -37,6 +43,9 @@ all_diff_scan :: proc(bounds: []Interval) -> All_Diff_Step {
 			}
 			if counter < capacity {
 				continue
+			}
+			if work != nil {
+				work^ += len(bounds)
 			}
 			for input, i in bounds {
 				if lo <= input.lo && input.lo <= hi && input.hi > hi {

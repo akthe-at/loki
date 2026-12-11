@@ -169,6 +169,8 @@ Solver :: struct {
 	max_guard_watches:      [][dynamic]int,
 	max_reasons:            [dynamic]Max_Reason,
 	max_conflict:           Max_Reason,
+	all_diff_reasons:       [dynamic][]Literal,
+	all_diff_conflict:      []Literal,
 	int_lb_entry:           []i32, // by Int_Var: its latest int_trail entry per side, or -1
 	int_ub_entry:           []i32,
 	int_phase:              []Maybe(int), // by Int_Var: the value to try first (see solver_set_int_phase)
@@ -378,7 +380,7 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 	}
 
 	// After the heap: checking a constraint can make bound literals.
-	if !int_init(&s) || !max_init(&s) {
+	if !int_init(&s) || !max_init(&s) || !all_diff_init(&s) {
 		s.proven_unsat = true
 	}
 	return s
@@ -422,6 +424,7 @@ solver_destroy :: proc(s: ^Solver) {
 	delete(s.bound_of)
 	delete(s.chain_from)
 	max_destroy(s)
+	all_diff_destroy(s)
 	int_destroy(s)
 	lp_destroy_state(s)
 	heap_destroy(&s.order)
@@ -563,6 +566,12 @@ propagate :: proc(s: ^Solver) -> Cref {
 				if confl := max_wake(s, p); confl != NO_REASON {
 					return confl
 				}
+			}
+		}
+
+		if len(s.formula.int_all_differents) != 0 {
+			if confl := all_diff_wake(s, p); confl != NO_REASON {
+				return confl
 			}
 		}
 
@@ -1437,6 +1446,9 @@ reason_lits :: proc(s: ^Solver, v: Var) -> []Literal {
 		return clause_lits(s, r)
 	}
 	pos := s.trail_pos[v]
+	if r == ALL_DIFF_REASON {
+		return s.all_diff_reasons[v]
+	}
 	if r == MAX_REASON {
 		return max_explain(s, s.max_reasons[v], s.trail[pos], pos)
 	}
@@ -1457,6 +1469,9 @@ reason_lits :: proc(s: ^Solver, v: Var) -> []Literal {
 conflict_lits :: proc(s: ^Solver, confl: Cref) -> []Literal {
 	if confl & LINEAR_BIT == 0 {
 		return clause_lits(s, confl)
+	}
+	if confl == ALL_DIFF_REASON {
+		return s.all_diff_conflict
 	}
 	if confl == MAX_REASON {
 		return max_explain(s, s.max_conflict, NO_LITERAL, s.qhead)
