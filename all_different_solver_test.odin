@@ -144,3 +144,64 @@ all_different_solver_wakes_on_bounds_and_explains :: proc(t: ^testing.T) {
 		all_diff_test_check_clause(t, &s, clause)
 	}
 }
+
+@(test)
+all_different_native_and_encoding_agree_after_backtracking :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	x := new_int_var(&m, 1, 2)
+	y := new_int_var(&m, 1, 2)
+	z := new_int_var_from_values(&m, {1, 2, 4})
+	guard := begin_rule(&m, "different workers")
+	add_all_different(&m, {x, y, z})
+	end_rule(&m)
+
+	x_eq := [2]Literal{int_eq(&m, x, 1), int_eq(&m, x, 2)}
+	y_eq := [2]Literal{int_eq(&m, y, 1), int_eq(&m, y, 2)}
+	z_values := [3]int{1, 2, 4}
+	z_eq: [3]Literal
+	for value, i in z_values {
+		z_eq[i] = int_eq(&m, z, value)
+	}
+
+	// Both solvers share the clauses. Only the native solver gets the records.
+	reference := m.formula
+	reference.int_all_differents = nil
+	encoding := solver_make(&reference)
+	defer solver_destroy(&encoding)
+	native := solver_make(&m.formula)
+	defer solver_destroy(&native)
+
+	// Reuse both solvers across satisfiable and conflicting calls. Toggle the
+	// guard so a learned consequence of the rule cannot leak into later solves.
+	for a, i in x_eq {
+		for b, j in y_eq {
+			for c, k in z_eq {
+				for enabled in ([3]bool{true, false, true}) {
+					rule := guard if enabled else lit_not(guard)
+					assumptions := [4]Literal{rule, a, b, c}
+					expected := Result.Sat
+					if enabled && (i == j || z_values[k] == i + 1 || z_values[k] == j + 1) {
+						expected = .Unsat
+					}
+					backtrack(&encoding, 0)
+					backtrack(&native, 0)
+					reference_result := solve_with_assumptions(&encoding, assumptions[:])
+					native_result := solve_with_assumptions(&native, assumptions[:])
+					testing.expectf(
+						t,
+						reference_result == expected && native_result == reference_result,
+						"(%d, %d, %d), rule active %v: encoding %v, native %v, expected %v",
+						i + 1,
+						j + 1,
+						z_values[k],
+						enabled,
+						reference_result,
+						native_result,
+						expected,
+					)
+				}
+			}
+		}
+	}
+}

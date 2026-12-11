@@ -292,6 +292,7 @@ odin run examples/roster
 odin run examples/nights -- 4   # 2 doctors, 7 nights, at most 4 each (try 3: Unsat, and it says which rules clash)
 odin run examples/fairness -o:speed # 4 doctors, 28 nights (try -- --targets for individual workload targets)
 odin run examples/makespan      # minimize the latest completion time across two chains of jobs
+odin run examples/assignment    # assign distinct eligible workers to simultaneous jobs
 odin run examples/stations      # cheapest set of fire stations that reaches every town
 odin run examples/year -o:speed # 40 doctors, a whole year of shifts (add -- --counter to see the old way)
 odin run examples/knapsack      # load a van for the most money: integer amounts, a roof box you can rent (try -- --random 10 --seed 3)
