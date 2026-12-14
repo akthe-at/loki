@@ -1,5 +1,6 @@
 """Versioned synthetic inputs. One slot per required worker, times in hours."""
 
+from collections.abc import Iterator
 from itertools import combinations, pairwise, product
 from random import Random
 
@@ -78,6 +79,8 @@ def check(case: dict, roster: dict[str, str | None], score: int) -> int:
             raise ValueError(msg)
         worked[p].append(s)
         covered += 1
+    for person, cap in case.get("capacity", {}).items():
+        require(len(worked[person]) <= cap, f"capacity {person}")
     _check_rest(worked, slots, case["rest"])
     if covered != score:
         msg = f"claimed {score}, counted {covered}"
@@ -131,17 +134,15 @@ def encode(case: dict) -> tuple[str, list[tuple[str, str]]]:
                 p, []
             ):
                 row([x[s, p]], "-", 0)
-    for a, b in combinations(slots, 2):
-        left, right = slots[a], slots[b]
-        if (
-            max(left["start"], right["start"])
-            < min(left["end"], right["end"]) + case["rest"]
-        ):
-            for p in case["staff"]:
-                row([x[a, p], x[b, p]], "-", -1)
+    for (a, b), p in product(_incompatible(slots, case["rest"]), case["staff"]):
+        row([x[a, p], x[b, p]], "-", -1)
+    for p, cap in case.get("capacity", {}).items():
+        row([x[s, p] for s in slots], "-", -cap)
     header = f"* #variable= {len(ids)} #constraint= {len(rows)}"
     goal = "min: " + " ".join(f"-1 x{i}" for i in x.values()) + " ;"
-    return "\n".join([header, goal, *rows, ""]), ids
+    if case["objectives"]:
+        rows.insert(0, goal)
+    return "\n".join([header, *rows, ""]), ids
 
 
 def self_test() -> None:
@@ -154,6 +155,14 @@ def self_test() -> None:
         ("alternate", 2),
     ]:
         require(enumerate_best(generate(kind, 0)) == best, "incorrect tiny optimum")
+    vectors = enumerate_vectors(fairness_case("trace"), "spread")
+    full, partial = [-3, 2, 1], [-2, 1, 0]
+    require(min(vectors) == full and partial in vectors, "priority order")
+    require(3 + sum(full[:2]) == 3 + sum(partial[:2]) == 2, "weighted tie")
+    require(
+        min(enumerate_vectors(fairness_case("choice"), "targets")) == [-3, 0, 0],
+        "targets",
+    )
     a, b = "0.0.D", "0.0.N"
     base = generate("alternate", 0)
     legal = {a: "A", b: "B"}
@@ -177,3 +186,74 @@ def self_test() -> None:
             require(reason in str(error), error)
         else:
             raise AssertionError(reason)
+
+
+def coverage_case(kind: str, *, fixed: bool = False) -> dict:
+    """Two sites for 120 days. Only B can cover the last two nights in tight."""
+    case = generate(kind, 0, 120, 5, 2)
+    if kind == "short480":
+        case["unavailable"] = {p: ["119.0.N", "119.1.N"] for p in "CDE"}
+    case["full"] = fixed
+    if fixed:
+        case["objectives"] = []
+    return case
+
+
+def fairness_case(kind: str) -> dict:
+    """Three separated shifts with one preference and an unavailable worker."""
+    case = generate(kind, 0, 3, 3)
+    slots = {s: v for s, v in case["slots"].items() if v["role"] == "D"}
+    case["slots"] = slots
+    case["unavailable"] = {"C": list(slots)}
+    case["capacity"] = {"A": 2, "B": 1 if kind == "trace" else 2, "C": 3}
+    if kind == "trace":
+        for s in list(slots)[1:]:
+            slots[s]["role"] = "special"
+        case["eligible"]["special"] = ["A", "C"]
+    if kind == "short":
+        case["unavailable"]["B"] = list(slots)
+    case["targets"] = {"A": 1, "B": 2, "C": 0}
+    case["avoid"] = {"2.0.D": "A"}
+    case["objectives"] = ["maximize coverage", "fairness", "avoid"]
+    return case
+
+
+def violations(case: dict, roster: dict, variant: str) -> dict:
+    """Recount from worker IDs, including zero-load staff."""
+    loads = {p: list(roster.values()).count(p) for p in case["staff"]}
+    report = {"vacancies": [s for s, p in roster.items() if p is None], "loads": loads}
+    if "targets" in case:
+        misses = {p: abs(n - case["targets"][p]) for p, n in loads.items()}
+        avoid = {s: p for s, p in case["avoid"].items() if roster[s] == p}
+        spread = max(loads.values()) - min(loads.values())
+        report.update(
+            misses=misses,
+            spread=spread,
+            avoid=avoid,
+            vector=[
+                -sum(loads.values()),
+                spread if variant == "spread" else max(misses.values()),
+                len(avoid),
+            ],
+        )
+    return report
+
+
+def enumerate_vectors(case: dict, variant: str) -> list[list[int]]:
+    """Enumerate legal assignments without consulting any model variables."""
+    vectors = []
+    for values in product([None, *case["staff"]], repeat=len(case["slots"])):
+        roster = dict(zip(case["slots"], values, strict=True))
+        try:
+            check(case, roster, sum(p is not None for p in values))
+        except ValueError:
+            continue
+        vectors.append(violations(case, roster, variant)["vector"])
+    return vectors
+
+
+def _incompatible(slots: dict, rest: int) -> Iterator[tuple[str, str]]:
+    for a, b in combinations(slots, 2):
+        left, right = slots[a], slots[b]
+        if max(left["start"], right["start"]) < min(left["end"], right["end"]) + rest:
+            yield a, b

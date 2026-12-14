@@ -233,6 +233,7 @@ Solver :: struct {
 	lp_root_allowance:      int, // .Full root policies: the LP work level 0 may take (see lp_root_allowance)
 	lp_root_end:            int, // the LP work this level-0 call stops at, or 0
 	lp_time:                time.Duration, // spent in the LP since the solver was made (wall clock; only reported)
+	lp_stats:               LP_Stats,
 	lp_prunes:              int, // LP solves that found a conflict or tightened a bound
 	search_work:            int, // work counted for deterministic_time (see SEARCH_WORK_SECONDS)
 	// Settings
@@ -744,8 +745,10 @@ lp_decision :: proc(s: ^Solver, v: Var) -> Literal {
 		if col := s.lp_col_of_var[v]; col >= 0 {
 			x := s.lp.x[col]
 			if x > 0.5 + LP_TOL {
+				s.lp_stats.phase_choices += 1
 				positive = true
 			} else if x < 0.5 - LP_TOL {
+				s.lp_stats.phase_choices += 1
 				positive = false
 			}
 		}

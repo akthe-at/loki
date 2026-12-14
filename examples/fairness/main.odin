@@ -3,6 +3,11 @@ package fairness
 import loki "../.."
 import "core:fmt"
 import "core:os"
+import "core:time"
+
+progress :: proc(data: rawptr, costs: []int) {
+	fmt.println("incumbent", costs[0], time.tick_since((^time.Tick)(data)^))
+}
 
 // Four doctors cover 28 nights, one doctor a night, never two nights in a
 // row, and not on the nights they asked off. Which roster is fairest?
@@ -20,7 +25,22 @@ Doctor :: struct {
 }
 
 main :: proc() {
-	targets := len(os.args) > 1 && os.args[1] == "--targets"
+	targets, fixed, strengthen, progress_log := false, false, false, false
+	for arg in os.args[1:] {
+		switch arg {
+		case "--targets":
+			targets = true
+		case "--at-most-one":
+			fixed = true
+		case "--strengthen":
+			strengthen = true
+		case "--progress":
+			progress_log = true
+		case:
+			panic("unknown fairness flag")
+		}
+	}
+	assert(!targets || !fixed)
 	doctors := []Doctor {
 		{"A", {0, 1, 2, 3, 4, 5, 6}, 9},
 		{"B", {10, 11, 12, 20}, 9},
@@ -81,28 +101,71 @@ main :: proc() {
 		fewest := loki.new_int_var(&m, 0, NIGHTS)
 		loki.add_max_equality(&m, most, nights)
 		loki.add_min_equality(&m, fewest, nights)
+		if strengthen {
+			// Each adjacent pair can contribute at most one available night.
+			// The remaining workers together must cover at least NIGHTS - cap.
+			for doc, d in doctors {
+				off_night: [NIGHTS]bool
+				for off in doc.off {off_night[off] = true}
+				cap := 0
+				for n := 0; n < NIGHTS; n += 2 {
+					if !off_night[n] || (n + 1 < NIGHTS && !off_night[n + 1]) {cap += 1}
+				}
+				loki.add_int_linear(&m, {nights[d]}, nil, .Le, cap)
+				loki.add_int_linear(&m, {most}, {len(doctors) - 1}, .Ge, NIGHTS - cap)
+			}
+		}
 		goal = {
 			vars  = {most, fewest},
 			coefs = {1, -1},
 		}
 	}
 
-	result, cost, solution := loki.model_minimize(&m, goal)
+	search := loki.Search{}
+	start := time.tick_now()
+	if progress_log {
+		search.time_limit = 10 * time.Second
+		search.on_solution, search.data = progress, &start
+	}
+	result: loki.Result
+	cost: int
+	solution: []bool
+	if fixed {
+		loki.add_int_linear(&m, goal.vars, goal.coefs, .Le, 1)
+		result, solution = loki.model_solve(&m, search = &search)
+	} else {
+		result, cost, solution = loki.model_minimize(&m, goal, search = &search)
+	}
+	fmt.println(
+		"elapsed",
+		time.tick_since(start),
+		"conflicts",
+		search.conflicts,
+		"work",
+		search.deterministic_time,
+	)
+	if !fixed {fmt.println("optimal", search.optimal, "lower bound", search.bound)}
 	defer delete(solution)
 	fmt.println("result:", result)
 	if result != .Sat {
 		return
 	}
-	fmt.println("worst miss from target:" if targets else "gap, most - fewest:", cost)
+	if !fixed {fmt.println("worst miss from target:" if targets else "gap, most - fewest:", cost)}
 
 	// Check the answer by counting, without asking the solver.
+	staffed: [NIGHTS]int
 	most, fewest, worst := 0, NIGHTS, 0
 	for doc, d in doctors {
 		count := 0
 		fmt.printf("  %s ", doc.name)
 		for n in 0 ..< NIGHTS {
 			on := loki.lit_is_true(works[d][n], solution)
-			count += 1 if on else 0
+			if on {
+				for off in doc.off {assert(off != n)}
+				assert(n == 0 || !loki.lit_is_true(works[d][n - 1], solution))
+				staffed[n] += 1
+				count += 1
+			}
 			fmt.print("#" if on else ".")
 		}
 		fmt.printf("  %2d nights", count)
@@ -113,7 +176,8 @@ main :: proc() {
 		most, fewest = max(most, count), min(fewest, count)
 		worst = max(worst, abs(count - doc.target))
 	}
-	if (targets ? worst : most - fewest) != cost {
+	for count in staffed {assert(count == 1)}
+	if (fixed && most - fewest > 1) || (!fixed && (targets ? worst : most - fewest) != cost) {
 		fmt.eprintln("check FAILED: the counts don't give the cost")
 		os.exit(1)
 	}

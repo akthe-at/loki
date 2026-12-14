@@ -75,14 +75,71 @@ def _add_pair(
         )
 
 
+def coverage_plan(root: Path) -> list[dict]:
+    """Pair each Loki configuration with the same external default reference."""
+    jobs = []
+
+    def pair(
+        name: str,
+        variant: str,
+        mode: str = "solve",
+        cap: int = 1000,
+        seed: int = 1,
+        hint: str | None = None,
+    ) -> None:
+        _add_pair(root, jobs, name, variant, seed, cap, mode)
+        for job in jobs[-2:]:
+            job["variant"] = variant
+            if hint:
+                job["hint"] = hint
+                job["split"] = "profile-hint"
+
+    for kind in ("trace", "choice", "short"):
+        make_input(root, kind, cases.fairness_case(kind))
+    for kind, variant, mode in itertools.product(
+        ("trace", "choice", "short"), ("spread", "targets"), ("solve", "first")
+    ):
+        pair(kind, variant, mode)
+    for kind in ("easy480", "short480"):
+        fixed = kind + "-fixed"
+        make_input(root, fixed, cases.coverage_case(kind, fixed=True))
+        make_input(root, kind, cases.coverage_case(kind))
+        pair(fixed, "fixed")
+        for variant in ("default", "profile"):
+            pair(kind, variant, "first")
+            pair(kind, variant)
+        source = next(j["id"] for j in jobs[-2:] if j["arm"] == "loki")
+        pair(kind, "profile", hint=source)
+        for variant in (
+            "no-presolve",
+            "level-one",
+            "capped",
+            "no-phase",
+            "no-lns",
+            "no-repair",
+        ):
+            pair(kind, variant)
+        pair(kind, "profile", seed=2)
+        pair(kind, "default", seed=2)
+        pair(kind, "default")
+        pair(kind, "profile")
+    for cap, kind, variant in itertools.product(
+        (10000, 60000), ("easy480", "short480"), ("default", "profile")
+    ):
+        pair(kind, variant, cap=cap)
+    return jobs
+
+
 def plan(root: Path, suite: str) -> list[dict]:
     """Freeze trial order and input hashes before timing."""
+    if suite == "coverage":
+        return coverage_plan(root)
     jobs = []
 
     for name in TINY:
         make_input(root, name, cases.generate(name, 0))
         _add_pair(root, jobs, name, "tiny", 1, 1000)
-    if suite == "baseline":
+    if suite in ("baseline", "synthetic"):
         for kind, size in SIZES.items():
             for split, data_seed in [("tune", 17), ("holdout", 83)]:
                 name = f"{kind}-{data_seed}"
@@ -92,7 +149,7 @@ def plan(root: Path, suite: str) -> list[dict]:
                     _add_pair(root, jobs, name, split, seed, cap)
                 if split == "tune":
                     _add_pair(root, jobs, name, split, 1, 1000)
-        for name in _local_inputs(root):
+        for name in _local_inputs(root) if suite == "baseline" else ():
             _add_pair(root, jobs, name, "local", 1, 1000)
     tune = {j["sha256"] for j in jobs if j["split"] == "tune"}
     require(
@@ -122,6 +179,13 @@ def run(root: Path, job: dict, n: int) -> dict:
             [root / (job["name"] + ".opb"), job["cap_ms"], job["seed"], job["mode"], n],
         )
     )
+    if "variant" in job:
+        cmd.append("default" if job["variant"] == "fixed" else job["variant"])
+    if "hint" in job:
+        selected = set(
+            json.loads((root / (job["hint"] + ".json")).read_text())["true_ids"]
+        )
+        cmd.append("".join("1" if i in selected else "0" for i in range(1, n + 1)))
     raw = root / (job["id"] + ".txt")
     with raw.open("w") as out:
         begin = time.perf_counter_ns()
@@ -138,11 +202,26 @@ def run(root: Path, job: dict, n: int) -> dict:
 def decode(raw: str) -> tuple[dict, list[dict], list[int] | None, int, int]:
     """Parse statistics, incumbent events, witness and objective bounds."""
     events, bits, result = [], None, None
+    extra = {}
     for line in raw.splitlines():
         tag, *data = line.split()
         if tag == "event":
-            t, cost = map(int, data)
+            t, cost, *vector = map(int, data)
             events.append({"ms": t / 1e6, "cost": cost})
+            if vector:
+                fairness, avoid, prefix = vector
+                events[-1].update(vector=[cost, fairness, avoid], prefix=prefix)
+        elif tag == "prefix":
+            extra["proven_goals"] = int(data[0])
+        elif tag == "lp":
+            keys = (
+                "root_calls",
+                "root_prunes",
+                "phase_choices",
+                "root_rows",
+                "root_waiting",
+            )
+            extra.update(zip(keys, map(int, data), strict=True))
         elif tag == "bits":
             require(bits is None, "duplicate bits")
             bits = list(map(int, data))
@@ -186,7 +265,7 @@ def decode(raw: str) -> tuple[dict, list[dict], list[int] | None, int, int]:
         strict=True,
     ):
         stats[key] = None if val == "-" else int(val)
-    return stats, events, bits, int(cost), int(bound)
+    return stats | extra, events, bits, int(cost), int(bound)
 
 
 def _check_synthetic(
@@ -197,6 +276,7 @@ def _check_synthetic(
     status: str,
     *,
     proven: bool,
+    variant: str | None,
 ) -> int | None:
     changed = None
     data = json.loads((root / f"{name}.json").read_text())
@@ -213,7 +293,9 @@ def _check_synthetic(
             slot, person = ids[i - 1]
             require(roster[slot] is None, slot)
             roster[slot] = person
-        cases.check(case, roster, score)
+        cases.check(case, roster, len(roster) if variant == "fixed" else score)
+        if variant:
+            witness["report"] = cases.violations(case, roster, variant)
         witness["roster"] = roster
         if case["previous"]:
             changed = sum(roster[s] != p for s, p in case["previous"].items())
@@ -221,6 +303,65 @@ def _check_synthetic(
         best = cases.enumerate_best(case)
         require(proven and best == score, (name, status, best, score))
     return changed
+
+
+def _check_vector(
+    name: str,
+    variant: str,
+    stats: dict,
+    events: list[dict],
+    witness: dict | None,
+    *,
+    first: bool,
+) -> None:
+    prefix = stats["proven_goals"]
+    require(0 <= prefix <= 3 and (prefix == 3) == (stats["status"] == "optimal"), stats)
+    stats["active_goal"] = prefix if prefix < 3 else None
+    vectors = cases.enumerate_vectors(cases.fairness_case(name), variant)
+    best = min(vectors)
+    require(first or prefix == 3, "unproved tiny vector")
+    if witness is None:
+        require(first and stats["status"] == "unknown", stats)
+        return
+    score = witness["report"]["vector"]
+    stats["vector"] = score
+    require(score == events[-1]["vector"] and score[:prefix] == best[:prefix], score)
+    for e in events:
+        k = e["prefix"]
+        require(
+            0 <= k <= prefix and e["vector"] in vectors and e["vector"][:k] == best[:k],
+            e,
+        )
+    for a, b in itertools.pairwise(events):
+        require(a["vector"] > b["vector"] and a["prefix"] <= b["prefix"], (a, b))
+
+
+def _check_local(name: str, score: int | None, status: str) -> None:
+    if name.startswith("obj_"):
+        require(score == (479 if name == "obj_s0" else 480), "unexpected local optimum")
+    else:
+        require(
+            (status == "feasible") == (name == "s1_t480"), "unexpected target verdict"
+        )
+
+
+def _check_480(
+    name: str,
+    status: str,
+    score: int | None,
+    upper: int | None,
+    *,
+    proven: bool,
+    opt: bool,
+) -> None:
+    expected = 479 if name.startswith("short") else 480
+    if opt:
+        require(
+            status != "infeasible" and (score is None or score <= expected <= upper),
+            name,
+        )
+    elif proven:
+        require((status == "feasible") == (expected == 480), name)
 
 
 def reconcile(
@@ -256,17 +397,24 @@ def reconcile(
             gap = upper - score
             require(gap >= 0 and (status != "optimal" or gap == 0), (score, upper))
     if job["split"] != "local":
-        changed = _check_synthetic(root, name, witness, score, status, proven=proven)
+        changed = _check_synthetic(
+            root,
+            name,
+            witness,
+            score,
+            status,
+            proven=proven,
+            variant=job.get("variant"),
+        )
     elif proven:
-        if opt:
-            require(
-                score == (479 if name == "obj_s0" else 480), "unexpected local optimum"
-            )
+        _check_local(name, score, status)
+    if "variant" in job:
+        stats["first_score"] = -events[0]["cost"] if events else None
+        stats["best_ms"] = events[-1]["ms"] if events else None
+        if job["variant"] in ("spread", "targets"):
+            _check_vector(name, job["variant"], stats, events, witness, first=first)
         else:
-            require(
-                (status == "feasible") == (name == "s1_t480"),
-                "unexpected target verdict",
-            )
+            _check_480(name, status, score, upper, proven=proven, opt=opt)
     if witness is not None:
         path = root / f"{uid}.json"
         if replay:
@@ -339,7 +487,9 @@ def _version(tool: str, *args: str) -> str:
 def main() -> None:
     """Generate a run or verify an existing directory."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("suite", choices=["tiny", "baseline", "replay"])
+    parser.add_argument(
+        "suite", choices=["tiny", "baseline", "synthetic", "coverage", "replay"]
+    )
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     root = args.directory
@@ -378,7 +528,9 @@ def main() -> None:
             },
             "flags": "-o:speed",
             "workers": 1,
-            "variant": "matched OPB, default search",
+            "variant": "matched OPB, see jobs for Loki options and shared objectives"
+            if args.suite == "coverage"
+            else "matched OPB, default search",
             "policy": "maximize coverage, no invalid results or score losses allowed, "
             "defaults unchanged",
             "jobs": jobs,

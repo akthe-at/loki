@@ -1,5 +1,7 @@
 # Roster benchmark
 
+See [Coverage, fairness and proof](coverage.md) for the synthetic-only controls, ordered objectives, 480-slot experiments and results.
+
 Run from the repository root on Linux with the project Odin and Zig toolchain, Python 3.13 and uv. The wrapper uses OR-Tools 9.15.6755 through uv. Set BENCH_PYTHON to an existing interpreter with that package to skip uv. Use a fresh output directory each time.
 
 ```sh
@@ -22,7 +24,7 @@ Open build/candidate/report.md for the paired results. The last command compares
 - Baseline adds slack, tight, scarce-night and one-absence repair cases. Each slot needs one worker. A twelve-hour rest follows a twelve-hour shift. The single objective maximizes occupied slots. Repair measures changes from a feasible pre-absence roster. It gives neither solver hints or a churn penalty.
 - Generator v2 uses data seeds 17 and 83 for tuning and holdout. Their OPB hashes must be disjoint. The first pilot reused a repair input and is excluded. One worker per solver, serial alternating order, default search, seed 1 at 1, 10 and 60 seconds, seed 2 at one second and a fixed-seed tuning repeat. Loki consumes its search seed only during LNS. Zero tries means no seed experiment there.
 - Optional local Continuum files add one second each for two target-480 feasibility cases and two maximizations. Keep their OPBs and witnesses private. Only the encoded inequalities and objective can be checked for these files. The expected optima are 479 and 480. Missing files skip these pairs.
-- Both adapters read identical linear OPB. The Odin adapter calls Loki. Python runs CP-SAT externally and validates each true-ID list against OPB. The synthetic checker separately reads original eligibility, availability, locks, staffing and times, sorts each person's work and recomputes coverage. This benchmark uses a single priority. Add active goal and proven prefix before comparing lexicographic objectives.
+- Both adapters read identical linear OPB. The Odin adapter calls Loki. Python runs CP-SAT externally and validates each true-ID list against OPB. The synthetic checker separately reads original eligibility, availability, locks, staffing and times, sorts each person's work and recomputes coverage. The baseline uses a single priority. The coverage suite also records the active goal and proven prefix for ordered objectives.
 
 ## Reading the evidence
 
