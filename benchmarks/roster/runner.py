@@ -2,9 +2,11 @@
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -12,6 +14,7 @@ from pathlib import Path
 
 import cases
 import opb
+from checks import require
 
 HERE = Path(__file__).parent
 BINARY = Path("build/roster-bench")
@@ -25,65 +28,89 @@ SIZES = {
 TINY = ("full", "absent", "vacancies", "alternate", "impossible")
 
 
-def digest(path):
+def digest(path: Path) -> str:
+    """Compute the SHA-256 identity of a saved file."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def save(path, value):
+def save(path: Path, value: object) -> None:
+    """Write a human-readable JSON artifact."""
     path.write_text(json.dumps(value, indent=2) + "\n")
 
 
-def plan(root, suite):
-    jobs = []
+def _local_inputs(root: Path) -> list[str]:
+    names = []
+    for name in ("s0_t480", "s1_t480", "obj_s0", "obj_s1"):
+        path = LOCAL / f"{name}.opb"
+        if path.exists():
+            (root / path.name).write_bytes(path.read_bytes())
+            names.append(name)
+    return names
 
-    def add(name, split, seed, cap, mode="solve"):
-        arms = ["loki", "cpsat"]
-        if len(jobs) // 2 % 2:
-            arms.reverse()
-        for arm in arms:
-            jobs.append(
-                dict(
-                    id=f"{len(jobs):04}",
-                    name=name,
-                    split=split,
-                    seed=seed,
-                    cap_ms=cap,
-                    mode=mode,
-                    arm=arm,
-                    sha256=digest(root / f"{name}.opb"),
-                )
-            )
+
+def _add_pair(
+    root: Path,
+    jobs: list[dict],
+    name: str,
+    split: str,
+    seed: int,
+    cap: int,
+    mode: str = "solve",
+) -> None:
+    arms = ["loki", "cpsat"]
+    if len(jobs) // 2 % 2:
+        arms.reverse()
+    for arm in arms:
+        jobs.append(
+            {
+                "id": f"{len(jobs):04}",
+                "name": name,
+                "split": split,
+                "seed": seed,
+                "cap_ms": cap,
+                "mode": mode,
+                "arm": arm,
+                "sha256": digest(root / f"{name}.opb"),
+            }
+        )
+
+
+def plan(root: Path, suite: str) -> list[dict]:
+    """Freeze trial order and input hashes before timing."""
+    jobs = []
 
     for name in TINY:
         make_input(root, name, cases.generate(name, 0))
-        add(name, "tiny", 1, 1000)
+        _add_pair(root, jobs, name, "tiny", 1, 1000)
     if suite == "baseline":
         for kind, size in SIZES.items():
             for split, data_seed in [("tune", 17), ("holdout", 83)]:
                 name = f"{kind}-{data_seed}"
                 make_input(root, name, cases.generate(kind, data_seed, *size))
-                add(name, split, 1, 1000, "first")
+                _add_pair(root, jobs, name, split, 1, 1000, "first")
                 for cap, seed in [(1000, 1), (10000, 1), (60000, 1), (1000, 2)]:
-                    add(name, split, seed, cap)
+                    _add_pair(root, jobs, name, split, seed, cap)
                 if split == "tune":
-                    add(name, split, 1, 1000)
-        for name in ("s0_t480", "s1_t480", "obj_s0", "obj_s1"):
-            path = LOCAL / f"{name}.opb"
-            if path.exists():
-                (root / path.name).write_bytes(path.read_bytes())
-                add(name, "local", 1, 1000)
+                    _add_pair(root, jobs, name, split, 1, 1000)
+        for name in _local_inputs(root):
+            _add_pair(root, jobs, name, "local", 1, 1000)
     tune = {j["sha256"] for j in jobs if j["split"] == "tune"}
-    assert not any(j["sha256"] in tune for j in jobs if j["split"] == "holdout")
+    require(
+        not any(j["sha256"] in tune for j in jobs if j["split"] == "holdout"),
+        "tune and holdout overlap",
+    )
     return jobs
 
 
-def make_input(root, name, case):
+def make_input(root: Path, name: str, case: dict) -> None:
+    """Save source data and the matched model for both solvers."""
     text, ids = cases.encode(case)
-    save(root / f"{name}.json", dict(case=case, assignments=ids))
+    save(root / f"{name}.json", {"case": case, "assignments": ids})
     (root / f"{name}.opb").write_text(text)
 
 
-def run(root, job, n):
+def run(root: Path, job: dict, n: int) -> dict:
+    """Measure a single adapter process and retain its raw output."""
     cmd = (
         [str(BINARY)]
         if job["arm"] == "loki"
@@ -98,26 +125,29 @@ def run(root, job, n):
     raw = root / (job["id"] + ".txt")
     with raw.open("w") as out:
         begin = time.perf_counter_ns()
-        with subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT) as child:
+        with subprocess.Popen(  # noqa: S603 - fixed adapters, no shell
+            cmd, stdout=out, stderr=subprocess.STDOUT
+        ) as child:
             _, status, usage = os.wait4(child.pid, 0)
             child.returncode = os.waitstatus_to_exitcode(status)
         elapsed = time.perf_counter_ns() - begin
-    assert child.returncode == 0, raw
-    return dict(process_ms=elapsed / 1e6, peak_kib=usage.ru_maxrss)
+    require(child.returncode == 0, raw)
+    return {"process_ms": elapsed / 1e6, "peak_kib": usage.ru_maxrss}
 
 
-def decode(raw):
+def decode(raw: str) -> tuple[dict, list[dict], list[int] | None, int, int]:
+    """Parse statistics, incumbent events, witness and objective bounds."""
     events, bits, result = [], None, None
     for line in raw.splitlines():
         tag, *data = line.split()
         if tag == "event":
             t, cost = map(int, data)
-            events.append(dict(ms=t / 1e6, cost=cost))
+            events.append({"ms": t / 1e6, "cost": cost})
         elif tag == "bits":
-            assert bits is None
+            require(bits is None, "duplicate bits")
             bits = list(map(int, data))
         else:
-            assert tag == "result" and result is None, line
+            require(tag == "result" and result is None, line)
             result = data
     (
         status,
@@ -134,26 +164,69 @@ def decode(raw):
         gains,
         repair,
     ) = result
-    assert status in ("unknown", "optimal", "feasible", "infeasible")
-    assert (bits is not None) == (status in ("optimal", "feasible"))
-    stats = dict(
-        status=status,
-        build_ms=int(build) / 1e6,
-        solve_ms=int(solve) / 1e6,
-        export_ms=int(export) / 1e6,
-        first_reported_ms=int(first) / 1e6 if events else None,
-        conflicts=int(conflicts),
-        work=float(work),
+    require(
+        status in ("unknown", "optimal", "feasible", "infeasible"), "invalid status"
     )
+    require(
+        (bits is not None) == (status in ("optimal", "feasible")),
+        "status disagrees with witness",
+    )
+    stats = {
+        "status": status,
+        "build_ms": int(build) / 1e6,
+        "solve_ms": int(solve) / 1e6,
+        "export_ms": int(export) / 1e6,
+        "first_reported_ms": int(first) / 1e6 if events else None,
+        "conflicts": int(conflicts),
+        "work": float(work),
+    }
     for key, val in zip(
         ["lp_ns", "lns_tries", "lns_gains", "repair_attempts"],
         [lp, tries, gains, repair],
+        strict=True,
     ):
         stats[key] = None if val == "-" else int(val)
     return stats, events, bits, int(cost), int(bound)
 
 
-def reconcile(root, job, problem, replay):
+def _check_synthetic(
+    root: Path,
+    name: str,
+    witness: dict | None,
+    score: int | None,
+    status: str,
+    *,
+    proven: bool,
+) -> int | None:
+    changed = None
+    data = json.loads((root / f"{name}.json").read_text())
+    case = data["case"]
+    text, ids = cases.encode(case)
+    require(
+        text == (root / f"{name}.opb").read_text()
+        and list(map(list, ids)) == data["assignments"],
+        "input changed since generation",
+    )
+    if witness is not None:
+        roster = dict.fromkeys(case["slots"])
+        for i in witness["true_ids"]:
+            slot, person = ids[i - 1]
+            require(roster[slot] is None, slot)
+            roster[slot] = person
+        cases.check(case, roster, score)
+        witness["roster"] = roster
+        if case["previous"]:
+            changed = sum(roster[s] != p for s, p in case["previous"].items())
+    if name in TINY:
+        best = cases.enumerate_best(case)
+        require(proven and best == score, (name, status, best, score))
+    return changed
+
+
+def reconcile(
+    root: Path, job: dict, problem: opb.Problem, *, replay: bool
+) -> tuple[dict, list[dict]]:
+    """Check the raw solver response against its input and saved witness."""
     name, uid = job["name"], job["id"]
     stats, events, bits, cost, bound = decode((root / f"{uid}.txt").read_text())
     status = stats["status"]
@@ -162,50 +235,45 @@ def reconcile(root, job, problem, replay):
     proven = status in ("optimal", "infeasible") or (not opt and status == "feasible")
     cause = "complete" if proven else "first" if first and bits is not None else "limit"
     score = upper = gap = changed = witness = None
-    assert all(0 <= e["ms"] <= stats["solve_ms"] for e in events)
-    assert all(
-        a["ms"] <= b["ms"] and a["cost"] >= b["cost"]
-        for a, b in zip(events, events[1:])
+    require(
+        all(0 <= e["ms"] <= stats["solve_ms"] for e in events),
+        "event outside solve interval",
     )
-    assert bool(events) == (opt and bits is not None)
+    require(
+        all(
+            a["ms"] <= b["ms"] and a["cost"] >= b["cost"]
+            for a, b in itertools.pairwise(events)
+        ),
+        "events out of order",
+    )
+    require(bool(events) == (opt and bits is not None), "missing or unexpected events")
     if bits is not None:
         opb.verify(problem, bits, cost)
-        witness = dict(true_ids=bits)
+        witness = {"true_ids": bits}
         if opt:
-            assert events[-1]["cost"] == cost
+            require(events[-1]["cost"] == cost, "final cost differs from last event")
             score, upper = -cost, -bound
             gap = upper - score
-            assert gap >= 0 and (status != "optimal" or gap == 0), (score, upper)
+            require(gap >= 0 and (status != "optimal" or gap == 0), (score, upper))
     if job["split"] != "local":
-        data = json.loads((root / f"{name}.json").read_text())
-        case = data["case"]
-        text, ids = cases.encode(case)
-        assert (
-            text == (root / f"{name}.opb").read_text()
-            and list(map(list, ids)) == data["assignments"]
-        )
-        if witness is not None:
-            roster = dict.fromkeys(case["slots"])
-            for i in bits:
-                slot, person = ids[i - 1]
-                assert roster[slot] is None, slot
-                roster[slot] = person
-            cases.check(case, roster, score)
-            witness["roster"] = roster
-            if case["previous"]:
-                changed = sum(roster[s] != p for s, p in case["previous"].items())
-        if name in TINY:
-            best = cases.enumerate_best(case)
-            assert proven and best == score, (name, status, best, score)
+        changed = _check_synthetic(root, name, witness, score, status, proven=proven)
     elif proven:
         if opt:
-            assert score == (479 if name == "obj_s0" else 480)
+            require(
+                score == (479 if name == "obj_s0" else 480), "unexpected local optimum"
+            )
         else:
-            assert (status == "feasible") == (name == "s1_t480")
+            require(
+                (status == "feasible") == (name == "s1_t480"),
+                "unexpected target verdict",
+            )
     if witness is not None:
         path = root / f"{uid}.json"
         if replay:
-            assert json.loads(path.read_text()) == witness
+            require(
+                json.loads(path.read_text()) == witness,
+                "saved witness differs from raw result",
+            )
         else:
             save(path, witness)
     stats.update(
@@ -223,21 +291,22 @@ def reconcile(root, job, problem, replay):
     return stats, events
 
 
-def evaluate(root, jobs, replay=False):
+def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict]:
+    """Account for every trial and verify the saved summaries on replay."""
     rows, events, errors = [], [], []
     for job in jobs:
         uid = job["id"]
         try:
             path = root / (job["name"] + ".opb")
-            assert digest(path) == job["sha256"]
+            require(digest(path) == job["sha256"], "input hash mismatch")
             problem = opb.read(path)
             timing = {} if replay else run(root, job, problem[0])
-            stats, log = reconcile(root, job, problem, replay)
+            stats, log = reconcile(root, job, problem, replay=replay)
             rows.append(job | timing | stats)
             events.extend(dict(id=uid, **e) for e in log)
         except Exception as exc:
             errors.append((uid, repr(exc)))
-            rows.append(job | dict(status="error", error=repr(exc)))
+            rows.append(job | {"status": "error", "error": repr(exc)})
             print(uid, job["name"], job["arm"], repr(exc), flush=True)
         if not replay:
             with (root / "trials.jsonl").open("a") as f:
@@ -249,28 +318,39 @@ def evaluate(root, jobs, replay=False):
         ]
         for row in saved:
             del row["process_ms"], row["peak_kib"]
-        assert rows == saved and events == json.loads(
-            (root / "events.json").read_text()
+        require(
+            rows == saved and events == json.loads((root / "events.json").read_text()),
+            "replayed summaries or events differ",
         )
     else:
         save(root / "events.json", events)
-    assert not errors, errors
+    require(not errors, errors)
     return rows
 
 
-def main():
+def _version(tool: str, *args: str) -> str:
+    path = shutil.which(tool)
+    if path is None:
+        raise FileNotFoundError(tool)
+    # Only fixed git and Odin metadata commands are passed by main.
+    return subprocess.check_output([path, *args], text=True).strip()  # noqa: S603
+
+
+def main() -> None:
+    """Generate a run or verify an existing directory."""
     parser = argparse.ArgumentParser()
     parser.add_argument("suite", choices=["tiny", "baseline", "replay"])
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     root = args.directory
-    if not __debug__:
-        raise SystemExit("checks require Python without -O")
     cases.self_test()
-    assert decode("result unknown 0 0 1 1 1 0 0 0 - - - -")[2] is None
+    require(
+        decode("result unknown 0 0 1 1 1 0 0 0 - - - -")[2] is None,
+        "unknown trial returned a witness",
+    )
     if args.suite == "replay":
         jobs = json.loads((root / "manifest.json").read_text())["jobs"]
-        evaluate(root, jobs, True)
+        evaluate(root, jobs, replay=True)
         print(f"Verified {len(jobs)} trials")
         return
     import ortools
@@ -279,35 +359,34 @@ def main():
     jobs = plan(root, args.suite)
     save(
         root / "manifest.json",
-        dict(
-            commit=subprocess.check_output(
-                ["git", "rev-parse", "HEAD"], text=True
-            ).strip(),
-            host=platform.uname()._asdict(),
-            cpu=Path("/proc/cpuinfo")
+        {
+            "commit": _version("git", "rev-parse", "HEAD"),
+            "host": platform.uname()._asdict(),
+            "cpu": Path("/proc/cpuinfo")
             .read_text()
             .split("model name")[-1]
             .splitlines()[0],
-            python=sys.version,
-            ortools=ortools.__version__,
-            generator=cases.VERSION,
-            odin=subprocess.check_output(["odin", "version"], text=True).strip(),
-            binary=digest(BINARY),
-            sources={
+            "python": sys.version,
+            "ortools": ortools.__version__,
+            "generator": cases.VERSION,
+            "odin": _version("odin", "version"),
+            "binary": digest(BINARY),
+            "sources": {
                 p.name: digest(p)
                 for p in HERE.glob("*.*")
                 if p.suffix in (".odin", ".py")
             },
-            flags="-o:speed",
-            workers=1,
-            variant="matched OPB, default search",
-            policy="maximize coverage, no invalid results or score losses allowed, defaults unchanged",
-            jobs=jobs,
-        ),
+            "flags": "-o:speed",
+            "workers": 1,
+            "variant": "matched OPB, default search",
+            "policy": "maximize coverage, no invalid results or score losses allowed, "
+            "defaults unchanged",
+            "jobs": jobs,
+        },
     )
     print(root, len(jobs), "trials", flush=True)
     evaluate(root, jobs)
-    evaluate(root, jobs, True)
+    evaluate(root, jobs, replay=True)
     print("Verified", len(jobs))
 
 

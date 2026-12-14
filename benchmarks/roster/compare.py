@@ -9,7 +9,8 @@ from statistics import median
 from report import compare
 
 
-def read(path):
+def read(path: str) -> list[dict]:
+    """Load synthetic Loki trials in their original run order."""
     rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
     return [r for r in rows if r["arm"] == "loki" and r["split"] != "local"]
 
@@ -19,7 +20,8 @@ groups = defaultdict(list)
 for before, after in zip(old, new, strict=True):
     for key in ("sha256", "mode", "cap_ms", "split", "seed", "name"):
         if before[key] != after[key]:
-            raise ValueError(f"mismatched {key} in {after['id']}")
+            msg = f"mismatched {key} in {after['id']}"
+            raise ValueError(msg)
     result = compare(after, before)
     if result < 0:
         print("Regression", after["name"], after["id"], before["score"], after["score"])

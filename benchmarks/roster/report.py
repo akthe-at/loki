@@ -8,20 +8,24 @@ from pathlib import Path
 from statistics import median
 
 
-def compare(a, b):
+def compare(a: dict, b: dict) -> int:
+    """Rank compatible trials by coverage and proof status."""
     if a["sha256"] != b["sha256"]:
-        raise ValueError("unmatched trials")
+        msg = "unmatched trials"
+        raise ValueError(msg)
     for x, y in [(a, b), (b, a)]:
         if x["status"] == "infeasible" and y["witness_id"]:
-            raise ValueError(f"contradictory verdicts {x['id']} {y['id']}")
+            msg = f"contradictory verdicts {x['id']} {y['id']}"
+            raise ValueError(msg)
         if (
             x["upper"] is not None
             and y["score"] is not None
             and y["score"] > x["upper"]
         ):
-            raise ValueError(f"contradictory bound {x['id']} {y['id']}")
+            msg = f"contradictory bound {x['id']} {y['id']}"
+            raise ValueError(msg)
 
-    def rank(r):
+    def rank(r: dict) -> tuple[int, bool]:
         return (
             r["score"] if r["score"] is not None else -1,
             r["mode"] != "first" and r["cause"] == "complete",
@@ -30,19 +34,24 @@ def compare(a, b):
     return (rank(a) > rank(b)) - (rank(a) < rank(b))
 
 
-def summary(rows):
+def summary(rows: list[dict]) -> str:
+    """Render paired results and individual observations as Markdown."""
     groups = defaultdict(list)
     for i in range(0, len(rows), 2):
         a, b = sorted(rows[i : i + 2], key=lambda r: r["arm"], reverse=True)
         if (a["arm"], b["arm"]) != ("loki", "cpsat"):
-            raise ValueError("expected one trial per solver")
+            msg = "expected one trial per solver"
+            raise ValueError(msg)
         groups[a["split"], a["mode"], a["cap_ms"]].append((a, b, compare(a, b)))
     lines = [
         "# Coverage trials",
         "",
-        "Loki wins / ties / losses rank coverage then proof (coverage alone for first runs). Times in ms. First runs measure discovery of a subsequently checked witness.",
+        "Loki wins / ties / losses rank coverage then proof"
+        " (coverage alone for first runs). Times in ms."
+        " First runs measure discovery of a subsequently checked witness.",
         "",
-        "| Set | Mode | Cap | Pairs | W/T/L | Solver | Finished | Limits | Median | p95 |",
+        "| Set | Mode | Cap | Pairs | W/T/L | Solver"
+        " | Finished | Limits | Median | p95 |",
         "|---|---|---:|---:|---|---|---:|---:|---:|---:|",
     ]
     for (split, mode, cap), pairs in groups.items():
@@ -54,25 +63,32 @@ def summary(rows):
             n = len(times)
             limits = sum(r["cause"] == "limit" for r in runs)
 
-            def display(t, cap=cap):
+            def display(t: float, cap: int = cap) -> str:
                 return f"{t:.3f}" if t != inf else f">{cap}"
 
             lines.append(
-                f"| {split} | {mode} | {cap} | {n} | {counts} | {runs[0]['arm']} | {n - times.count(inf)} | {limits} | {display(median(times))} | {display(times[ceil(0.95 * n) - 1])} |"
+                f"| {split} | {mode} | {cap} | {n}"
+                f" | {counts} | {runs[0]['arm']} | {n - times.count(inf)}"
+                f" | {limits} | {display(median(times))}"
+                f" | {display(times[ceil(0.95 * n) - 1])} |"
             )
     lines.extend(
         [
             "",
             "## Individual trials",
             "",
-            "| ID | Instance | Solver | Mode | Seed | Cap | Status | Score | Upper | Build | Solve | Export | Process | Peak KiB | Changed |",
+            "| ID | Instance | Solver | Mode | Seed | Cap | Status | Score | Upper"
+            " | Build | Solve | Export | Process | Peak KiB | Changed |",
             "|---|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for row in rows:
         cells = [
             row[k]
-            for k in "id name arm mode seed cap_ms status score upper build_ms solve_ms export_ms process_ms peak_kib changed".split()
+            for k in (
+                "id name arm mode seed cap_ms status score upper "
+                "build_ms solve_ms export_ms process_ms peak_kib changed"
+            ).split()
         ]
         lines.append(
             "| "

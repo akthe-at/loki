@@ -1,12 +1,17 @@
+"""Run one CP-SAT trial using the same output protocol as Loki."""
+
 import sys
 from time import perf_counter_ns as now
 
-from ortools.sat.python import cp_model
 import opb
+from ortools.sat.python import cp_model
 
 
 class Record(cp_model.CpSolverSolutionCallback):
-    def on_solution_callback(self):
+    """Capture incumbent events during search."""
+
+    def on_solution_callback(self) -> None:
+        """Record discovery time and cost before optionally stopping."""
         events.append((now() - start, round(self.objective_value)))
         if mode == "first":
             self.stop_search()
@@ -25,7 +30,8 @@ model = cp_model.CpModel()
 variables = [model.new_bool_var(str(i)) for i in range(n)]
 
 
-def expression(terms):
+def expression(terms: opb.Expression) -> cp_model.LinearExpr | int:
+    """Translate signed OPB terms into a CP-SAT expression."""
     return sum(
         w * (~variables[i - 1] if neg else variables[i - 1]) for w, i, neg in terms
     )

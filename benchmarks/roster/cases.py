@@ -1,13 +1,18 @@
 """Versioned synthetic inputs. One slot per required worker, times in hours."""
 
-from itertools import combinations, product
+from itertools import combinations, pairwise, product
 from random import Random
+
+from checks import require
 
 VERSION = 2
 
 
-def generate(kind, seed, days=1, people=2, sites=1):
-    rng = Random(seed)
+def generate(
+    kind: str, seed: int, days: int = 1, people: int = 2, sites: int = 1
+) -> dict:
+    """Generate a deterministic roster with one worker per slot."""
+    rng = Random(seed)  # noqa: S311 - reproducible synthetic data
     staff = [chr(65 + i) if i < 26 else f"P{i}" for i in range(people)]
     night = staff[1:] if kind != "scarce" else [staff[1]]
     if kind == "alternate":
@@ -15,9 +20,13 @@ def generate(kind, seed, days=1, people=2, sites=1):
     slots = {}
     for d, site, role in product(range(days), range(sites), ["D", "N"]):
         start = 24 * d + (12 if role == "N" else 0)
-        slots[f"{d}.{site}.{role}"] = dict(
-            start=start, end=start + 12, site=site, role=role, need=1
-        )
+        slots[f"{d}.{site}.{role}"] = {
+            "start": start,
+            "end": start + 12,
+            "site": site,
+            "role": role,
+            "need": 1,
+        }
     absent = {"B": list(slots)} if kind in ("absent", "vacancies") else {}
     if kind in ("slack", "tight", "scarce"):
         absent = {p: rng.sample(list(slots), len(slots) // 6) for p in staff}
@@ -27,74 +36,87 @@ def generate(kind, seed, days=1, people=2, sites=1):
             s: staff[2 * v["site"] + int(v["role"] == "N")] for s, v in slots.items()
         }
         absent = {"B": [f"{rng.randrange(days)}.0.N"]}
-    return dict(
-        version=VERSION,
-        seed=seed,
-        kind=kind,
-        staff=staff,
-        slots=slots,
-        eligible={"D": staff, "N": night},
-        unavailable=absent,
-        locks={"0.0.N": "A"} if kind == "impossible" else {},
-        previous=previous,
-        rest=12,
-        full=kind in ("full", "absent", "impossible"),
-        objectives=["maximize coverage"],
-    )
+    return {
+        "version": VERSION,
+        "seed": seed,
+        "kind": kind,
+        "staff": staff,
+        "slots": slots,
+        "eligible": {"D": staff, "N": night},
+        "unavailable": absent,
+        "locks": {"0.0.N": "A"} if kind == "impossible" else {},
+        "previous": previous,
+        "rest": 12,
+        "full": kind in ("full", "absent", "impossible"),
+        "objectives": ["maximize coverage"],
+    }
 
 
-def check(case, roster, score):
+def check(case: dict, roster: dict[str, str | None], score: int) -> int:
     """Read only original data and exported slot -> worker IDs."""
     slots = case["slots"]
     if roster.keys() != slots.keys():
-        raise ValueError(f"slot IDs {roster.keys() ^ slots.keys()}")
+        msg = f"slot IDs {roster.keys() ^ slots.keys()}"
+        raise ValueError(msg)
     worked = {p: [] for p in case["staff"]}
     covered = 0
     for s, p in roster.items():
         slot = slots[s]
         if s in case["locks"] and p != case["locks"][s]:
-            raise ValueError(f"lock {s} requires {case['locks'][s]}")
+            msg = f"lock {s} requires {case['locks'][s]}"
+            raise ValueError(msg)
         if p is None:
             if case["full"]:
-                raise ValueError(f"uncovered {s}")
+                msg = f"uncovered {s}"
+                raise ValueError(msg)
             continue
         if p not in case["eligible"][slot["role"]]:
-            raise ValueError(f"ineligible {p} {s}")
+            msg = f"ineligible {p} {s}"
+            raise ValueError(msg)
         if s in case["unavailable"].get(p, []):
-            raise ValueError(f"unavailable {p} {s}")
+            msg = f"unavailable {p} {s}"
+            raise ValueError(msg)
         worked[p].append(s)
         covered += 1
-    for p, ids in worked.items():
-        ids.sort(key=lambda s: slots[s]["start"])
-        for a, b in zip(ids, ids[1:]):
-            gap = slots[b]["start"] - slots[a]["end"]
-            if gap < case["rest"]:
-                rule = "overlap" if gap < 0 else "rest"
-                raise ValueError(f"{rule} {p} {a} {b}")
+    _check_rest(worked, slots, case["rest"])
     if covered != score:
-        raise ValueError(f"claimed {score}, counted {covered}")
+        msg = f"claimed {score}, counted {covered}"
+        raise ValueError(msg)
     return covered
 
 
-def enumerate_best(case):
+def _check_rest(worked: dict[str, list[str]], slots: dict, rest: int) -> None:
+    for p, ids in worked.items():
+        ids.sort(key=lambda s: slots[s]["start"])
+        for a, b in pairwise(ids):
+            gap = slots[b]["start"] - slots[a]["end"]
+            if gap < rest:
+                rule = "overlap" if gap < 0 else "rest"
+                msg = f"{rule} {p} {a} {b}"
+                raise ValueError(msg)
+
+
+def enumerate_best(case: dict) -> int | None:
+    """Find the best feasible coverage by enumeration on tiny inputs."""
     best = None
     for pair in product([None, *case["staff"]], repeat=len(case["slots"])):
         n = sum(p is not None for p in pair)
         try:
-            check(case, dict(zip(case["slots"], pair)), n)
+            check(case, dict(zip(case["slots"], pair, strict=True)), n)
         except ValueError:
             continue
         best = max(best or 0, n)
     return best
 
 
-def encode(case):
+def encode(case: dict) -> tuple[str, list[tuple[str, str]]]:
+    """Return OPB text and the corresponding slot and worker IDs."""
     slots = case["slots"]
     ids = list(product(slots, case["staff"]))
     x = {key: i for i, key in enumerate(ids, 1)}
     rows = []
 
-    def row(indices, sign, rhs):
+    def row(indices: list[int], sign: str, rhs: int) -> None:
         rows.append(" ".join(f"{sign}1 x{i}" for i in indices) + f" >= {rhs} ;")
 
     for s, slot in slots.items():
@@ -122,7 +144,8 @@ def encode(case):
     return "\n".join([header, goal, *rows, ""]), ids
 
 
-def self_test():
+def self_test() -> None:
+    """Check known optima, alternate witnesses and individual rule violations."""
     for kind, best in [
         ("full", 2),
         ("absent", None),
@@ -130,7 +153,7 @@ def self_test():
         ("impossible", None),
         ("alternate", 2),
     ]:
-        assert enumerate_best(generate(kind, 0)) == best
+        require(enumerate_best(generate(kind, 0)) == best, "incorrect tiny optimum")
     a, b = "0.0.D", "0.0.N"
     base = generate("alternate", 0)
     legal = {a: "A", b: "B"}
@@ -151,6 +174,6 @@ def self_test():
         try:
             check(case, roster, score)
         except ValueError as error:
-            assert reason in str(error), error
+            require(reason in str(error), error)
         else:
             raise AssertionError(reason)
