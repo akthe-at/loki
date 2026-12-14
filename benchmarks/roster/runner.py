@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import cases
+import championship
 import neighborhoods
 import opb
 from cases import digest, make_input, save
@@ -123,10 +124,16 @@ def coverage_plan(root: Path) -> list[dict]:
 
 def plan(root: Path, suite: str) -> list[dict]:
     """Freeze trial order and input hashes before timing."""
+    if suite in championship.SUITES:
+        return championship.plan(root, suite)
     if suite.startswith("lns-"):
         return neighborhoods.plan(root, suite)
     if suite == "coverage":
         return coverage_plan(root)
+    return _original_plan(root, suite)
+
+
+def _original_plan(root: Path, suite: str) -> list[dict]:
     jobs = []
 
     for name in TINY:
@@ -184,6 +191,15 @@ def run(root: Path, job: dict, n: int) -> dict:
                 str(job["work_limit"]),
             ]
         )
+    if "strategy" in job:
+        aux = root / (job["name"] + ".lex")
+        cmd.append(job["strategy"])
+        if job["arm"] == "loki":
+            cmd.extend(
+                [str(aux) if aux.exists() else "-", "trace" if job["trace"] else "-"]
+            )
+        elif aux.exists():
+            cmd.append(str(aux))
     if "hint" in job:
         selected = set(
             json.loads((root / (job["hint"] + ".json")).read_text())["true_ids"]
@@ -203,7 +219,31 @@ def run(root: Path, job: dict, n: int) -> dict:
 
 
 def _telemetry(extra: dict, tag: str, data: list[str]) -> None:
-    if tag == "stats":
+    if tag == "meter":
+        keys = (
+            "restarts propagated presolve_ns presolve_work fixed "
+            "setup_ns setup_work root_ns root_work"
+        ).split()
+        extra.update(
+            {
+                key: float(v) if key.endswith("work") else int(v)
+                for key, v in zip(keys, data, strict=True)
+            }
+        )
+    elif tag == "choice":
+        lit, saved, lp = data
+        extra.setdefault("choices", []).append(
+            [int(lit), saved == "true", lp == "true"]
+        )
+    elif tag == "counts":
+        extra.update(
+            zip(
+                ("restarts", "propagated", "integer_propagations"),
+                map(int, data),
+                strict=True,
+            )
+        )
+    elif tag == "stats":
         decisions, build_ns, repair_ns, repair_work, first_work = data
         extra.update(
             decisions=int(decisions),
@@ -240,7 +280,7 @@ def decode(raw: str) -> tuple[dict, list[dict], list[int] | None, int, int]:
             if vector:
                 fairness, avoid, prefix = vector
                 events[-1].update(vector=[cost, fairness, avoid], prefix=prefix)
-        elif tag in ("stats", "branches", "round"):
+        elif tag in ("stats", "branches", "round", "meter", "choice", "counts"):
             _telemetry(extra, tag, data)
         elif tag == "prefix":
             extra["proven_goals"] = int(data[0])
@@ -324,7 +364,7 @@ def _check_synthetic(
             slot, person = ids[i - 1]
             require(roster[slot] is None, slot)
             roster[slot] = person
-        cases.check(case, roster, len(roster) if variant == "fixed" else score)
+        cases.check(case, roster, len(roster) if not case["objectives"] else score)
         if variant:
             witness["report"] = cases.violations(case, roster, variant)
         witness["roster"] = roster
@@ -485,17 +525,14 @@ def reconcile(
             _check_vector(name, job["variant"], stats, events, witness, first=first)
         else:
             _check_480(name, status, score, upper, proven=proven, opt=opt)
+    if "strategy" in job:
+        case = json.loads((root / f"{name}.json").read_text())["case"]
+        championship.validate(job, stats, events, witness, case)
+        if stats.get("proven_goals"):
+            require(not gap, "proved primary with nonzero gap")
     if "config" in job:
         _check_search(job, stats, events, score, upper)
-    if witness is not None:
-        path = root / f"{uid}.json"
-        if replay:
-            require(
-                json.loads(path.read_text()) == witness,
-                "saved witness differs from raw result",
-            )
-        else:
-            save(path, witness)
+    _witness(root, uid, witness, replay=replay)
     stats.update(
         score=score,
         upper=upper,
@@ -511,9 +548,23 @@ def reconcile(
     return stats, events
 
 
+def _witness(root: Path, uid: str, witness: dict | None, *, replay: bool) -> None:
+    if witness is not None:
+        path = root / f"{uid}.json"
+        if replay:
+            require(
+                json.loads(path.read_text()) == witness,
+                "saved witness differs from raw result",
+            )
+        else:
+            save(path, witness)
+
+
 def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict]:
     """Account for every trial and verify the saved summaries on replay."""
     rows, events, errors = [], [], []
+    if "strategy" in jobs[0]:
+        championship.verify_lock(root)
     for job in jobs:
         uid = job["id"]
         try:
@@ -550,6 +601,10 @@ def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict
     else:
         save(root / "events.json", events)
     require(not errors, errors)
+    if "strategy" in jobs[0]:
+        import scorecard
+
+        scorecard.check_claims(rows)
     return rows
 
 
@@ -567,6 +622,7 @@ def main() -> None:
     parser.add_argument(
         "suite",
         choices=[
+            *championship.SUITES,
             "tiny",
             "baseline",
             "synthetic",
@@ -608,9 +664,17 @@ def main() -> None:
             .splitlines()[0],
             "python": sys.version,
             "ortools": ortools.__version__,
+            "championship": championship.VERSION
+            if args.suite in championship.SUITES
+            else None,
             "generator": cases.VERSION,
             "odin": _version("odin", "version"),
             "binary": digest(BINARY),
+            "engine": {
+                p.name: digest(p)
+                for p in Path().glob("*.odin")
+                if not p.name.endswith("_test.odin")
+            },
             "sources": {
                 p.name: digest(p)
                 for p in HERE.glob("*.*")
@@ -618,10 +682,14 @@ def main() -> None:
             },
             "flags": "-o:speed",
             "workers": 1,
-            "variant": "matched OPB, see jobs for Loki options and shared objectives"
+            "variant": "championship, see entry and profile per job"
+            if args.suite in championship.SUITES
+            else "matched OPB, see jobs for Loki options and shared objectives"
             if args.suite == "coverage" or args.suite.startswith("lns-")
             else "matched OPB, default search",
-            "policy": "maximize matches or coverage, require valid results, "
+            "policy": "minimize the ordered vector, then prefer proof"
+            if args.suite in championship.SUITES
+            else "maximize matches or coverage, require valid results, "
             "defaults unchanged",
             "jobs": jobs,
         },

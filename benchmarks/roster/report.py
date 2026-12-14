@@ -196,8 +196,12 @@ def summary(rows: list[dict]) -> str:
 
 if __name__ == "__main__":
     root = Path(sys.argv[1])
-    report = summary(
-        [json.loads(s) for s in (root / "trials.jsonl").read_text().splitlines()]
-    )
+    rows = [json.loads(s) for s in (root / "trials.jsonl").read_text().splitlines()]
+    if "entry" in rows[0]:
+        import scorecard
+
+        report = scorecard.render(root, rows)
+    else:
+        report = summary(rows)
     (root / "report.md").write_text(report)
     print(report.split("## Individual")[0])

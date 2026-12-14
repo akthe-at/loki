@@ -12,6 +12,7 @@ Event :: struct {
 	ns, cost, fairness, preference, prefix: int,
 }
 Recorder :: struct {
+	trace:          [dynamic]Choice,
 	start:          time.Tick,
 	search:         ^loki.Search,
 	events:         [dynamic]Event,
@@ -114,7 +115,47 @@ main :: proc() {
 		for group in groups {delete(group)}
 		delete(groups)
 	}
-	if len(os.args) == 10 {
+	champ := len(os.args) == 13
+	defer delete(r.trace)
+	if champ {
+		if os.args[12] == "trace" {s.on_initial_decision = trace}
+		switch os.args[10] {
+		case "default":
+		case "polarity":
+			s.initial_search = .Polarity
+		case "activity":
+			s.initial_search = .Activity
+		case "coefficients":
+			s.initial_search = .Coefficients
+		case "relaxation":
+			s.initial_search = .Relaxation
+		case "guided", "guided-presolve", "guided-full":
+			s.initial_search = .Selective if os.args[11] == "-" else .Relaxation
+			if os.args[10] != "guided" {s.presolve = true}
+			if os.args[10] == "guided-full" {s.lp_root = .Full}
+		case "selective":
+			s.initial_search = .Selective
+		case "strong":
+			s.initial_search = .Selective; s.lp_root = .Full
+		case "reduced":
+			s.initial_search = .Selective; s.presolve = true
+		case "objective":
+			s.initial_search = .Objective
+		case "lp":
+			s.lp_phase = true
+		case "full":
+			s.lp_root = .Full
+		case "full-lp":
+			s.lp_root = .Full_Guided
+		case "presolve":
+			s.presolve = true
+		case "no-lp":
+			s.linearization_level = 0
+		case:
+			panic("unknown strategy")
+		}
+	}
+	if len(os.args) >= 10 {
 		s.on_lns_round = record_round
 		switch os.args[7] {
 		case "portfolio":
@@ -144,11 +185,19 @@ main :: proc() {
 		for i in 0 ..< n {loki.add_hint(&m, loki.lit_from_dimacs(i + 1), os.args[7][i] == '1')}
 	}
 	goals: [3]loki.Goal
-	if lex {
+	if champ && os.args[11] != "-" {
+		lex = true
+		goals = ranked(&m, goal, os.args[11], strings.contains(os.args[11], "/spread-"))
+	} else if lex {
 		assert(n == 9 && opt)
 		high, low := fairness_range(&m, variant == "targets")
 		// A prefers the third day off. Break ties only after fairness.
 		goals = {goal, {vars = {high, low}, coefs = {1, -1}}, {lits = {loki.lit_from_dimacs(7)}}}
+	}
+	defer if champ && lex {
+		delete(goals[1].vars)
+		delete(goals[1].coefs)
+		delete(goals[2].weights)
 	}
 	r.start = time.tick_now()
 	result: loki.Result
@@ -166,7 +215,26 @@ main :: proc() {
 	}
 	done := time.tick_now()
 	defer delete(bits)
-	if len(os.args) == 10 {
+	if champ {
+		lp := s.lp_stats
+		fmt.println(
+			"meter",
+			s.restarts,
+			s.propagated,
+			int(s.presolve_report.wall),
+			s.presolve_report.work,
+			s.presolve_report.fixed,
+			int(lp.setup_time),
+			lp.setup_work,
+			int(lp.root_time),
+			lp.root_work,
+		)
+		for c in r.trace {
+			id := int(loki.lit_var(c.literal)) + 1
+			fmt.println("choice", -id if loki.lit_is_neg(c.literal) else id, c.saved, c.lp)
+		}
+	}
+	if len(os.args) >= 10 {
 		fmt.println(
 			"stats",
 			s.decisions,

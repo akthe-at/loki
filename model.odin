@@ -391,6 +391,8 @@ assume_at_most :: proc(
 }
 
 LP_Stats :: struct {
+	setup_time, root_time:   time.Duration,
+	setup_work, root_work:   f64,
 	root_calls, root_prunes: int, // root LP calls and those producing certified deductions
 	root_rows, root_waiting: int, // loaded and pending rows at last root LP return
 	phase_choices:           int, // Boolean decisions guided by an LP value away from 1/2
@@ -404,6 +406,10 @@ LP_Stats :: struct {
 // Repair is available for a single coverage objective (minimize the negative
 // sum of positive Booleans), with no user integers, rules or conflict limit.
 Search :: struct {
+	initial_search:                 Initial_Search,
+	// Optional trace of free decisions through the first solution only.
+	on_initial_decision:            proc(data: rawptr, choice: Literal, saved, from_lp: bool),
+	restarts, propagated:           int, // main solver only
 	// Settings
 	time_limit:                     time.Duration, // for the whole call; 0 for none
 	max_conflicts:                  int, // for the whole call; 0 for none
@@ -507,6 +513,7 @@ minimize_lex :: proc(
 	}
 	none: Search
 	search := search if search != nil else &none
+	search.restarts, search.propagated = 0, 0
 	search.repair_report = {}
 	search.proven_goals, search.lp_stats = 0, {}
 	search.optimal, search.bound, search.solutions = false, 0, 0
@@ -557,11 +564,12 @@ minimize_lex :: proc(
 	}
 	s := solver_make(formula)
 	defer solver_destroy(&s)
+	initial_lp := len(goals) > 0 && initial_search(&s, m, goals[0], search.initial_search)
 	hints_apply(m, &s)
 	if level, ok := search.linearization_level.?; ok {
 		s.linearization_level = level
 	}
-	s.lp_phase = search.lp_phase
+	s.lp_phase = search.lp_phase || initial_lp
 	s.lp_root = search.lp_root
 	s.stop = search.stop
 	if len(bounds) > 0 {
@@ -569,6 +577,7 @@ minimize_lex :: proc(
 	}
 	defer {
 		search.lp_stats = s.lp_stats
+		search.restarts, search.propagated = s.restarts, s.propagated
 		search.conflicts = s.conflicts + search.repair_report.conflicts
 		search.decisions = s.decisions + search.repair_report.decisions
 		search.deterministic_time = search_work_used(&s, search)
@@ -599,7 +608,11 @@ minimize_lex :: proc(
 		}
 	}
 
+	s.initial_trace = search
 	result = search_round(&s, search, start, fixed[:], 0)
+	s.check_rounding = false
+	s.initial_trace = nil
+	s.lp_phase = search.lp_phase
 	if result != .Sat {
 		if result == .Unknown && len(bounds) > 0 {
 			search.bound = sign * (bounds[0].low + s.int_lb[bounds[0].slack])

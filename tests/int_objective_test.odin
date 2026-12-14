@@ -688,3 +688,36 @@ int_objective_lp_random_matches_brute_force :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+initial_enumerated :: proc(t: ^testing.T) {
+	rand.reset(819)
+	for i in 0 ..< 64 {
+		r := random_obj_model()
+		defer obj_model_destroy(&r)
+		feasible, _, lex, _ := obj_brute_force(r)
+		for mode in loki.Initial_Search {
+			m: loki.Model
+			defer loki.model_destroy(&m)
+			b: Obj_Built
+			build_obj(&m, r, &b)
+			s := loki.Search {
+				initial_search = mode,
+				presolve       = i % 2 == 0,
+				no_lns         = i % 3 == 0,
+			}
+			goals := [2]loki.Goal{goal_of(r, &b, 0), goal_of(r, &b, 1)}
+			status, costs, bits := loki.model_minimize_lex(&m, goals[:], search = &s)
+			defer delete(costs)
+			defer delete(bits)
+			if !feasible {
+				testing.expect_value(t, status, loki.Result.Unsat)
+				continue
+			}
+			if !testing.expect_value(t, status, loki.Result.Sat) {return}
+			actual, ok := solution_costs(&m, r, &b, bits)
+			testing.expect(t, ok && actual == lex && s.optimal && s.proven_goals == 2)
+			testing.expect(t, costs[0] == lex[0] && costs[1] == lex[1] && s.bound == lex[0])
+		}
+	}
+}

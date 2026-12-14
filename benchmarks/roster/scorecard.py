@@ -1,0 +1,154 @@
+"""Cross-check proofs and report comparable championship blocks."""
+
+import json
+from collections import defaultdict
+from pathlib import Path
+
+from checks import require
+
+
+def _vector(row: dict) -> list:
+    if row["score"] is None:
+        return []
+    return row.get("vector", [-row["score"]])
+
+
+def _rank(row: dict) -> tuple:
+    """Order complete vectors before considering proof, even for negative rewards."""
+    return (
+        row["witness_id"] is not None,
+        tuple(-x for x in _vector(row)),
+        row["mode"] != "first" and row["cause"] == "complete",
+    )
+
+
+def _reference(rows: list[dict]) -> int | None:
+    witnesses = [r for r in rows if r["witness_id"] is not None]
+    if not witnesses:
+        return None
+    best = min(map(_vector, witnesses))
+    for row in rows:
+        require(row["status"] != "infeasible", ("contradiction", row["name"]))
+        if row["upper"] is not None:
+            require(-row["upper"] <= best[0], ("bound", row["id"]))
+        k = row.get("proven_goals", int(row["status"] == "optimal"))
+        require(_vector(row)[:k] == best[:k], ("prefix", row["id"]))
+    return min((r["upper"] for r in witnesses if r["upper"] is not None), default=None)
+
+
+def check_claims(rows: list[dict]) -> dict:
+    """Reject contradictory proofs before reporting or accepting replay."""
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r["name"].replace("permuted-", "balanced-")].append(r)
+    bounds = {}
+    for group in groups.values():
+        bound = _reference(group)
+        bounds.update({r["name"]: bound for r in group})
+    return bounds
+
+
+def annotate(rows: list[dict], events: list[dict]) -> None:
+    """Apply a retrospective reference across equivalent encodings."""
+    bounds = check_claims(rows)
+    history = defaultdict(list)
+    for e in events:
+        history[e["id"]].append(e)
+    for r in rows:
+        bound = bounds[r["name"]]
+        log = history[r["id"]]
+        if bound is None or not log:
+            continue
+        r["reference_upper"] = bound
+        r["initial_gap"] = bound - r["first_score"]
+        r["initial_vector"] = log[0].get("vector", [-r["first_score"]])
+        for tol in (0, 1):
+            r[f"within_{tol}_ms"] = next(
+                (e["ms"] for e in log if -e["cost"] >= bound - tol), None
+            )
+
+
+def _paired(runs: list, ref: dict, entry: str) -> str:
+    pairs = [
+        (_rank(r), _rank(ref[r["block"], entry]))
+        for r in runs
+        if (r["block"], entry) in ref
+    ]
+    if not pairs:
+        return "—"
+    return "/".join(
+        str(sum((a > b) - (a < b) == v for a, b in pairs)) for v in (1, 0, -1)
+    )
+
+
+def _cell(value: object) -> str:
+    return (
+        "—"
+        if value is None
+        else f"{value:.5g}"
+        if isinstance(value, float)
+        else str(value)
+    )
+
+
+def render(root: Path, rows: list[dict]) -> str:
+    """Keep limits and first-witness experiments separate. Show raw quality."""
+    from report import distribution
+
+    annotate(rows, json.loads((root / "events.json").read_text()))
+    groups = defaultdict(list)
+    ref = {}
+    for r in rows:
+        cap = f"{r['cap_ms']}ms" if r["cap_ms"] else f"{r['work_limit']}w"
+        groups[r["family"], cap, r["mode"], r["entry"]].append(r)
+        ref[r["block"], r["entry"]] = r
+    metrics = (
+        "first_reported_ms gain_ms within_1_ms within_0_ms best_ms proof_ms".split()
+    )
+    lines = [
+        "# Championship scorecard",
+        "",
+        "Times in ms as median/p95/worst. Missing events count beyond the cap.",
+        "Wins/ties/losses rank checked quality then proof. Targets use the best",
+        "return bound for that input across this run, including ordering twins.",
+        "Scores maximize the first priority. Vectors minimize all entries.",
+        "",
+        "|Family|Cap|Mode|Entry|N|Witnesses|Complete|Limits|vs default|vs matched|"
+        "vs native|Initial|Final|First|Gain delay|Within 1|At bound|Best|Proof|",
+        "|" + "---|" * 19,
+    ]
+    for key, runs in groups.items():
+        cells = [
+            *key,
+            len(runs),
+            sum(r["witness_id"] is not None for r in runs),
+            sum(r["cause"] == "complete" for r in runs),
+            sum(r["cause"] == "limit" for r in runs),
+        ]
+        cells.extend(_paired(runs, ref, e) for e in ("default", "matched", "native"))
+        cells.extend(
+            ", ".join(_cell(r[k]) for r in runs) for k in ("first_score", "score")
+        )
+        cells.extend(distribution([r.get(m) for r in runs]) for m in metrics)
+        lines.append("|" + "|".join(map(str, cells)) + "|")
+    fields = (
+        "id name seed entry cap_ms work_limit mode status initial_vector initial_gap "
+        "score vector upper gap proven_goals reference_upper first_checked_ms "
+        "build_ms presolve_ns setup_ns root_ns first_work first_reported_ms "
+        "gain_ms within_1_ms within_0_ms best_ms proof_ms solve_ms process_ms "
+        "peak_kib conflicts decisions restarts work phase_choices "
+        "lns_tries lns_gains repair_ns"
+    ).split()
+    lines.extend(
+        [
+            "",
+            "## Individual trials",
+            "",
+            "|" + "|".join(fields) + "|",
+            "|" + "---|" * len(fields),
+        ]
+    )
+    lines.extend(
+        "|" + "|".join(_cell(row.get(k)) for k in fields) + "|" for row in rows
+    )
+    return "\n".join(lines) + "\n"

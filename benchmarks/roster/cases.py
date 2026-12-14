@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import combinations, pairwise, product
 from pathlib import Path
 from random import Random
@@ -82,8 +82,7 @@ def check(case: dict, roster: dict[str, str | None], score: int) -> int:
             raise ValueError(msg)
         worked[p].append(s)
         covered += 1
-    for person, cap in case.get("capacity", {}).items():
-        require(len(worked[person]) <= cap, f"capacity {person}")
+    _workloads(case, worked)
     _check_rest(worked, slots, case["rest"])
     covered = _score(case, roster, covered)
     if covered != score:
@@ -92,7 +91,25 @@ def check(case: dict, roster: dict[str, str | None], score: int) -> int:
     return covered
 
 
+def _workloads(case: dict, worked: dict) -> None:
+    slots = case["slots"]
+    for person, cap in case.get("capacity", {}).items():
+        require(len(worked[person]) <= cap, f"capacity {person}")
+    for person, floor in case.get("minimum", {}).items():
+        require(len(worked[person]) >= floor, f"minimum {person}")
+    if "night_limit" in case:
+        for person, shifts in worked.items():
+            nights = {slots[s]["start"] // 24 for s in shifts if slots[s]["start"] % 24}
+            for day in nights:
+                require(
+                    not all(day + i in nights for i in range(case["night_limit"] + 1)),
+                    f"night sequence {person} {day}",
+                )
+
+
 def _score(case: dict, roster: dict, covered: int) -> int:
+    if case.get("weighted"):
+        return sum(case["points"][s][p] for s, p in roster.items() if p is not None)
     if "preferred" in case:
         return sum(p in case["preferred"][s] for s, p in roster.items())
     return covered
@@ -126,12 +143,29 @@ def encode(case: dict) -> tuple[str, list[tuple[str, str]]]:
     """Return OPB text and the corresponding slot and worker IDs."""
     slots = case["slots"]
     ids = list(product(slots, case["staff"]))
+    rng = Random(case.get("permutation", 0))  # noqa: S311 - equivalent orderings
+    if case.get("permutation"):
+        rng.shuffle(ids)
     x = {key: i for i, key in enumerate(ids, 1)}
     rows = []
 
     def row(indices: list[int], sign: str, rhs: int) -> None:
         rows.append(" ".join(f"{sign}1 x{i}" for i in indices) + f" >= {rhs} ;")
 
+    _staffing(case, x, row)
+    for (a, b), p in product(_incompatible(slots, case["rest"]), case["staff"]):
+        row([x[a, p], x[b, p]], "-", -1)
+    _quotas(case, x, row)
+    if case.get("permutation"):
+        rng.shuffle(rows)
+    header = f"* #variable= {len(ids)} #constraint= {len(rows)}"
+    if case["objectives"]:
+        rows.insert(0, _objective(case, x))
+    return "\n".join([header, *rows, ""]), ids
+
+
+def _staffing(case: dict, x: dict, row: Callable) -> None:
+    slots = case["slots"]
     for s, slot in slots.items():
         group = [x[s, p] for p in case["staff"]]
         row(group, "-", -slot["need"])
@@ -144,18 +178,35 @@ def encode(case: dict) -> tuple[str, list[tuple[str, str]]]:
                 p, []
             ):
                 row([x[s, p]], "-", 0)
-    for (a, b), p in product(_incompatible(slots, case["rest"]), case["staff"]):
-        row([x[a, p], x[b, p]], "-", -1)
+
+
+def _quotas(case: dict, x: dict, row: Callable) -> None:
+    slots = case["slots"]
     for p, cap in case.get("capacity", {}).items():
         row([x[s, p] for s in slots], "-", -cap)
-    header = f"* #variable= {len(ids)} #constraint= {len(rows)}"
-    if case["objectives"]:
-        rows.insert(0, _objective(case, x))
-    return "\n".join([header, *rows, ""]), ids
+    for p, floor in case.get("minimum", {}).items():
+        row([x[s, p] for s in slots], "+", floor)
+    if "night_limit" in case:
+        limit = case["night_limit"]
+        for d in range(case["days"] - limit):
+            nights = [
+                s
+                for s, v in slots.items()
+                if v["start"] % 24 and d <= v["start"] // 24 <= d + limit
+            ]
+            for p in case["staff"]:
+                row([x[s, p] for s in nights], "-", -limit)
 
 
 def _objective(case: dict, x: dict) -> str:
     goal = "min: " + " ".join(f"-1 x{i}" for i in x.values()) + " ;"
+    if case.get("weighted"):
+        terms = [
+            f"{-case['points'][s][p]:+} x{i}"
+            for (s, p), i in x.items()
+            if case["points"][s][p]
+        ]
+        return "min: " + " ".join(terms) + " ;"
     if "preferred" in case:
         terms = [
             f"-1 x{x[s, p]}" for s, people in case["preferred"].items() for p in people
