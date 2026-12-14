@@ -36,8 +36,95 @@ def compare(a: dict, b: dict) -> int:
     return (rank(a) > rank(b)) - (rank(a) < rank(b))
 
 
+def distribution(values: list) -> str:
+    """Include unfinished observations as censored at the cap."""
+    ordered = sorted(inf if v is None else v for v in values)
+    if not ordered:
+        return "—"
+    stats = median(ordered), ordered[ceil(0.95 * len(ordered)) - 1], ordered[-1]
+    return "/".join(">" if v == inf else f"{v:.4g}" for v in stats)
+
+
+def round_metrics(rows: list[dict]) -> str:
+    """Aggregate actual round outcomes and cost for one arm."""
+    rounds = [a for row in rows for a in row.get("rounds", [])]
+    done = sum(a["result"] != "Unknown" for a in rounds)
+    exhausted = sum(a["result"] == "Unsat" for a in rounds)
+    work = sum(a["work"] for a in rounds)
+    gains = done - exhausted
+    rate = f"{gains / work:.3g}" if work else "—"
+    released = distribution([a["released"] for a in rounds])
+    setup = sum(a["setup_ns"] for a in rounds) / 1e6
+    return (
+        f"{len(rounds)}/{done}/{exhausted}/{len(rounds) - done} | {released} | "
+        f"{rate} | {setup:.3f}"
+    )
+
+
+def search_summary(rows: list[dict]) -> str:
+    """Compare within input, cap, repeat and seed. Never pool different caps."""
+    refs = {(r["name"], r["block"], r["config"]): r for r in rows}
+    groups = defaultdict(list)
+    for r in rows:
+        family = "coverage" if r["name"].endswith("480") else r["name"].split("-")[1]
+        cap = f"{r['cap_ms']} ms" if r["cap_ms"] else f"{r['work_limit']} work"
+        groups[family, cap, r["config"]].append(r)
+    lines = [
+        "# Neighborhood trials",
+        "",
+        "Times in ms. Triples give median/p95/max with > for missing events.",
+        "Gain starts at first incumbent. W/T/L ranks quality then proof.",
+        "Round counts give attempted/completed/exhausted/interrupted.",
+        "Released counts pool rounds. Setup sums all rounds in each row.",
+        "",
+        "|Family|Cap|Arm|N|Proved|Scores in order|Gaps|vs portfolio|vs CP-SAT|"
+        "First|Gain|Best|Proof|RSS KiB|Conflicts|Decisions|Work|Build LNS|"
+        "Rounds|Released|Gains/work|Setup|",
+        "|" + "---|" * 22,
+    ]
+    for (family, cap, config), trials in groups.items():
+        cells = [
+            family,
+            cap,
+            config,
+            len(trials),
+            sum(bool(r["proof_ms"]) for r in trials),
+        ]
+        cells.extend(", ".join(str(r[key]) for r in trials) for key in ("score", "gap"))
+        for reference in ("portfolio", "cpsat"):
+            pairs = [
+                compare(r, refs[k])
+                for r in trials
+                if (k := (r["name"], r["block"], reference)) in refs
+            ]
+            cells.append(
+                "/".join(str(pairs.count(i)) for i in (1, 0, -1)) if pairs else "—"
+            )
+        metrics = (
+            "first_reported_ms",
+            "gain_ms",
+            "best_ms",
+            "proof_ms",
+            "peak_kib",
+            "conflicts",
+            "decisions",
+            "work",
+        )
+        cells.extend(distribution([r[key] for r in trials]) for key in metrics)
+        cells.append(
+            distribution(
+                [r["lns_build_ns"] / 1e6 for r in trials if "lns_build_ns" in r]
+            )
+        )
+        cells.append(round_metrics(trials))
+        lines.append("|" + "|".join(map(str, cells)) + "|")
+    return "\n".join(lines) + "\n"
+
+
 def summary(rows: list[dict]) -> str:
     """Render paired results and individual observations as Markdown."""
+    if rows and "config" in rows[0]:
+        return search_summary(rows)
     groups = defaultdict(list)
     for i in range(0, len(rows), 2):
         a, b = sorted(rows[i : i + 2], key=lambda r: r["arm"], reverse=True)

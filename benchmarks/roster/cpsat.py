@@ -52,6 +52,7 @@ if goal is not None:
 start = now()
 status = solver.solve(model, callback if goal is not None else None)
 done = now()
+print("branches", solver.num_branches)
 for stamp, cost in events:
     print("event", stamp, cost)
 label = solver.status_name(status).lower()

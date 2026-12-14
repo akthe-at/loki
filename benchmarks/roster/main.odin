@@ -5,6 +5,7 @@ import "base:intrinsics"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
+import "core:strings"
 import "core:time"
 
 Event :: struct {
@@ -14,6 +15,7 @@ Recorder :: struct {
 	start:          time.Tick,
 	search:         ^loki.Search,
 	events:         [dynamic]Event,
+	rounds:         [dynamic]loki.Lns_Round,
 	first, stopped: bool,
 }
 
@@ -29,6 +31,32 @@ record :: proc(data: rawptr, costs: []int) {
 	if r.first {
 		intrinsics.atomic_store(&r.stopped, true)
 	}
+}
+
+record_round :: proc(data: rawptr, round: loki.Lns_Round) {
+	append(&(^Recorder)(data).rounds, round)
+}
+
+read_groups :: proc(path: string, n: int) -> [dynamic][]loki.Var {
+	data, err := os.read_entire_file(path, context.allocator)
+	assert(err == nil)
+	defer delete(data)
+	rest := string(data)
+	groups: [dynamic][]loki.Var
+	for line in strings.split_lines_iterator(&rest) {
+		if len(line) == 0 {continue}
+		words := strings.split(line, " ")
+		defer delete(words)
+		group := make([]loki.Var, len(words))
+		for word, i in words {
+			id, ok := strconv.parse_int(word)
+			assert(ok && 0 <= id && id < n)
+			group[i] = loki.Var(id)
+		}
+		append(&groups, group)
+	}
+	assert(len(groups) > 0)
+	return groups
 }
 
 // Private line protocol for runner.py. Keep I/O out of the search callback.
@@ -80,7 +108,38 @@ main :: proc() {
 	defer loki.model_destroy(&m)
 	defer delete(goal.lits)
 	defer delete(goal.weights)
-	if len(os.args) > 7 {
+	defer delete(r.rounds)
+	groups: [dynamic][]loki.Var
+	defer {
+		for group in groups {delete(group)}
+		delete(groups)
+	}
+	if len(os.args) == 10 {
+		s.on_lns_round = record_round
+		switch os.args[7] {
+		case "portfolio":
+		case "off":
+			s.no_lns = true
+		case "random":
+			s.lns_only = .Random_Variables
+		case "graph":
+			s.lns_only = .Constraint_Graph
+		case "constraints":
+			s.lns_only = .Random_Constraints
+		case "groups":
+			groups = read_groups(os.args[8], n)
+			s.lns_only = .Groups
+			s.lns_groups = groups[:]
+		case:
+			panic("unknown selector")
+		}
+		work, valid_work := strconv.parse_f64(os.args[9])
+		assert(valid_work && work >= 0)
+		if work > 0 {
+			s.max_deterministic_time = work
+			s.time_limit = 0
+		}
+	} else if len(os.args) > 7 {
 		assert(len(os.args[7]) == n)
 		for i in 0 ..< n {loki.add_hint(&m, loki.lit_from_dimacs(i + 1), os.args[7][i] == '1')}
 	}
@@ -107,6 +166,19 @@ main :: proc() {
 	}
 	done := time.tick_now()
 	defer delete(bits)
+	if len(os.args) == 10 {
+		fmt.println(
+			"stats",
+			s.decisions,
+			int(s.lns_build_time),
+			int(s.repair_report.wall),
+			s.repair_report.work,
+			s.first_incumbent_work,
+		)
+		for a in r.rounds {
+			fmt.println("round", a.kind, a.result, a.local, a.released, a.work, int(a.setup))
+		}
+	}
 	for e in r.events {
 		if lex {
 			fmt.println("event", e.ns, e.cost, e.fairness, e.preference, e.prefix)

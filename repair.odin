@@ -5,10 +5,10 @@ import "core:time"
 // Repair_Report describes the optional exact repair. Work and LP wall time
 // are included in the whole solve's totals.
 Repair_Report :: struct {
-	improved:                          bool,
-	tries, cores, released, conflicts: int,
-	work:                              f64,
-	lp_wall, wall:                     time.Duration,
+	improved:                                     bool,
+	tries, cores, released, conflicts, decisions: int,
+	work:                                         f64,
+	lp_wall, wall:                                time.Duration,
 }
 
 @(private)
@@ -142,6 +142,7 @@ repair_at_bound :: proc(
 	}
 	stats.work = deterministic_time(&s) + presolve.work + f64(setup_work) * SEARCH_WORK_SECONDS
 	stats.conflicts = s.conflicts
+	stats.decisions = s.decisions
 	stats.lp_wall = s.lp_time
 	return
 }

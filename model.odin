@@ -418,6 +418,9 @@ Search :: struct {
 	lp_root:                        LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
 	on_solution:                    proc(data: rawptr, costs: []int), // called with each better solution's costs
 	data:                           rawptr, // passed to on_solution
+	lns_only:                       Maybe(Neighbourhood), // nil rotates the three built-in selectors
+	lns_groups:                     [][]Var, // borrowed for .Groups, original Boolean IDs. Invalid and non-fixable IDs are ignored.
+	on_lns_round:                   proc(data: rawptr, round: Lns_Round),
 	no_lns:                         bool, // turns large neighbourhood search off (see lns.odin)
 	seed:                           u64, // for LNS's random choices; 0 picks a fixed one
 
@@ -434,6 +437,8 @@ Search :: struct {
 	solutions:                      int, // the solutions found, each better than the one before
 	conflicts:                      int, // over the whole call
 	deterministic_time:             f64, // over the whole call
+	decisions:                      int,
+	lns_build_time:                 time.Duration,
 	lns_tries:                      int, // LNS neighbourhoods searched
 	lns_improvements:               int, // LNS tries that found a better solution
 	lns_deterministic_time:         f64, // the part of deterministic_time LNS tries took
@@ -509,6 +514,7 @@ minimize_lex :: proc(
 	search.presolve_report, search.lp_time = {}, 0
 	search.first_incumbent_time, search.first_incumbent_work = 0, 0
 
+	search.decisions, search.lns_build_time = 0, 0
 	search.lns_tries, search.lns_improvements, search.lns_deterministic_time = 0, 0, 0
 
 	bounds := make([]Goal_Bound, len(goals))
@@ -564,6 +570,7 @@ minimize_lex :: proc(
 	defer {
 		search.lp_stats = s.lp_stats
 		search.conflicts = s.conflicts + search.repair_report.conflicts
+		search.decisions = s.decisions + search.repair_report.decisions
 		search.deterministic_time = search_work_used(&s, search)
 		search.lp_time = s.lp_time + search.repair_report.lp_wall
 	}
@@ -607,14 +614,22 @@ minimize_lex :: proc(
 	// take turns with it, getting LNS_SHARE of the deterministic time.
 	lns: Lns
 	use_lns := !search.no_lns && len(bounds) > 0
+	groups: [][]Var
+	if search.lns_only == Neighbourhood.Groups {
+		groups = search.lns_groups
+		use_lns &&= len(groups) > 0
+	}
 	if use_lns {
+		build := time.tick_now()
 		lns = lns_make(
 			m,
 			bounds,
 			len(m.formula.int_linears) - int_cons,
 			search.seed,
 			formula if search.presolve else nil,
+			groups,
 		)
+		search.lns_build_time = time.tick_since(build)
 	}
 	defer lns_destroy(&lns)
 
@@ -626,6 +641,7 @@ minimize_lex :: proc(
 		s.lp_objective = i32(gb.slack) // the LP bounds the goal being lowered
 		main_time, lns_time: f64
 		main_budget := MAIN_BUDGET
+		groups_exhausted := false
 		for {
 			cost := goal_cost(goals[k], snap)
 			if cost == gb.low {
@@ -633,20 +649,32 @@ minimize_lex :: proc(
 			}
 
 			n := len(fixed)
-			try_lns := use_lns && lns_time * (1 - LNS_SHARE) < main_time * LNS_SHARE
-			kind: Neighbourhood
+			try_lns :=
+				use_lns && !groups_exhausted && lns_time * (1 - LNS_SHARE) < main_time * LNS_SHARE
+			round: Lns_Round
 			budget := 0.0
-			if use_lns {
+			if use_lns && !groups_exhausted {
 				budget = main_budget
 			}
 			before := deterministic_time(&s) // an LNS try's setup counts as LNS time
 			if try_lns {
 				// The try starts from the best solution; the main search keeps
 				// its own phases, put back after the try.
+				setup_start := time.tick_now()
 				phases_save(&s, &saved)
 				solver_phases_from(&s, snap)
-				kind = lns_choose(&lns)
+				round.kind = lns_choose(&lns, search.lns_only)
 				lns_hold(&lns, &s, snap, &fixed)
+				round.setup = time.tick_since(setup_start)
+				if search.on_lns_round != nil {
+					for id in lns.queue {
+						x := int(id) - lns.num_bools
+						if (x < 0 && s.values[id] == .Undef) ||
+						   (x >= 0 && s.int_lb[x] < s.int_ub[x]) {
+							round.released += 1
+						}
+					}
+				}
 				setup := deterministic_time(&s) - before
 				budget = max(LNS_BUDGET - setup, LNS_BUDGET / 10)
 			}
@@ -710,6 +738,7 @@ minimize_lex :: proc(
 			r := search_round(&s, search, start, fixed[:], budget)
 			resize(&fixed, n)
 			if r == .Sat {
+				groups_exhausted = false
 				if try_lns {
 					search.lns_improvements += 1
 				}
@@ -731,7 +760,14 @@ minimize_lex :: proc(
 				lns_time += spent
 				search.lns_deterministic_time += spent
 				search.lns_tries += 1
-				lns_learn(&lns, kind, r != .Unknown)
+				// A first improvement does not establish that a larger
+				// group is affordable. Grow only after local exhaustion.
+				if round.kind != .Groups || r != .Sat {
+					lns_learn(&lns, round.kind, r != .Unknown)
+				}
+				round.result, round.work = r, spent
+				round.local = r == .Unsat && lns_blamed(&lns, &s)
+				if search.on_lns_round != nil {search.on_lns_round(search.data, round)}
 			} else {
 				main_time += spent
 				if r == .Unknown {
@@ -753,7 +789,11 @@ minimize_lex :: proc(
 				break goals_loop
 			}
 			if r != .Sat {
-				if try_lns && lns_blamed(&lns, &s) {
+				if round.local {
+					// Every smaller union would add holds to this refuted
+					// neighborhood. Resume unrestricted search until a new
+					// incumbent changes those holds or the next goal starts.
+					groups_exhausted = lns.all_groups
 					continue // this neighbourhood has nothing cheaper
 				}
 				break // nothing anywhere is cheaper

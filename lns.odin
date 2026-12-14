@@ -1,6 +1,7 @@
 package loki
 
 import "core:math"
+import "core:time"
 
 // Large neighbourhood search (LNS), CP-SAT's main tool for improving a
 // solution: keep the best solution, free a part of the model (a
@@ -17,11 +18,22 @@ import "core:math"
 // them finish.
 
 // Neighbourhood is a way to choose the variables an LNS try frees.
-@(private)
 Neighbourhood :: enum {
 	Random_Variables, // any variables
 	Constraint_Graph, // a variable, then the variables it shares constraints with, breadth first
 	Random_Constraints, // every variable of some random constraints
+	Groups, // whole sets supplied by the caller
+}
+
+// Lns_Round describes one search under temporary holds. Unsat with
+// local=true rules out an improvement only with those holds in force.
+Lns_Round :: struct {
+	kind:     Neighbourhood,
+	released: int, // distinct choices, excluding root-fixed variables
+	result:   Result,
+	local:    bool,
+	work:     f64,
+	setup:    time.Duration, // phases, selection and holds, excluding repair
 }
 
 // LNS_BUDGET is the deterministic time one LNS try may use. MAIN_BUDGET is
@@ -43,22 +55,26 @@ LNS_SHARE :: 0.8
 // = num_bools + Int_Var).
 @(private)
 Lns :: struct {
-	rng:       u64,
-	num_bools: int,
-	fixable:   []bool, // by id: may be held (not a goal's slack, not a rule label)
-	pool:      []i32, // the fixable ids, in the order the last lns_take left them
-	con_order: []i32, // the constraint numbers, likewise
-	var_start: []int, // by id, CSR: the constraints each variable is in
-	var_cons:  []i32,
-	con_start: []int, // by constraint, CSR: its variables
-	con_vars:  []i32,
-	size:      [Neighbourhood]f64, // the fraction of fixable variables each kind frees
-	changes:   [Neighbourhood]int, // how many times size has changed, for the step
-	next:      Neighbourhood, // the kind of the next try
-	free:      []bool, // by id: freed in the current try
-	queue:     [dynamic]i32,
-	held:      [dynamic]bool, // by solver variable: an assumption of the current try
-	held_lits: [dynamic]Literal,
+	rng:          u64,
+	groups:       [][]Var,
+	group_order:  []i32,
+	group_visits: int,
+	all_groups:   bool,
+	num_bools:    int,
+	fixable:      []bool, // by id: may be held (not a goal's slack, not a rule label)
+	pool:         []i32, // the fixable ids, in the order the last lns_take left them
+	con_order:    []i32, // the constraint numbers, likewise
+	var_start:    []int, // by id, CSR: the constraints each variable is in
+	var_cons:     []i32,
+	con_start:    []int, // by constraint, CSR: its variables
+	con_vars:     []i32,
+	size:         [Neighbourhood]f64, // the fraction of fixable variables each kind frees
+	changes:      [Neighbourhood]int, // how many times size has changed, for the step
+	next:         Neighbourhood, // the kind of the next try
+	free:         []bool, // by id: freed in the current try
+	queue:        [dynamic]i32,
+	held:         [dynamic]bool, // by solver variable: an assumption of the current try
+	held_lits:    [dynamic]Literal,
 }
 
 // lns_make builds the LNS state for m, whose last goal_cons integer
@@ -72,6 +88,7 @@ lns_make :: proc(
 	goal_cons: int,
 	seed: u64,
 	reduced: ^Formula = nil,
+	groups: [][]Var = nil,
 ) -> (
 	lns: Lns,
 ) {
@@ -126,6 +143,17 @@ lns_make :: proc(
 		}
 	}
 	lns.pool = pool[:]
+
+	if len(groups) > 0 {
+		// Presolve retains original IDs and emits units for fixed values.
+		// The group path never needs the constraint graph.
+		lns.groups = groups
+		lns.group_order = make([]i32, len(groups))
+		for &index, i in lns.group_order {
+			index = i32(i)
+		}
+		return lns
+	}
 
 	// The constraint graph: every clause, sum and integer sum but the goals'.
 	n_int_cons := len(f.int_linears) - goal_cons
@@ -194,6 +222,7 @@ lns_make :: proc(
 
 @(private)
 lns_destroy :: proc(lns: ^Lns) {
+	delete(lns.group_order)
 	delete(lns.fixable)
 	delete(lns.pool)
 	delete(lns.con_order)
@@ -239,9 +268,14 @@ lns_take :: proc(lns: ^Lns, items: []i32, taken: ^int) -> (i32, bool) {
 // picks, so it may go past that by up to one constraint's worth. Every loop
 // takes each variable or constraint at most once, so it always ends.
 @(private)
-lns_choose :: proc(lns: ^Lns) -> Neighbourhood {
+lns_choose :: proc(lns: ^Lns, only: Maybe(Neighbourhood) = nil) -> Neighbourhood {
 	kind := lns.next
-	lns.next = Neighbourhood((int(kind) + 1) % len(Neighbourhood))
+	if selected, ok := only.?; ok {
+		kind = selected
+	} else {
+		// Preserve the original three-way rotation.
+		lns.next = Neighbourhood((int(kind) + 1) % int(Neighbourhood.Groups))
+	}
 	for &x in lns.free {
 		x = false
 	}
@@ -272,6 +306,21 @@ lns_choose :: proc(lns: ^Lns) -> Neighbourhood {
 	}
 
 	switch kind {
+	case .Groups:
+		taken := 0
+		lns.group_visits = 0
+		for freed < want {
+			index, ok := lns_take(lns, lns.group_order, &taken)
+			if !ok {break}
+			group := lns.groups[index]
+			lns.group_visits += 1 + len(group)
+			for v in group {
+				if int(v) < lns.num_bools {
+					free_one(lns, i32(v), &freed)
+				}
+			}
+		}
+		lns.all_groups = taken == len(lns.groups)
 	case .Random_Variables:
 		for freed < want && next_free(lns, &pool_taken, &freed) {
 		}
@@ -340,7 +389,7 @@ lns_hold :: proc(lns: ^Lns, s: ^Solver, snap: Snapshot, assumptions: ^[dynamic]L
 		lns.held[lit_var(l)] = false
 	}
 	clear(&lns.held_lits)
-	s.search_work += len(lns.fixable)
+	s.search_work += len(lns.fixable) + lns.group_visits
 	hold :: proc(lns: ^Lns, l: Literal, assumptions: ^[dynamic]Literal) {
 		v := int(lit_var(l))
 		if v >= len(lns.held) {

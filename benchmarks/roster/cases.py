@@ -1,7 +1,10 @@
 """Versioned synthetic inputs. One slot per required worker, times in hours."""
 
+import hashlib
+import json
 from collections.abc import Iterator
 from itertools import combinations, pairwise, product
+from pathlib import Path
 from random import Random
 
 from checks import require
@@ -82,9 +85,16 @@ def check(case: dict, roster: dict[str, str | None], score: int) -> int:
     for person, cap in case.get("capacity", {}).items():
         require(len(worked[person]) <= cap, f"capacity {person}")
     _check_rest(worked, slots, case["rest"])
+    covered = _score(case, roster, covered)
     if covered != score:
         msg = f"claimed {score}, counted {covered}"
         raise ValueError(msg)
+    return covered
+
+
+def _score(case: dict, roster: dict, covered: int) -> int:
+    if "preferred" in case:
+        return sum(p in case["preferred"][s] for s, p in roster.items())
     return covered
 
 
@@ -139,10 +149,19 @@ def encode(case: dict) -> tuple[str, list[tuple[str, str]]]:
     for p, cap in case.get("capacity", {}).items():
         row([x[s, p] for s in slots], "-", -cap)
     header = f"* #variable= {len(ids)} #constraint= {len(rows)}"
-    goal = "min: " + " ".join(f"-1 x{i}" for i in x.values()) + " ;"
     if case["objectives"]:
-        rows.insert(0, goal)
+        rows.insert(0, _objective(case, x))
     return "\n".join([header, *rows, ""]), ids
+
+
+def _objective(case: dict, x: dict) -> str:
+    goal = "min: " + " ".join(f"-1 x{i}" for i in x.values()) + " ;"
+    if "preferred" in case:
+        terms = [
+            f"-1 x{x[s, p]}" for s, people in case["preferred"].items() for p in people
+        ]
+        goal = "min: " + " ".join(terms) + " ;"
+    return goal
 
 
 def self_test() -> None:
@@ -257,3 +276,20 @@ def _incompatible(slots: dict, rest: int) -> Iterator[tuple[str, str]]:
         left, right = slots[a], slots[b]
         if max(left["start"], right["start"]) < min(left["end"], right["end"]) + rest:
             yield a, b
+
+
+def digest(path: Path) -> str:
+    """Compute the SHA-256 identity of a saved file."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def save(path: Path, value: object) -> None:
+    """Write a human-readable JSON artifact."""
+    path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def make_input(root: Path, name: str, case: dict) -> None:
+    """Save source data and the matched model for both solvers."""
+    text, ids = encode(case)
+    save(root / f"{name}.json", {"case": case, "assignments": ids})
+    (root / f"{name}.opb").write_text(text)

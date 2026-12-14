@@ -1,7 +1,6 @@
 """Run serial matched trials or verify a saved run without a solver."""
 
 import argparse
-import hashlib
 import itertools
 import json
 import os
@@ -13,7 +12,9 @@ import time
 from pathlib import Path
 
 import cases
+import neighborhoods
 import opb
+from cases import digest, make_input, save
 from checks import require
 
 HERE = Path(__file__).parent
@@ -26,16 +27,6 @@ SIZES = {
     "repair": (5, 6, 2),
 }
 TINY = ("full", "absent", "vacancies", "alternate", "impossible")
-
-
-def digest(path: Path) -> str:
-    """Compute the SHA-256 identity of a saved file."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def save(path: Path, value: object) -> None:
-    """Write a human-readable JSON artifact."""
-    path.write_text(json.dumps(value, indent=2) + "\n")
 
 
 def _local_inputs(root: Path) -> list[str]:
@@ -132,6 +123,8 @@ def coverage_plan(root: Path) -> list[dict]:
 
 def plan(root: Path, suite: str) -> list[dict]:
     """Freeze trial order and input hashes before timing."""
+    if suite.startswith("lns-"):
+        return neighborhoods.plan(root, suite)
     if suite == "coverage":
         return coverage_plan(root)
     jobs = []
@@ -159,13 +152,6 @@ def plan(root: Path, suite: str) -> list[dict]:
     return jobs
 
 
-def make_input(root: Path, name: str, case: dict) -> None:
-    """Save source data and the matched model for both solvers."""
-    text, ids = cases.encode(case)
-    save(root / f"{name}.json", {"case": case, "assignments": ids})
-    (root / f"{name}.opb").write_text(text)
-
-
 def run(root: Path, job: dict, n: int) -> dict:
     """Measure a single adapter process and retain its raw output."""
     cmd = (
@@ -176,11 +162,28 @@ def run(root: Path, job: dict, n: int) -> dict:
     cmd.extend(
         map(
             str,
-            [root / (job["name"] + ".opb"), job["cap_ms"], job["seed"], job["mode"], n],
+            [
+                root / (job["name"] + ".opb"),
+                job["cap_ms"] or 1,
+                job["seed"],
+                job["mode"],
+                n,
+            ],
         )
     )
     if "variant" in job:
         cmd.append("default" if job["variant"] == "fixed" else job["variant"])
+    if "config" in job and job["arm"] == "loki":
+        group = job["group"]
+        path = root / (job["name"] + "." + group)
+        cmd.extend(
+            [
+                job["profile"],
+                "groups" if group else job["config"],
+                str(path),
+                str(job["work_limit"]),
+            ]
+        )
     if "hint" in job:
         selected = set(
             json.loads((root / (job["hint"] + ".json")).read_text())["true_ids"]
@@ -199,6 +202,32 @@ def run(root: Path, job: dict, n: int) -> dict:
     return {"process_ms": elapsed / 1e6, "peak_kib": usage.ru_maxrss}
 
 
+def _telemetry(extra: dict, tag: str, data: list[str]) -> None:
+    if tag == "stats":
+        decisions, build_ns, repair_ns, repair_work, first_work = data
+        extra.update(
+            decisions=int(decisions),
+            lns_build_ns=int(build_ns),
+            repair_ns=int(repair_ns),
+            repair_work=float(repair_work),
+            first_work=float(first_work),
+        )
+    elif tag == "branches":
+        extra["decisions"] = int(data[0])
+    elif tag == "round":
+        kind, outcome, local, released, work, setup = data
+        extra.setdefault("rounds", []).append(
+            {
+                "kind": kind,
+                "result": outcome,
+                "local": local == "true",
+                "released": int(released),
+                "work": float(work),
+                "setup_ns": int(setup),
+            }
+        )
+
+
 def decode(raw: str) -> tuple[dict, list[dict], list[int] | None, int, int]:
     """Parse statistics, incumbent events, witness and objective bounds."""
     events, bits, result = [], None, None
@@ -211,6 +240,8 @@ def decode(raw: str) -> tuple[dict, list[dict], list[int] | None, int, int]:
             if vector:
                 fairness, avoid, prefix = vector
                 events[-1].update(vector=[cost, fairness, avoid], prefix=prefix)
+        elif tag in ("stats", "branches", "round"):
+            _telemetry(extra, tag, data)
         elif tag == "prefix":
             extra["proven_goals"] = int(data[0])
         elif tag == "lp":
@@ -364,6 +395,42 @@ def _check_480(
         require((status == "feasible") == (expected == 480), name)
 
 
+def _check_search(
+    job: dict, stats: dict, events: list, score: int | None, upper: int | None
+) -> None:
+    name, status = job["name"], stats["status"]
+    proven = status in ("optimal", "infeasible")
+    if name.endswith("480"):
+        _check_480(name, status, score, upper, proven=proven, opt=True)
+    stats["first_score"] = -events[0]["cost"] if events else None
+    stats["best_ms"] = events[-1]["ms"] if events else None
+    stats["gain_ms"] = events[1]["ms"] - events[0]["ms"] if len(events) > 1 else None
+    if job["arm"] == "loki":
+        rounds = stats.get("rounds", [])
+        require(
+            len(rounds) == stats["lns_tries"]
+            and sum(a["result"] == "Sat" for a in rounds) == stats["lns_gains"],
+            "round totals",
+        )
+        _check_rounds(job, rounds)
+
+
+def _check_rounds(job: dict, rounds: list[dict]) -> None:
+    allowed = {
+        "random": {"Random_Variables"},
+        "constraints": {"Random_Constraints"},
+        "graph": {"Constraint_Graph"},
+        "off": set(),
+        "portfolio": {"Random_Variables", "Random_Constraints", "Constraint_Graph"},
+    }
+    kinds = {"Groups"} if job["group"] else allowed[job["config"]]
+    for row in rounds:
+        require(row["kind"] in kinds, "unexpected selector")
+        require(row["result"] in ("Sat", "Unsat", "Unknown"), "unknown outcome")
+        require(not row["local"] or row["result"] == "Unsat", "invalid local core")
+        require(min(row["released"], row["work"], row["setup_ns"]) >= 0, "round cost")
+
+
 def reconcile(
     root: Path, job: dict, problem: opb.Problem, *, replay: bool
 ) -> tuple[dict, list[dict]]:
@@ -404,7 +471,10 @@ def reconcile(
             score,
             status,
             proven=proven,
-            variant=job.get("variant"),
+            variant=job.get(
+                "variant",
+                "default" if "config" in job and not name.endswith("480") else None,
+            ),
         )
     elif proven:
         _check_local(name, score, status)
@@ -415,6 +485,8 @@ def reconcile(
             _check_vector(name, job["variant"], stats, events, witness, first=first)
         else:
             _check_480(name, status, score, upper, proven=proven, opt=opt)
+    if "config" in job:
+        _check_search(job, stats, events, score, upper)
     if witness is not None:
         path = root / f"{uid}.json"
         if replay:
@@ -447,6 +519,11 @@ def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict
         try:
             path = root / (job["name"] + ".opb")
             require(digest(path) == job["sha256"], "input hash mismatch")
+            if job.get("group"):
+                require(
+                    digest(path.with_suffix("." + job["group"])) == job["group_hash"],
+                    "group hash mismatch",
+                )
             problem = opb.read(path)
             timing = {} if replay else run(root, job, problem[0])
             stats, log = reconcile(root, job, problem, replay=replay)
@@ -488,7 +565,20 @@ def main() -> None:
     """Generate a run or verify an existing directory."""
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "suite", choices=["tiny", "baseline", "synthetic", "coverage", "replay"]
+        "suite",
+        choices=[
+            "tiny",
+            "baseline",
+            "synthetic",
+            "coverage",
+            "replay",
+            "lns-tune",
+            "lns-matched",
+            "lns-coverage",
+            "lns-no-repair",
+            "lns-root",
+            "lns-holdout",
+        ],
     )
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
@@ -529,9 +619,9 @@ def main() -> None:
             "flags": "-o:speed",
             "workers": 1,
             "variant": "matched OPB, see jobs for Loki options and shared objectives"
-            if args.suite == "coverage"
+            if args.suite == "coverage" or args.suite.startswith("lns-")
             else "matched OPB, default search",
-            "policy": "maximize coverage, no invalid results or score losses allowed, "
+            "policy": "maximize matches or coverage, require valid results, "
             "defaults unchanged",
             "jobs": jobs,
         },
