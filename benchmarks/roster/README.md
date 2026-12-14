@@ -1,0 +1,57 @@
+# Roster benchmark
+
+Run from the repository root on Linux with the project Odin and Zig toolchain, Python 3.13 and uv. The wrapper uses OR-Tools 9.15.6755 through uv. Set BENCH_PYTHON to an existing interpreter with that package to skip uv. Use a fresh output directory each time.
+
+```sh
+scripts/roster-bench.sh tiny
+# Once per machine, if you do not already have a reference
+scripts/roster-bench.sh baseline bench/roster/reference
+cp -n bench/roster/reference/trials.jsonl bench/roster/baseline.jsonl
+
+# After a solver change
+scripts/roster-bench.sh baseline build/candidate
+scripts/roster-bench.sh replay build/candidate
+python3 benchmarks/roster/compare.py bench/roster/baseline.jsonl build/candidate/trials.jsonl
+```
+
+Open build/candidate/report.md for the paired results. The last command compares Loki with your saved synthetic results. A time ratio below 1 means the new run finished sooner. Check individual score losses first. Compare timings on the same machine with similar load. For a default change rerun the old build as a control, alternate order, and declare limits for coverage, churn and timing before looking at fresh holdout data. The published seeds are now regression fixtures.
+
+## What runs
+
+- Tiny enumerates five two-person cases, tests seven corruptions and an alternate optimum, then checks both adapters. Full cover requires A on day and B on night. Losing B makes full cover impossible and leaves one slot achievable with vacancies.
+- Baseline adds slack, tight, scarce-night and one-absence repair cases. Each slot needs one worker. A twelve-hour rest follows a twelve-hour shift. The single objective maximizes occupied slots. Repair measures changes from a feasible pre-absence roster. It gives neither solver hints or a churn penalty.
+- Generator v2 uses data seeds 17 and 83 for tuning and holdout. Their OPB hashes must be disjoint. The first pilot reused a repair input and is excluded. One worker per solver, serial alternating order, default search, seed 1 at 1, 10 and 60 seconds, seed 2 at one second and a fixed-seed tuning repeat. Loki consumes its search seed only during LNS. Zero tries means no seed experiment there.
+- Optional local Continuum files add one second each for two target-480 feasibility cases and two maximizations. Keep their OPBs and witnesses private. Only the encoded inequalities and objective can be checked for these files. The expected optima are 479 and 480. Missing files skip these pairs.
+- Both adapters read identical linear OPB. The Odin adapter calls Loki. Python runs CP-SAT externally and validates each true-ID list against OPB. The synthetic checker separately reads original eligibility, availability, locks, staffing and times, sorts each person's work and recomputes coverage. This benchmark uses a single priority. Add active goal and proven prefix before comparing lexicographic objectives.
+
+## Reading the evidence
+
+manifest.json freezes the plan, options, hashes, host and versions. Each trial ID links trials.jsonl, events.json, raw adapter output (.txt) and any witness (.json). Slot IDs encode day index, site and role. OPB variables index the assignment list starting at one. Negative costs represent positive coverage. Negate the final minimization bound to obtain the upper bound. Missing scores stay null. A feasible timeout retains its witness. A proof timestamp is the solver return time.
+
+Build includes OPB parsing and model construction. Solve starts at the solver call. Export covers event and witness serialization through the last timing sample. Process latency includes interpreter startup, imports and teardown. Linux wait4 peak RSS includes runtime and launch overhead. Generation and independent validation are offline. Deterministic work units are solver-specific. Compare Loki work only within matching accounting.
+
+Loki's first reported time comes from Search.first_incumbent_time. CP-SAT uses callback entry. Ordinary improvements expose costs only. Separate stop-at-first trials timestamp callback entry and subsequently validate the returned assignment. Only those runs have first_checked_ms. Never project the final bound back onto an earlier event. Replay recomputes verdicts, scores, event histories and search summaries from saved inputs and raw outputs. Process elapsed time and RSS are external observations.
+
+Wins rank witness coverage then completion, with coverage alone for first runs. Summary times use every trial in the named group, including repeats. Unfinished trials count beyond the cap for nearest-rank p95. Read the individual rows for small samples. The comparison command excludes local cases and checks ordered input hashes, limits, modes and seeds.
+
+## Lesson 20 baseline
+
+Linux x86-64 i5-1135G7, Odin dev-2026-12 709b1cf speed build, Loki e40bfae with benchmark working diff, Python 3.13.18, OR-Tools 9.15.6755. This summary covers 98 synthetic trials. Raw runs and the machine-specific reference stay in ignored directories. The comparison script excludes local Continuum trials from both inputs.
+
+| Population | Pairs | Loki wins / ties / losses | Loki median / p95 ms | CP-SAT median / p95 ms |
+|---|---:|---:|---:|---:|
+| Tiny | 5 | 0 / 5 / 0 | 0.145 / 0.275 | 2.131 / 3.224 |
+| Tune first | 4 | 0 / 3 / 1 | 1.209 / 1.770 | 5.231 / 8.959 |
+| Holdout first | 4 | 1 / 2 / 1 | 0.820 / 1.471 | 5.293 / 12.222 |
+| Tune 1 s | 12 | 0 / 12 / 0 | 0.949 / 4.708 | 7.348 / 12.193 |
+| Holdout 1 s | 8 | 0 / 8 / 0 | 1.165 / 2.867 | 5.847 / 12.268 |
+| Tune 10 s | 4 | 0 / 4 / 0 | 0.975 / 3.607 | 6.326 / 13.898 |
+| Holdout 10 s | 4 | 0 / 4 / 0 | 1.259 / 3.531 | 6.181 / 9.190 |
+| Tune 60 s | 4 | 0 / 4 / 0 | 0.833 / 3.998 | 6.507 / 8.077 |
+| Holdout 60 s | 4 | 0 / 4 / 0 | 1.057 / 3.018 | 8.737 / 12.576 |
+
+All synthetic runs finished their assigned task. Across the 36 non-tiny optimization pairs, median build / solve / export was 0.156 / 1.109 / 0.071 ms for Loki and 3.431 / 6.357 / 0.140 ms for CP-SAT. Median process times were 2.69 and 675.18 ms. Python startup dominates the latter. Median process peaks were 20,064 and 98,738 KiB. The tight tuning repeat took 3.93 and 4.71 ms for Loki, 8.91 and 10.96 ms for CP-SAT. Small differences warrant repetition.
+
+**The first measured bottleneck is improving coverage on larger inputs.** In the separate one-second local probes, Loki built s0 in 4.13 ms, reported a first incumbent at 106 ms and ended at 429/480. On s1 those figures were 2.93 ms, 125 ms and 410/480. Both upper bounds remained 480. CP-SAT returned unknown on both. All four target trials were unknown. All eight local trials hit their limits. The results leave the expected optima unconfirmed. The small synthetic cases finish too quickly to predict month-scale performance.
+
+No solver default changed. The next experiment should measure where search spends the remaining time, including cardinality propagation and explanation costs. Native formulations, tuned configurations, portfolios, longer local limits and a peer-review control remain unmeasured. No operational deadline or acceptable churn has been established.
