@@ -216,6 +216,12 @@ Solver :: struct {
 	reductions:             int,
 	max_literals:           int,
 	tot_literals:           int,
+	// LOKI_PROFILE counts dequeued assignments and 1UIP resolution inputs.
+	profile_propagated:     int,
+	profile_reasons:        int,
+	profile_reason_lits:    int,
+	profile_max_reason:     int,
+	profile_linear_time:    time.Duration,
 	prop_time:              time.Duration,
 	pick_time:              time.Duration,
 	analyze_time:           time.Duration,
@@ -537,6 +543,7 @@ propagate :: proc(s: ^Solver) -> Cref {
 		}
 		p := s.trail[s.qhead]
 		s.qhead += 1
+		when LOKI_PROFILE {s.profile_propagated += 1}
 		false_lit := lit_not(p)
 		s.search_work += 1 + len(s.watches[false_lit])
 
@@ -983,6 +990,13 @@ analyze :: proc(s: ^Solver, confl: Cref) -> (clause: []Literal, backjump_level: 
 	// first the conflict clause, then the reason clauses.
 	for {
 		c := reason_lits(s, lit_var(p)) if p_set else conflict_lits(s, confl)
+		when LOKI_PROFILE {
+			if p_set {
+				s.profile_reasons += 1
+				s.profile_reason_lits += len(c)
+				s.profile_max_reason = max(s.profile_max_reason, len(c))
+			}
+		}
 		s.search_work += len(c)
 		// skip c[0] once resolving reasons: it is p itself, the literal this
 		// clause propagated. the conflict clause asserts nothing, so the
@@ -1499,6 +1513,8 @@ NO_LITERAL :: Literal(max(u32))
 // so the clause follows from the constraint.
 @(private)
 linear_explain :: proc(s: ^Solver, con: u32, head: Literal, before: int) -> []Literal {
+	when LOKI_PROFILE {start := time.tick_now()}
+	defer when LOKI_PROFILE {s.profile_linear_time += time.tick_since(start)}
 	buf := &s.explain_buffer
 	clear(buf)
 
