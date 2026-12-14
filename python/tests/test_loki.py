@@ -478,7 +478,7 @@ class TestLimits(unittest.TestCase):
         with Model() as m:
             x, y = m.new_int(0, 5), m.new_int(0, 5)
             m.add_int_linear([x, y], ">=", 4)
-            for profile in ("default", "coverage"):
+            for profile in ("default", "coverage", "full_root"):
                 r = m.minimize(int_vars=[x, y], coefs=[3, 2], profile=profile, seed=5)
                 self.assertEqual(r, Result.SAT)
                 self.assertEqual(m.objective_value(), 8)
@@ -488,6 +488,61 @@ class TestLimits(unittest.TestCase):
             with self.assertRaises(LokiError) as e:
                 m.optimal()
             self.assertEqual(e.exception.code, ERR_NO_SOLUTION)
+
+    def test_initial_search(self) -> None:
+        """The first assignment distinguishes guidance from eventual proof."""
+        for mode in ("default", "coefficients", "relaxation", "selective"):
+            with self.subTest(mode=mode), Model() as m:
+                a, b = m.new_bool(), m.new_bool()
+                m.add_exactly_one([a, b])
+                result = m.maximize([b], [7], initial_search=mode)
+                self.assertEqual(result, Result.SAT)
+                self.assertEqual(m.objective_value(), 7)
+                stats = m.search_stats()
+                self.assertIsInstance(stats, loki.SearchStats)
+                self.assertEqual(stats.first_objective, 0 if mode == "default" else 7)
+                self.assertEqual(stats.solutions, m.solution_count())
+                self.assertEqual(stats.first_solution_time, m.first_solution_time())
+                self.assertGreater(stats.first_solution_work, 0)
+                self.assertLessEqual(
+                    stats.first_solution_work, stats.deterministic_time
+                )
+                self.assertEqual(stats.proven_goals, 1)
+                self.assertEqual(
+                    stats.lp_phase_choices > 0, mode in ("relaxation", "selective")
+                )
+                with self.assertRaises(ValueError):
+                    m.minimize([a], initial_search="other")
+                self.assertEqual(m.search_stats(), stats)
+
+    def test_ranked_and_stopped_stats(self) -> None:
+        """A stopped optimization replaces the previous report."""
+        with Model() as m, Stop() as stop:
+            with self.assertRaises(LokiError):
+                m.search_stats()
+            a, b = m.new_bool(), m.new_bool()
+            m.add_exactly_one([a, b])
+            result = m.minimize_lex(
+                [Goal([b], [-7]), Goal([a])],
+                profile="full_root",
+                initial_search="relaxation",
+            )
+            self.assertEqual(result, Result.SAT)
+            stats = m.search_stats()
+            self.assertEqual(stats.proven_goals, 2)
+            self.assertEqual(m.goal_value(0), -7)
+            stop.request()
+            result = m.minimize([b], initial_search="selective", stop=stop)
+            self.assertEqual(result, Result.UNKNOWN)
+            stopped = m.search_stats()
+            self.assertEqual(stopped.solutions, 0)
+            self.assertEqual(stopped.first_solution_time, 0)
+            self.assertEqual(stopped.first_solution_work, 0)
+            self.assertEqual(stopped.proven_goals, 0)
+            self.assertEqual(stats.proven_goals, 2)
+            m.solve()
+            with self.assertRaises(LokiError):
+                m.search_stats()
 
     def test_first_solution_time_and_count(self) -> None:
         """An optimization reports how soon it found a solution, and how many."""

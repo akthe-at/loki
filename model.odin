@@ -438,6 +438,7 @@ Search :: struct {
 	lp_time:                        time.Duration,
 	first_incumbent_time:           time.Duration,
 	first_incumbent_work:           f64,
+	first_objective:                int, // first solution on goals[0], in the caller’s direction
 	optimal:                        bool, // the costs are proven best
 	bound:                          int, // no solution beats this on goals[0]: none costs less (model_maximize: is worth more)
 	solutions:                      int, // the solutions found, each better than the one before
@@ -519,7 +520,7 @@ minimize_lex :: proc(
 	search.optimal, search.bound, search.solutions = false, 0, 0
 	search.conflicts, search.deterministic_time = 0, 0
 	search.presolve_report, search.lp_time = {}, 0
-	search.first_incumbent_time, search.first_incumbent_work = 0, 0
+	search.first_incumbent_time, search.first_incumbent_work, search.first_objective = 0, 0, 0
 
 	search.decisions, search.lns_build_time = 0, 0
 	search.lns_tries, search.lns_improvements, search.lns_deterministic_time = 0, 0, 0
@@ -657,6 +658,9 @@ minimize_lex :: proc(
 		groups_exhausted := false
 		for {
 			cost := goal_cost(goals[k], snap)
+			if k == 0 && search.solutions == 1 {
+				search.first_objective = sign * cost
+			}
 			if cost == gb.low {
 				break // nothing can be lower.
 			}

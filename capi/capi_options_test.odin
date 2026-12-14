@@ -100,7 +100,9 @@ capi_options_are_checked :: proc(t: ^testing.T) {
 		opt({max_work = -0.5}),
 		opt({max_work = math.nan_f64()}),
 		opt({max_conflicts = -1}),
-		opt({profile = 2}),
+		opt({initial_search = -1}),
+		opt({initial_search = 4}),
+		opt({profile = 3}),
 		opt({profile = -1}),
 	}
 	for &o in bad {
@@ -118,11 +120,7 @@ capi_options_are_checked :: proc(t: ^testing.T) {
 			o,
 		)
 	}
-	testing.expect_value(
-		t,
-		string(loki_last_error(h)),
-		"loki_maximize_opts: profile -1 is not LOKI_PROFILE_DEFAULT or LOKI_PROFILE_COVERAGE",
-	)
+	testing.expect_value(t, string(loki_last_error(h)), "loki_maximize_opts: unknown profile -1")
 	// A refused call changes nothing: the solution of the last good one stays.
 	testing.expectf(t, loki_value(h, a) >= 0, "the solution is gone: %s", loki_last_error(h))
 	testing.expect_value(t, loki_solve_opts(nil, &zero), ERR_NULL)
@@ -148,7 +146,7 @@ capi_optimal_and_bound :: proc(t: ^testing.T) {
 	testing.expect_value(t, loki_add_int_linear(h, raw_data(vars), nil, 2, GE, 4), OK)
 
 	// Each profile finds and proves the same optimum.
-	for profile in ([]i32{PROFILE_DEFAULT, PROFILE_COVERAGE}) {
+	for profile in ([]i32{PROFILE_DEFAULT, PROFILE_COVERAGE, PROFILE_FULL_ROOT}) {
 		o := opt({profile = profile, seed = 7})
 		testing.expect_value(
 			t,

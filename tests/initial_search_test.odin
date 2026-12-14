@@ -48,6 +48,7 @@ initial_alternatives :: proc(t: ^testing.T) {
 		testing.expect_value(t, result, loki.Result.Sat)
 		testing.expect(t, s.optimal && best == 1 && s.bound == 1 && loki.lit_is_true(b, bits))
 		testing.expect(t, trace.saved && trace.decisions > 0)
+		testing.expect_value(t, s.first_objective, trace.initial)
 		switch mode {
 		case .Default, .Polarity:
 			testing.expect(t, trace.first == a && trace.initial == 0)
@@ -91,6 +92,7 @@ initial_signed_terms :: proc(t: ^testing.T) {
 		testing.expect(t, res == .Sat && cost == -9 && s.optimal)
 		testing.expect(t, trace.first == (b if hinted else loki.lit_not(b)))
 		testing.expect_value(t, trace.initial, 13 if hinted else -9)
+		testing.expect_value(t, s.first_objective, trace.initial)
 		testing.expect(
 			t,
 			s.first_incumbent_work > 0 && s.first_incumbent_work <= s.deterministic_time,

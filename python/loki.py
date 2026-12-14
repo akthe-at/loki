@@ -11,7 +11,7 @@ loki for Python: a ctypes binding to libloki.so, loki's C API.
             print(m.value(a), m.value(b))  # False True
 
 Every solve takes limits as keyword arguments (time_limit=2.5, max_work=10,
-max_conflicts=..., and for optimizations seed= and profile="coverage"), and
+max_conflicts=..., and for optimizations seed=, profile=, initial_search=), and
 stop=Stop() to end it from another thread: ctypes lets go of the GIL while
 loki runs. A limit ends an optimization with the best solution so far.
 
@@ -31,7 +31,7 @@ import os
 from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
 
-__all__ = ["Goal", "IntVar", "LokiError", "Model", "Result", "Stop"]
+__all__ = ["Goal", "IntVar", "LokiError", "Model", "Result", "SearchStats", "Stop"]
 
 
 class Result(enum.IntEnum):
@@ -73,11 +73,38 @@ class Goal:
     coefs: Iterable[int] | None = None
 
 
+@dataclass(frozen=True)
+class SearchStats:
+    """
+    One optimization. Times are in wall or deterministic seconds.
+
+    First-solution fields are zero when solutions is zero. first_objective
+    is goal 0 in the first solution, in the caller's direction. proven_goals
+    counts consecutive proven goals starting at goal 0. Propagations,
+    restarts and LP choices count the main solver only.
+    """
+
+    first_solution_time: float
+    first_solution_work: float
+    deterministic_time: float
+    first_objective: int
+    solutions: int
+    proven_goals: int
+    conflicts: int
+    decisions: int
+    propagations: int
+    restarts: int
+    lp_phase_choices: int
+    lns_tries: int
+    lns_improvements: int
+
+
 # The comparisons, as the C API numbers them.
 _OPS = {"<=": 1, ">=": 2, "==": 3}
 
 # The optimization profiles, as the C API numbers them.
-_PROFILES = {"default": 0, "coverage": 1}
+_PROFILES = {"default": 0, "coverage": 1, "full_root": 2}
+_INITIAL_SEARCH = {"default": 0, "coefficients": 1, "relaxation": 2, "selective": 3}
 
 _I32 = ctypes.c_int32
 _I64 = ctypes.c_int64
@@ -98,6 +125,27 @@ class _Options(ctypes.Structure):
         ("max_conflicts", _I64),
         ("seed", ctypes.c_uint64),
         ("stop", _STOP),
+        ("initial_search", _I32),
+    ]
+
+
+class _SearchStats(ctypes.Structure):
+    """loki_search_stats, field for field."""
+
+    _fields_ = [
+        ("first_solution_time", ctypes.c_double),
+        ("first_solution_work", ctypes.c_double),
+        ("deterministic_time", ctypes.c_double),
+        ("first_objective", _I64),
+        ("solutions", _I64),
+        ("proven_goals", _I64),
+        ("conflicts", _I64),
+        ("decisions", _I64),
+        ("propagations", _I64),
+        ("restarts", _I64),
+        ("lp_phase_choices", _I64),
+        ("lns_tries", _I64),
+        ("lns_improvements", _I64),
     ]
 
 
@@ -170,6 +218,7 @@ _SIGNATURES = {
     "loki_optimal": ([_HANDLE], _I32),
     "loki_objective_bound": ([_HANDLE, _I64P], _I32),
     "loki_first_solution_time": ([_HANDLE, ctypes.POINTER(ctypes.c_double)], _I32),
+    "loki_get_search_stats": ([_HANDLE, ctypes.POINTER(_SearchStats), _I32], _I32),
     "loki_solution_count": ([_HANDLE, _I64P], _I32),
 }
 
@@ -301,12 +350,21 @@ def _options(
     seed: int,
     profile: str,
     stop: Stop | None,
+    initial_search: str = "default",
 ) -> _Options:
     """Turn the keyword limits into loki_options; loki checks the numbers."""
     try:
         p = _PROFILES[profile]
     except KeyError:
-        msg = f"profile must be 'default' or 'coverage', not {profile!r}"
+        msg = f"unknown profile {profile!r}, expected one of {tuple(_PROFILES)}"
+        raise ValueError(msg) from None
+    try:
+        initial = _INITIAL_SEARCH[initial_search]
+    except KeyError:
+        msg = (
+            f"unknown initial_search {initial_search!r}, "
+            f"expected one of {tuple(_INITIAL_SEARCH)}"
+        )
         raise ValueError(msg) from None
     if not 0 <= seed < 2**64:
         msg = f"seed {seed} doesn't fit in a uint64"
@@ -321,6 +379,7 @@ def _options(
     return _Options(
         size=ctypes.sizeof(_Options),
         profile=p,
+        initial_search=initial,
         time_limit=float(time_limit),
         max_work=float(max_work),
         max_conflicts=_i64(max_conflicts, "max_conflicts"),
@@ -628,6 +687,7 @@ class Model:
         max_conflicts: int = 0,
         seed: int = 0,
         profile: str = "default",
+        initial_search: str = "default",
         stop: Stop | None = None,
     ) -> Result:
         """
@@ -637,10 +697,17 @@ class Model:
         times int_vars (None: 1 each). After SAT, objective_value reads it,
         optimal says whether it's proven and objective_bound how low it
         could go. A limit or stop ends it with SAT and the best solution so
-        far, or UNKNOWN if none was found. profile is "default" or
-        "coverage".
+        far, or UNKNOWN if none was found.
+
+        profile is "default", "coverage" or "full_root" (presolve and a full
+        root LP). initial_search is "default", "coefficients" (objective
+        phases and Boolean priority), "relaxation" (initial LP phases) or
+        "selective" (conditional LP phases). Coverage keeps its persistent
+        LP guidance.
         """
-        o = _options(time_limit, max_work, max_conflicts, seed, profile, stop)
+        o = _options(
+            time_limit, max_work, max_conflicts, seed, profile, stop, initial_search
+        )
         goal = Goal(lits, weights, int_vars, coefs)
         return self._optimize(_lib.loki_minimize_opts, goal, o)
 
@@ -656,10 +723,13 @@ class Model:
         max_conflicts: int = 0,
         seed: int = 0,
         profile: str = "default",
+        initial_search: str = "default",
         stop: Stop | None = None,
     ) -> Result:
         """Solve for the largest objective. See minimize."""
-        o = _options(time_limit, max_work, max_conflicts, seed, profile, stop)
+        o = _options(
+            time_limit, max_work, max_conflicts, seed, profile, stop, initial_search
+        )
         goal = Goal(lits, weights, int_vars, coefs)
         return self._optimize(_lib.loki_maximize_opts, goal, o)
 
@@ -672,6 +742,7 @@ class Model:
         max_conflicts: int = 0,
         seed: int = 0,
         profile: str = "default",
+        initial_search: str = "default",
         stop: Stop | None = None,
     ) -> Result:
         """
@@ -681,7 +752,9 @@ class Model:
         each goal's value. Limits as for minimize.
         """
         h = self._handle()
-        o = _options(time_limit, max_work, max_conflicts, seed, profile, stop)
+        o = _options(
+            time_limit, max_work, max_conflicts, seed, profile, stop, initial_search
+        )
         goals = list(goals)
         arrays = []  # the C arrays, kept alive until the call returns
         c_goals = (_Goal * len(goals))()
@@ -741,6 +814,33 @@ class Model:
         out = _I64()
         self._check(_lib.loki_objective_bound(h, ctypes.byref(out)))
         return out.value
+
+    def search_stats(self) -> SearchStats:
+        """
+        Return a snapshot after optimization, including UNSAT and UNKNOWN.
+
+        A plain solve or a model change that drops results clears the report.
+        """
+        h = self._handle()
+        out = _SearchStats()
+        self._check(
+            _lib.loki_get_search_stats(h, ctypes.byref(out), ctypes.sizeof(out))
+        )
+        return SearchStats(
+            first_solution_time=out.first_solution_time,
+            first_solution_work=out.first_solution_work,
+            deterministic_time=out.deterministic_time,
+            first_objective=out.first_objective,
+            solutions=out.solutions,
+            proven_goals=out.proven_goals,
+            conflicts=out.conflicts,
+            decisions=out.decisions,
+            propagations=out.propagations,
+            restarts=out.restarts,
+            lp_phase_choices=out.lp_phase_choices,
+            lns_tries=out.lns_tries,
+            lns_improvements=out.lns_improvements,
+        )
 
     def first_solution_time(self) -> float:
         """

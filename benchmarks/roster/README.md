@@ -6,6 +6,7 @@ Run from the repository root on Linux with the project Odin and Zig toolchain, P
 
 ```sh
 scripts/roster-bench.sh tiny
+scripts/roster-bench.sh champ-base build/champ-base
 # Once per machine, if you do not already have a reference
 scripts/roster-bench.sh baseline bench/roster/reference
 cp -n bench/roster/reference/trials.jsonl bench/roster/baseline.jsonl
