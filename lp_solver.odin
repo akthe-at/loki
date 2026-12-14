@@ -398,6 +398,13 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 	}
 
 	s.lp_calls += 1
+	root := decision_level(s) == 0
+	before_prunes := s.lp_prunes
+	defer if root {
+		s.lp_stats.root_calls += 1
+		s.lp_stats.root_rows, s.lp_stats.root_waiting = len(s.lp_rows), len(s.lp_waiting)
+		s.lp_stats.root_prunes += s.lp_prunes - before_prunes
+	}
 	lp.work += LP_SPARSE_WORK * (n + len(s.lp_rows)) // setting the bounds above
 	// Solve; then, at an optimum, add the waiting rows it breaks and go on
 	// from the same basis while the pivot and search budgets allow it. Once

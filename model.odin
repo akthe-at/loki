@@ -390,6 +390,12 @@ assume_at_most :: proc(
 	return true
 }
 
+LP_Stats :: struct {
+	root_calls, root_prunes: int, // root LP calls and those producing certified deductions
+	root_rows, root_waiting: int, // loaded and pending rows at last root LP return
+	phase_choices:           int, // Boolean decisions guided by an LP value away from 1/2
+}
+
 // Search holds the limits for one model_minimize, model_maximize or
 // model_minimize_lex call, and what the call reports back (CP-SAT's
 // parameters and response). Its zero value means no limits and the solver's
@@ -416,6 +422,8 @@ Search :: struct {
 	seed:                           u64, // for LNS's random choices; 0 picks a fixed one
 
 	// Report
+	proven_goals:                   int, // length of the proved prefix, even on interruption
+	lp_stats:                       LP_Stats, // main optimization solver only
 	presolve_report:                Presolve_Report,
 	repair_report:                  Repair_Report,
 	lp_time:                        time.Duration,
@@ -495,6 +503,7 @@ minimize_lex :: proc(
 	none: Search
 	search := search if search != nil else &none
 	search.repair_report = {}
+	search.proven_goals, search.lp_stats = 0, {}
 	search.optimal, search.bound, search.solutions = false, 0, 0
 	search.conflicts, search.deterministic_time = 0, 0
 	search.presolve_report, search.lp_time = {}, 0
@@ -553,6 +562,7 @@ minimize_lex :: proc(
 		s.lp_objective = i32(bounds[0].slack)
 	}
 	defer {
+		search.lp_stats = s.lp_stats
 		search.conflicts = s.conflicts + search.repair_report.conflicts
 		search.deterministic_time = search_work_used(&s, search)
 		search.lp_time = s.lp_time + search.repair_report.lp_wall
@@ -753,6 +763,7 @@ minimize_lex :: proc(
 		if k == 0 {
 			search.bound = sign * goal_cost(goals[0], snap)
 		}
+		search.proven_goals = k + 1
 		assume_at_most(&s, gb, goal_cost(goals[k], snap), &fixed)
 	}
 	search.optimal = !stopped

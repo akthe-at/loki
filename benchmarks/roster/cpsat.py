@@ -17,7 +17,7 @@ class Record(cp_model.CpSolverSolutionCallback):
             self.stop_search()
 
 
-path, limit, seed, mode, _ = sys.argv[1:]
+path, limit, seed, mode, _, *options = sys.argv[1:]
 solver = cp_model.CpSolver()
 solver.parameters.num_search_workers = 1
 solver.parameters.random_seed = int(seed)
@@ -39,6 +39,14 @@ def expression(terms: opb.Expression) -> cp_model.LinearExpr | int:
 
 for terms, rhs in rows:
     model.add(expression(terms) >= rhs)
+if options and options[0] in ("spread", "targets"):
+    import lex_cp
+
+    lex_cp.solve(model, variables, expression(goal), solver, options[0], mode, begin)
+    sys.exit()
+if len(options) == 2:
+    for x, bit in zip(variables, options[1], strict=True):
+        model.add_hint(x, int(bit))
 if goal is not None:
     model.minimize(expression(goal))
 start = now()

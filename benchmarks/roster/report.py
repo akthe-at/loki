@@ -25,9 +25,11 @@ def compare(a: dict, b: dict) -> int:
             msg = f"contradictory bound {x['id']} {y['id']}"
             raise ValueError(msg)
 
-    def rank(r: dict) -> tuple[int, bool]:
+    def rank(r: dict) -> tuple[tuple, bool]:
         return (
-            r["score"] if r["score"] is not None else -1,
+            tuple(-v for v in r["vector"])
+            if "vector" in r
+            else (r["score"] if r["score"] is not None else -1,),
             r["mode"] != "first" and r["cause"] == "complete",
         )
 
@@ -46,8 +48,8 @@ def summary(rows: list[dict]) -> str:
     lines = [
         "# Coverage trials",
         "",
-        "Loki wins / ties / losses rank coverage then proof"
-        " (coverage alone for first runs). Times in ms."
+        "Loki wins / ties / losses rank objective quality then proof"
+        " (quality alone for first runs). Times in ms."
         " First runs measure discovery of a subsequently checked witness.",
         "",
         "| Set | Mode | Cap | Pairs | W/T/L | Solver"
@@ -72,28 +74,32 @@ def summary(rows: list[dict]) -> str:
                 f" | {limits} | {display(median(times))}"
                 f" | {display(times[ceil(0.95 * n) - 1])} |"
             )
+    fields = (
+        "id name arm split mode seed cap_ms status score upper "
+        "build_ms solve_ms export_ms process_ms peak_kib changed"
+    ).split()
+    if rows and "variant" in rows[0]:
+        fields.extend(
+            "vector proven_goals first_score first_reported_ms first_checked_ms "
+            "best_ms proof_ms conflicts work root_calls root_prunes "
+            "root_rows root_waiting phase_choices lns_tries lns_gains "
+            "repair_attempts".split()
+        )
     lines.extend(
         [
             "",
             "## Individual trials",
             "",
-            "| ID | Instance | Solver | Mode | Seed | Cap | Status | Score | Upper"
-            " | Build | Solve | Export | Process | Peak KiB | Changed |",
-            "|---|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| " + " | ".join(fields) + " |",
+            "|" + "---|" * len(fields),
         ]
     )
     for row in rows:
-        cells = [
-            row[k]
-            for k in (
-                "id name arm mode seed cap_ms status score upper "
-                "build_ms solve_ms export_ms process_ms peak_kib changed"
-            ).split()
-        ]
+        cells = [row.get(k) for k in fields]
         lines.append(
             "| "
             + " | ".join(
-                f"{c:.3f}" if isinstance(c, float) else "—" if c is None else str(c)
+                f"{c:.6g}" if isinstance(c, float) else "—" if c is None else str(c)
                 for c in cells
             )
             + " |"

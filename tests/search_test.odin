@@ -477,6 +477,7 @@ search_lex_stopped_on_a_later_goal :: proc(t: ^testing.T) {
 	testing.expect_value(t, costs[0], 3)
 	testing.expect(t, costs[1] >= 1)
 	testing.expect_value(t, search.bound, 3)
+	testing.expect_value(t, search.proven_goals, 1)
 	testing.expect(t, !search.optimal)
 	testing.expect_value(t, search.conflicts, 2000)
 }
