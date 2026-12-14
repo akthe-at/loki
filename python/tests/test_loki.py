@@ -18,7 +18,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 
 import loki  # noqa: E402 (after the sys.path setup)
-from examples import nqueens, sudoku  # noqa: E402 (after the sys.path setup)
 from loki import (  # noqa: E402 (after the sys.path setup)
     Goal,
     IntVar,
@@ -27,6 +26,8 @@ from loki import (  # noqa: E402 (after the sys.path setup)
     Result,
     Stop,
 )
+
+from examples import nqueens, sudoku  # noqa: E402 (after the sys.path setup)
 
 ERR_LITERAL, ERR_NO_SOLUTION, ERR_INT_VAR, ERR_ARGUMENT, ERR_OVERFLOW = (
     -2,

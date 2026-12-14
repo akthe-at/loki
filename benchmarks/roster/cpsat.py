@@ -1,0 +1,69 @@
+"""Run one CP-SAT trial using the same output protocol as Loki."""
+
+import sys
+from time import perf_counter_ns as now
+
+import opb
+from ortools.sat.python import cp_model
+
+
+class Record(cp_model.CpSolverSolutionCallback):
+    """Capture incumbent events during search."""
+
+    def on_solution_callback(self) -> None:
+        """Record discovery time and cost before optionally stopping."""
+        events.append((now() - start, round(self.objective_value)))
+        if mode == "first":
+            self.stop_search()
+
+
+path, limit, seed, mode, _ = sys.argv[1:]
+solver = cp_model.CpSolver()
+solver.parameters.num_search_workers = 1
+solver.parameters.random_seed = int(seed)
+solver.parameters.max_time_in_seconds = int(limit) / 1000
+events = []
+callback = Record()
+begin = now()
+n, rows, goal = opb.read(path)
+model = cp_model.CpModel()
+variables = [model.new_bool_var(str(i)) for i in range(n)]
+
+
+def expression(terms: opb.Expression) -> cp_model.LinearExpr | int:
+    """Translate signed OPB terms into a CP-SAT expression."""
+    return sum(
+        w * (~variables[i - 1] if neg else variables[i - 1]) for w, i, neg in terms
+    )
+
+
+for terms, rhs in rows:
+    model.add(expression(terms) >= rhs)
+if goal is not None:
+    model.minimize(expression(goal))
+start = now()
+status = solver.solve(model, callback if goal is not None else None)
+done = now()
+for stamp, cost in events:
+    print("event", stamp, cost)
+label = solver.status_name(status).lower()
+if label in ("optimal", "feasible"):
+    print("bits", *(i + 1 for i, var in enumerate(variables) if solver.value(var)))
+    if goal is None:
+        label = "feasible"
+print(
+    "result",
+    label,
+    round(solver.objective_value),
+    round(solver.best_objective_bound),
+    start - begin,
+    done - start,
+    now() - done,
+    events[0][0] if events else 0,
+    solver.num_conflicts,
+    solver.response_proto.deterministic_time,
+    "-",
+    "-",
+    "-",
+    "-",
+)
