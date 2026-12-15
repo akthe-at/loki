@@ -184,6 +184,9 @@ void loki_stop_free(loki_stop *s);
 /* Adaptive search with stronger LP bounds for unequal Boolean weights
  * and ranked objectives. */
 #define LOKI_PROFILE_BOUNDS 4
+/* Bounds plus a first-priority probe for ranked objectives whose equal
+ * rewards split into disjoint at-most-one groups. */
+#define LOKI_PROFILE_PARTITION 5
 
 /* Initial guidance for the first objective. Profiles remain in effect,
  * including the coverage profile's persistent LP guidance. */

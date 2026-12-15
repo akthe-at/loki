@@ -429,6 +429,7 @@ Search :: struct {
 	repair_budget:                  f64, // deterministic work for one attempt at a one-slot gap; 0 disables
 	repair_require_tightened_bound: bool, // repair only after propagation improves the objective bound
 	repair_trivial_bound_budget:    f64, // optional cap on repair work at the trivial bound; 0 keeps the full budget
+	partition_budget:               f64, // work for one first-goal probe of disjoint at-most-one choices, 0 disables
 	lp_bounds:                      LP_Bounds, // optional objective relaxation policy
 	lp_phase:                       bool, // Booleans tried first at the LP's values (see Solver.lp_phase)
 	lp_root:                        LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
@@ -706,6 +707,7 @@ minimize_lex :: proc(
 		main_time, lns_time: f64
 		main_budget := MAIN_BUDGET
 		groups_exhausted := false
+		try_partition := k == 0 && search.partition_budget > 0
 		for {
 			cost := goal_cost(goals[k], snap)
 			if k == 0 && search.solutions == 1 {
@@ -713,6 +715,17 @@ minimize_lex :: proc(
 			}
 			if cost == gb.low {
 				break // nothing can be lower.
+			}
+			if try_partition {
+				try_partition = false
+				probe := probe_partition(&s, m, goals[k], gb, cost, &fixed, search, start)
+				if target, ok := probe.?; ok {
+					snapshot_save(&s, &snap)
+					s.search_work += len(goals[k].lits)
+					ensure(goal_cost(goals[k], snap) == target, "partition bound mismatch")
+					found(&s, &snap, goals, sign, search, reported, start)
+					break // Every disjoint group attained its maximum.
+				}
 			}
 
 			n := len(fixed)

@@ -132,6 +132,8 @@ main :: proc() {
 		case "bounds":
 			loki.search_adaptive_profile(&s, 1 if os.args[11] == "-" else 3)
 			s.lp_bounds = .Adaptive
+		case "partition":
+			loki.search_partition_profile(&s, 1 if os.args[11] == "-" else 3)
 		case "guided", "guided-presolve", "guided-full":
 			s.initial_search = .Selective if os.args[11] == "-" else .Relaxation
 			if os.args[10] != "guided" {s.presolve = true}

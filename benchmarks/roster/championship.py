@@ -266,7 +266,9 @@ def monthly_population() -> dict:
     for base in (839, 853, 857):
         for kind in ("mixed28", "mixed31"):
             entries[f"{kind}-{base}"] = (
-                "monthly", kind, base * 100 + FAMILIES.index(kind)
+                "monthly",
+                kind,
+                base * 100 + FAMILIES.index(kind),
             )
     for kind in ("mixed28", "mixed31"):
         for base in (811, 839):
@@ -326,9 +328,14 @@ def _digest(root: Path, name: str) -> str:
     return hashlib.sha256("".join(cases.digest(p) for p in paths).encode()).hexdigest()
 
 
-def verify_lock(root: Path, *, blind: bool = False, bounds: bool = False) -> None:
+def version(split: str) -> int:
+    """Identify the locked population for a championship job."""
+    return {"blind": 2, "bounds": 3, "monthly": 4}.get(split, VERSION)
+
+
+def verify_lock(root: Path, *, split: str = "control") -> None:
     """Verify source, ordering, sidecar and grouping identities on replay."""
-    lock = BOUNDS_LOCK if bounds else BLIND_LOCK if blind else LOCK
+    lock = {1: LOCK, 2: BLIND_LOCK, 3: BOUNDS_LOCK, 4: MONTHLY_LOCK}[version(split)]
     for line in lock.read_text().splitlines():
         expected, name = line.split()
         require(_digest(root, name) == expected, f"changed championship input {name}")
@@ -388,9 +395,20 @@ def plan(root: Path, suite: str) -> list[dict]:
     blind = suite in (
         "champ-productivity-blind",
         "champ-bounds-cross",
+        "champ-month-cross",
         "champ-bounds-repeat",
     )
-    if suite in ("champ-bounds-blind", "champ-bounds-work"):
+    if suite in ("champ-month-blind", "champ-month-work"):
+        entries = monthly_population()
+        require(
+            _freeze(root, entries, 4) == MONTHLY_LOCK.read_text(), "population changed"
+        )
+    elif suite in (
+        "champ-bounds-blind",
+        "champ-bounds-work",
+        "champ-month-screen",
+        "champ-month-replay",
+    ):
         require(freeze_bounds(root) == BOUNDS_LOCK.read_text(), "population changed")
         entries = bounds_population()
     else:
@@ -424,7 +442,12 @@ def plan(root: Path, suite: str) -> list[dict]:
             ]
         for cap, work, search, mode, arms in schedule:
             if suite.startswith(
-                ("champ-adapt-last", "champ-productivity", "champ-bounds")
+                (
+                    "champ-adapt-last",
+                    "champ-productivity",
+                    "champ-bounds",
+                    "champ-month",
+                )
             ):
                 # Rotate the middle slot as well as reversing order across seeds.
                 offset = (block // 2) % len(arms)
@@ -499,6 +522,13 @@ SELECTORS = (
     *EXPERIMENTS,
 )
 SUITES = (
+    "champ-month-screen",
+    "champ-month-replay",
+    "champ-month-blind",
+    "champ-month-work",
+    "champ-month-control",
+    "champ-month-confirm",
+    "champ-month-cross",
     "champ-bounds",
     "champ-bounds-wall",
     "champ-bounds-isolate",
@@ -543,6 +573,8 @@ FINALIST = "guided"
 
 def blocks(suite: str, split: str, kind: str) -> list:
     """Specify each budget independently, including stop-at-first witnesses."""
+    if suite.startswith("champ-month"):
+        return _month(suite, split, kind)
     if suite.startswith("champ-bounds"):
         return _bounds(suite, split, kind)
     if suite.startswith("champ-productivity"):
@@ -550,6 +582,29 @@ def blocks(suite: str, split: str, kind: str) -> list:
     if suite.startswith("champ-adapt"):
         return _adaptation(suite, split, kind)
     return _initial(suite, split, kind)
+
+
+def _month(suite: str, split: str, kind: str) -> list:
+    arms = ["bounds/adaptive", "partition/adaptive"]
+    if suite == "champ-month-blind":
+        return [(1000, 0, 1, "solve", [*arms, "matched", "native"])]
+    if suite == "champ-month-control":
+        if kind not in ("mixed28", "mixed31", "shortage", "easy480", "short480"):
+            return []
+        if split not in ("control", "dev"):
+            return []
+        return [
+            (ms, 0, seed, "solve", arms)
+            for ms, seed in ((100, 1), (1000, 1), (1000, 2), (1000, 1))
+        ]
+    if split != "monthly" and (
+        not kind.startswith("mixed") or split not in ("final", "blind", "bounds")
+    ):
+        return []
+    work = 1.6 if kind.startswith("mixed") else 0.8
+    if suite == "champ-month-screen":
+        work = 0.4
+    return [(0, work, 1, mode, arms) for mode in ("first", "solve")]
 
 
 def _bounds(suite: str, split: str, kind: str) -> list:

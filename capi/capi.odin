@@ -48,6 +48,7 @@ PROFILE_COVERAGE :: 1 // see loki.search_coverage_profile
 PROFILE_FULL_ROOT :: 2
 PROFILE_ADAPTIVE :: 3
 PROFILE_BOUNDS :: 4
+PROFILE_PARTITION :: 5
 
 // Stable C values, independent of the internal enum order.
 INITIAL_DEFAULT :: 0
@@ -586,6 +587,8 @@ read_options :: proc(
 	case PROFILE_FULL_ROOT:
 		search.presolve = true
 		search.lp_root = .Full
+	case PROFILE_PARTITION:
+		loki.search_partition_profile(search, goal_count)
 	case PROFILE_ADAPTIVE, PROFILE_BOUNDS:
 		loki.search_adaptive_profile(search, goal_count)
 		if opts.profile == PROFILE_BOUNDS && goal_count > 0 {search.lp_bounds = .Adaptive}

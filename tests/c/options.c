@@ -162,6 +162,10 @@ static void ranked_goals(void) {
     check(loki_minimize_lex(m, goals, 2, &opts) == LOKI_SAT && loki_optimal(m) == 1,
           "bounds ranked proof");
     check(loki_goal_value(m, 1, &v1) == LOKI_OK && v1 == 1, "bounds second priority");
+    opts.profile = LOKI_PROFILE_PARTITION;
+    check(loki_minimize_lex(m, goals, 2, &opts) == LOKI_SAT && loki_optimal(m) == 1,
+          "partition profile supports integer goals");
+    check(loki_goal_value(m, 1, &v1) == LOKI_OK && v1 == 1, "partition second priority");
     loki_model_free(m);
 }
 

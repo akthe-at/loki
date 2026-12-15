@@ -103,7 +103,7 @@ capi_options_are_checked :: proc(t: ^testing.T) {
 		opt({max_conflicts = -1}),
 		opt({initial_search = -1}),
 		opt({initial_search = 4}),
-		opt({profile = 5}),
+		opt({profile = 6}),
 		opt({profile = -1}),
 	}
 	for &o in bad {
@@ -166,6 +166,15 @@ capi_adaptive_options :: proc(t: ^testing.T) {
 		testing.expect_value(t, read_options(nil, #procedure, &o, &strong, 3), OK)
 		testing.expect_value(t, strong.lp_bounds, .Adaptive)
 		testing.expect_value(t, strong.lns_tuning, ranked.lns_tuning)
+		testing.expect_value(t, strong.partition_budget, f64(0))
+		o.profile = PROFILE_PARTITION
+		one, many: loki.Search
+		testing.expect_value(t, read_options(nil, #procedure, &o, &one, 1), OK)
+		testing.expect_value(t, read_options(nil, #procedure, &o, &many, 3), OK)
+		testing.expect_value(t, one.partition_budget, f64(0))
+		testing.expect_value(t, many.partition_budget, f64(0.025))
+		testing.expect_value(t, many.lp_bounds, .Adaptive)
+		testing.expect_value(t, many.lns_tuning, ranked.lns_tuning)
 		o.initial_search = INITIAL_COEFFICIENTS
 		override: loki.Search
 		testing.expect_value(t, read_options(nil, #procedure, &o, &override, 2), OK)

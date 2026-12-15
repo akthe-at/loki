@@ -248,12 +248,28 @@ def _prefix(row: dict, goal: int, *, halve: bool) -> list:
     return result
 
 
+def _check_partition_starts(rows: list[dict], history: dict) -> None:
+    """Require an identical first incumbent before the probe."""
+    base = {r["block"]: r for r in rows if r.get("entry") == "bounds/adaptive"}
+    for r in rows:
+        if r.get("entry") != "partition/adaptive" or not r["work_limit"]:
+            continue
+        other = base[r["block"]]
+        for field in ("sha256", "mode", "work_limit", "seed", "first_work"):
+            require(r[field] == other[field], ("different start", field, r["name"]))
+        require(history[r["id"]][:1] == history[other["id"]][:1], "first incumbent")
+        if r["mode"] == "first" or "vector" not in r:
+            for field in ("work", "decisions", "conflicts", "status", "upper"):
+                require(r[field] == other[field], ("inactive partition", field))
+
+
 def check_interventions(rows: list[dict], events: list[dict]) -> None:
     """Reject divergent work, starts or earlier priorities before an intervention."""
     base = {r["block"]: r for r in rows if r.get("config") == "last"}
     history = defaultdict(list)
     for e in events:
         history[e["id"]].append((e["cost"], e.get("vector"), e.get("prefix")))
+    _check_partition_starts(rows, history)
     starts = {}
     for r in rows:
         if r.get("config") == "adaptive" and r["work_limit"]:
@@ -388,6 +404,9 @@ def render(root: Path, rows: list[dict]) -> str:
             ref[r["block"], "last"] = r
         if r["entry"] in ("guided/adaptive", "guided-full/adaptive"):
             ref[r["block"], "adaptive"] = r
+    reference = "bounds/adaptive" if any(
+        r["entry"] == "partition/adaptive" for r in rows
+    ) else "adaptive"
     lines = [
         "# Championship scorecard",
         "",
@@ -397,7 +416,7 @@ def render(root: Path, rows: list[dict]) -> str:
         "Scores maximize the first priority. Vectors minimize all entries.",
         "",
         "|Family|Cap|Mode|Entry|N|Witnesses|Complete|Limits|vs default|vs matched|"
-        "vs native|vs last|vs adaptive|Initial|Final|First|Gain delay|Within 1|"
+        f"vs native|vs last|vs {reference}|Initial|Final|First|Gain delay|Within 1|"
         "At bound|Best|Proof|"
         "At last vector|First final LNS gain|Process ms|Peak KiB|",
         "|" + "---|" * 25,
@@ -412,7 +431,7 @@ def render(root: Path, rows: list[dict]) -> str:
         ]
         cells.extend(
             _paired(runs, ref, e)
-            for e in ("default", "matched", "native", "last", "adaptive")
+            for e in ("default", "matched", "native", "last", reference)
         )
         cells.extend(
             ", ".join(_cell(r[k]) for r in runs) for k in ("first_score", "score")

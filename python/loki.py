@@ -103,7 +103,14 @@ class SearchStats:
 _OPS = {"<=": 1, ">=": 2, "==": 3}
 
 # The optimization profiles, as the C API numbers them.
-_PROFILES = {"default": 0, "coverage": 1, "full_root": 2, "adaptive": 3, "bounds": 4}
+_PROFILES = {
+    "default": 0,
+    "coverage": 1,
+    "full_root": 2,
+    "adaptive": 3,
+    "bounds": 4,
+    "partition": 5,
+}
 _INITIAL_SEARCH = {"default": 0, "coefficients": 1, "relaxation": 2, "selective": 3}
 
 _I32 = ctypes.c_int32
@@ -702,8 +709,10 @@ class Model:
         profile is "default", "coverage", "full_root" (presolve and a full
         root LP), "adaptive" (short neighborhoods on the final priority,
         selective initial search for one goal, full root and relaxation
-        guidance for multiple goals) or "bounds" (adaptive with stronger LP
-        bounds for weighted Boolean and ranked goals). Non-default initial_search
+        guidance for multiple goals), "bounds" (adaptive with stronger LP
+        bounds for weighted Boolean and ranked goals) or "partition" (bounds
+        plus a probe of disjoint choices on the first ranked priority).
+        Non-default initial_search
         overrides the initial guidance. initial_search is "default",
         "coefficients" (objective phases and Boolean priority),
         "relaxation" (initial LP phases) or

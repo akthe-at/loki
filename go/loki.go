@@ -412,6 +412,8 @@ const (
 	ProfileAdaptive Profile = C.LOKI_PROFILE_ADAPTIVE
 	// ProfileBounds adds stronger LP bounds for weighted Boolean and ranked goals.
 	ProfileBounds Profile = C.LOKI_PROFILE_BOUNDS
+	// ProfilePartition adds a first-priority probe for disjoint choices in ranked goals.
+	ProfilePartition Profile = C.LOKI_PROFILE_PARTITION
 )
 
 // InitialSearch guides optimization of the first goal. The profile's
