@@ -478,7 +478,7 @@ class TestLimits(unittest.TestCase):
         with Model() as m:
             x, y = m.new_int(0, 5), m.new_int(0, 5)
             m.add_int_linear([x, y], ">=", 4)
-            for profile in ("default", "coverage", "full_root"):
+            for profile in ("default", "coverage", "full_root", "adaptive"):
                 r = m.minimize(int_vars=[x, y], coefs=[3, 2], profile=profile, seed=5)
                 self.assertEqual(r, Result.SAT)
                 self.assertEqual(m.objective_value(), 8)
@@ -514,6 +514,22 @@ class TestLimits(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     m.minimize([a], initial_search="other")
                 self.assertEqual(m.search_stats(), stats)
+
+    def test_adaptive_profile(self) -> None:
+        """Adaptive ranked optimization respects the work limit."""
+        with Model() as m:
+            a, b = m.new_bool(), m.new_bool()
+            m.add_exactly_one([a, b])
+            goals = [Goal([b], [-7]), Goal([a])]
+            self.assertEqual(
+                m.minimize_lex(goals, profile="adaptive", seed=1), Result.SAT
+            )
+            self.assertEqual(m.search_stats().proven_goals, 2)
+            self.assertEqual((m.goal_value(0), m.goal_value(1)), (-7, 0))
+            self.assertEqual(
+                m.minimize_lex(goals, profile="adaptive", max_work=1e-12),
+                Result.UNKNOWN,
+            )
 
     def test_ranked_and_stopped_stats(self) -> None:
         """A stopped optimization replaces the previous report."""

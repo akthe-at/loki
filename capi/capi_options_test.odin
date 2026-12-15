@@ -1,5 +1,6 @@
 package capi
 
+import loki ".."
 import "core:math"
 import "core:mem"
 import "core:testing"
@@ -102,7 +103,7 @@ capi_options_are_checked :: proc(t: ^testing.T) {
 		opt({max_conflicts = -1}),
 		opt({initial_search = -1}),
 		opt({initial_search = 4}),
-		opt({profile = 3}),
+		opt({profile = 4}),
 		opt({profile = -1}),
 	}
 	for &o in bad {
@@ -128,6 +129,49 @@ capi_options_are_checked :: proc(t: ^testing.T) {
 }
 
 @(test)
+capi_adaptive_options :: proc(t: ^testing.T) {
+	for size in OPTIONS_SIZES {
+		o := Options {
+			size    = size,
+			profile = PROFILE_ADAPTIVE,
+			seed    = 1,
+		}
+		plain, single, ranked: loki.Search
+		testing.expect_value(t, read_options(nil, #procedure, &o, &plain), OK)
+		testing.expect_value(t, plain.initial_search, .Default)
+		testing.expect(t, !plain.lns_tuning.short)
+		testing.expect_value(t, read_options(nil, #procedure, &o, &single, 1), OK)
+		testing.expect_value(t, single.initial_search, .Selective)
+		testing.expect_value(t, single.lns_tuning, loki.Lns_Tuning{short = true})
+		testing.expect_value(t, read_options(nil, #procedure, &o, &ranked, 3), OK)
+		testing.expect_value(t, ranked.initial_search, .Relaxation)
+		testing.expect(t, ranked.presolve && ranked.lp_root == .Full)
+		testing.expect_value(
+			t,
+			ranked.lns_tuning,
+			loki.Lns_Tuning {
+				short = true,
+				start_fraction = 0.5,
+				free_integers = true,
+				alternatives = true,
+				relaxation = true,
+			},
+		)
+		for s in ([]loki.Search{single, ranked}) {
+			testing.expect(t, s.lns_final_only && s.lns_keep_size && s.lns_repeat && s.seed == 1)
+		}
+		o.initial_search = INITIAL_COEFFICIENTS
+		override: loki.Search
+		testing.expect_value(t, read_options(nil, #procedure, &o, &override, 2), OK)
+		testing.expect_value(
+			t,
+			override.initial_search,
+			.Coefficients if size >= 56 else .Relaxation,
+		)
+	}
+}
+
+@(test)
 capi_optimal_and_bound :: proc(t: ^testing.T) {
 	tr: mem.Tracking_Allocator
 	begin_tracking(&tr)
@@ -146,7 +190,7 @@ capi_optimal_and_bound :: proc(t: ^testing.T) {
 	testing.expect_value(t, loki_add_int_linear(h, raw_data(vars), nil, 2, GE, 4), OK)
 
 	// Each profile finds and proves the same optimum.
-	for profile in ([]i32{PROFILE_DEFAULT, PROFILE_COVERAGE, PROFILE_FULL_ROOT}) {
+	for profile in ([]i32{PROFILE_DEFAULT, PROFILE_COVERAGE, PROFILE_FULL_ROOT, PROFILE_ADAPTIVE}) {
 		o := opt({profile = profile, seed = 7})
 		testing.expect_value(
 			t,

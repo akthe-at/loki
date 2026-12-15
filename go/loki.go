@@ -405,6 +405,11 @@ const (
 	ProfileCoverage Profile = C.LOKI_PROFILE_COVERAGE
 	// ProfileFullRoot enables presolve and a full root LP.
 	ProfileFullRoot Profile = C.LOKI_PROFILE_FULL_ROOT
+	// ProfileAdaptive uses short adaptive neighborhoods on the last priority.
+	// One goal uses selective initial search. Ranked goals use presolve,
+	// a full root LP and relaxation guidance. Explicit initial modes override
+	// the initial guidance.
+	ProfileAdaptive Profile = C.LOKI_PROFILE_ADAPTIVE
 )
 
 // InitialSearch guides optimization of the first goal. The profile's
