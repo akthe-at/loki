@@ -324,6 +324,8 @@ def decode(raw: str) -> tuple[dict, list[dict], list[int] | None, int, int]:
             "counts",
         ):
             _telemetry(extra, tag, data)
+        elif tag == "final_bound":
+            extra["final_bound"] = int(data[0])
         elif tag == "prefix":
             extra["proven_goals"] = int(data[0])
         elif tag == "lp":

@@ -132,6 +132,8 @@ main :: proc() {
 		case "bounds":
 			loki.search_adaptive_profile(&s, 1 if os.args[11] == "-" else 3)
 			s.lp_bounds = .Adaptive
+		case "branch":
+			loki.search_branch_profile(&s, 1 if os.args[11] == "-" else 3)
 		case "partition":
 			loki.search_partition_profile(&s, 1 if os.args[11] == "-" else 3)
 		case "guided", "guided-presolve", "guided-full":
@@ -359,6 +361,7 @@ main :: proc() {
 		}
 	}
 	if lex {fmt.println("prefix", s.proven_goals)}
+	if b, ok := s.final_bound.?; ok {fmt.println("final_bound", b)}
 	if opt && len(os.args) > 6 {
 		lp := s.lp_stats
 		fmt.println(

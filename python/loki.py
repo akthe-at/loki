@@ -110,6 +110,7 @@ _PROFILES = {
     "adaptive": 3,
     "bounds": 4,
     "partition": 5,
+    "branch": 6,
 }
 _INITIAL_SEARCH = {"default": 0, "coefficients": 1, "relaxation": 2, "selective": 3}
 
@@ -223,6 +224,7 @@ _SIGNATURES = {
     "loki_minimize_lex": ([_HANDLE, ctypes.POINTER(_Goal), _I32, _OPTS], _I32),
     "loki_goal_value": ([_HANDLE, _I32, _I64P], _I32),
     "loki_optimal": ([_HANDLE], _I32),
+    "loki_final_bound": ([_HANDLE, _I64P], _I32),
     "loki_objective_bound": ([_HANDLE, _I64P], _I32),
     "loki_first_solution_time": ([_HANDLE, ctypes.POINTER(ctypes.c_double)], _I32),
     "loki_get_search_stats": ([_HANDLE, ctypes.POINTER(_SearchStats), _I32], _I32),
@@ -710,8 +712,9 @@ class Model:
         root LP), "adaptive" (short neighborhoods on the final priority,
         selective initial search for one goal, full root and relaxation
         guidance for multiple goals), "bounds" (adaptive with stronger LP
-        bounds for weighted Boolean and ranked goals) or "partition" (bounds
-        plus a probe of disjoint choices on the first ranked priority).
+        bounds for weighted Boolean and ranked goals), "partition" (bounds
+        plus a probe of disjoint choices on the first ranked priority) or
+        "branch" (partition plus LP branching on a weighted final Boolean goal).
         Non-default initial_search
         overrides the initial guidance. initial_search is "default",
         "coefficients" (objective phases and Boolean priority),
@@ -827,6 +830,13 @@ class Model:
         h = self._handle()
         out = _I64()
         self._check(_lib.loki_objective_bound(h, ctypes.byref(out)))
+        return out.value
+
+    def final_bound(self) -> int:
+        """Return the last ranked cost's lower bound once earlier goals are proved."""
+        h = self._handle()
+        out = _I64()
+        self._check(_lib.loki_final_bound(h, ctypes.byref(out)))
         return out.value
 
     def search_stats(self) -> SearchStats:

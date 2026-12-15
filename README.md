@@ -112,6 +112,9 @@ If you want more control (settings like restarts, phase saving or clause minimiz
 | `LOKI_PROFILE_ADAPTIVE` | `ProfileAdaptive` | `profile="adaptive"` | Guided search and short neighborhoods on the final goal |
 | `LOKI_PROFILE_BOUNDS` | `ProfileBounds` | `profile="bounds"` | Adaptive search with stronger LP bounds for weighted Boolean and ranked goals |
 | `LOKI_PROFILE_PARTITION` | `ProfilePartition` | `profile="partition"` | Bounds plus a first-priority probe for disjoint choices in ranked goals |
+| `LOKI_PROFILE_BRANCH` | `ProfileBranch` | `profile="branch"` | Partition plus LP branching on a weighted final Boolean goal |
+
+Once earlier goals are proved, read the last ranked cost’s lower bound with `loki_final_bound`, `m.FinalBound()` or `m.final_bound()`.
 
 Read optimization statistics with `loki_get_search_stats`, `m.SearchStats()` or `m.search_stats()`.
 Check the solution count before reading the first objective.

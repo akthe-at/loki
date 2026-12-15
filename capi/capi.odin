@@ -49,6 +49,7 @@ PROFILE_FULL_ROOT :: 2
 PROFILE_ADAPTIVE :: 3
 PROFILE_BOUNDS :: 4
 PROFILE_PARTITION :: 5
+PROFILE_BRANCH :: 6
 
 // Stable C values, independent of the internal enum order.
 INITIAL_DEFAULT :: 0
@@ -69,6 +70,7 @@ Handle :: struct {
 	solution:    []bool, // from the last solve that said SAT; nil otherwise
 	costs:       []int, // each goal's value in that solution, after an optimization
 	optimal:     bool, // those values are proven best
+	final_bound: Maybe(int),
 	bound:       Maybe(int), // no solution beats this on the first goal, after an optimization said SAT or UNKNOWN
 	stats:       Maybe(Search_Stats), // available after any optimization, even without a solution
 	unsat:       bool, // the last solve said UNSAT: failed and broken are its explanation
@@ -520,6 +522,7 @@ forget_solution :: proc(h: ^Handle) {
 	h.costs = nil
 	h.optimal = false
 	h.bound = nil
+	h.final_bound = nil
 	h.stats = nil
 	h.unsat = false
 	clear(&h.failed)
@@ -587,6 +590,8 @@ read_options :: proc(
 	case PROFILE_FULL_ROOT:
 		search.presolve = true
 		search.lp_root = .Full
+	case PROFILE_BRANCH:
+		loki.search_branch_profile(search, goal_count)
 	case PROFILE_PARTITION:
 		loki.search_partition_profile(search, goal_count)
 	case PROFILE_ADAPTIVE, PROFILE_BOUNDS:
@@ -1113,6 +1118,7 @@ optimize :: proc(
 		h.solution = solution
 		h.optimal = search.optimal
 		h.bound = search.bound
+		h.final_bound = search.final_bound
 		return SAT
 	case .Unsat:
 		return UNSAT
@@ -1325,6 +1331,19 @@ loki_objective_bound :: proc "c" (h: ^Handle, bound: ^i64) -> i32 {
 	if !ok {
 		return fail(h, ERR_NO_SOLUTION, #procedure, "no bound: minimize or maximize first")
 	}
+	bound^ = i64(b)
+	return OK
+}
+
+// The last goal has a conditional bound only after pinning its predecessors.
+@(export)
+loki_final_bound :: proc "c" (h: ^Handle, bound: ^i64) -> i32 {
+	context = capi_context()
+	if h == nil {return ERR_NULL}
+	begin(h)
+	if bound == nil {return fail(h, ERR_NULL, #procedure, "bound is NULL")}
+	b, ok := h.final_bound.?
+	if !ok {return fail(h, ERR_NO_SOLUTION, #procedure, "no final ranked bound")}
 	bound^ = i64(b)
 	return OK
 }

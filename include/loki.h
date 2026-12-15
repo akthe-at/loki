@@ -187,6 +187,8 @@ void loki_stop_free(loki_stop *s);
 /* Bounds plus a first-priority probe for ranked objectives whose equal
  * rewards split into disjoint at-most-one groups. */
 #define LOKI_PROFILE_PARTITION 5
+/* Partition plus LP branching on a final weighted Boolean objective. */
+#define LOKI_PROFILE_BRANCH 6
 
 /* Initial guidance for the first objective. Profiles remain in effect,
  * including the coverage profile's persistent LP guidance. */
@@ -363,6 +365,10 @@ int32_t loki_optimal(loki_model *m);
  * (m or bound), LOKI_ERR_NO_SOLUTION unless the last solve was
  * loki_minimize or loki_maximize and said LOKI_SAT or LOKI_UNKNOWN. */
 int32_t loki_objective_bound(loki_model *m, int64_t *bound);
+
+/* Lower bound on the last ranked cost with all earlier optima pinned.
+ * Returns LOKI_ERR_NO_SOLUTION until a multi-goal solve reaches that stage. */
+int32_t loki_final_bound(loki_model *m, int64_t *bound);
 
 /* Snapshot of one optimization. First-solution fields are zero if
  * solutions == 0. first_objective is the value of goal 0 in the first

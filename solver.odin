@@ -249,6 +249,9 @@ Solver :: struct {
 	minimize:               Minimize_Mode,
 	linearization_level:    int, // 0: no LP; 1 (default): an LP over every sum when there are integer constraints (an objective is one); 2: also when every sum is Boolean
 	lp_extra_rows:          bool, // clause rows added at level 1
+	ranked_lb:              ^int, // collect only from the unrestricted final round
+	lp_branch:              bool, // refresh the relaxation at fractional branches and conflicts
+	lp_branch_next:         int, // next column when completing a relaxation point
 	lp_refresh:             bool, // one LP call at the next goal
 	lp_clauses:             bool, // opt in to extra clause rows and setup accounting
 	lp_phase:               bool, // try each Boolean first at the value the LP's last optimum gives it (see lp_decision); off by default
@@ -748,7 +751,7 @@ solve :: proc(s: ^Solver) -> Result {
 @(private)
 lp_decision :: proc(s: ^Solver, v: Var) -> Literal {
 	positive := s.polarity[v]
-	if (s.lp_phase || s.lp_root == .Full_Guided) &&
+	if (s.lp_phase || s.lp_branch || s.lp_root == .Full_Guided) &&
 	   s.has_lp &&
 	   s.lp_has_solution &&
 	   int(v) < len(s.lp_col_of_var) {
@@ -870,6 +873,12 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 			continue // propagate stopped at a limit: the check above ends the search
 		}
 
+		// Only the assumptions are on the trail here. A lower bound
+		// under the improvement cutoff also bounds the optimum up to
+		// the saved incumbent. Never include a free branch or LNS holds.
+		if s.ranked_lb != nil && confl == NO_REASON && decision_level(s) == len(s.assumptions) {
+			s.ranked_lb^ = max(s.ranked_lb^, s.int_lb[s.lp_objective])
+		}
 		// At a fixpoint, the LP gets a look before the next decision. What it
 		// assigns needs propagating, so go round again.
 		// Not while assumptions are still being placed, one level each: an
@@ -925,7 +934,13 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 			if !assumed {
 				when LOKI_LNS_PROFILE {profile_domains(s)}
 				when LOKI_PROFILE {t1 := time.tick_now()}
-				v, ok := pick_unassigned(s)
+				v: Var
+				ok := false
+				if s.lp_branch && s.lp_has_solution {
+					v, ok = lp_branch_pick(s)
+					if limit_reached(s) {continue}
+				}
+				if !ok {v, ok = pick_unassigned(s)}
 				when LOKI_PROFILE {s.pick_time += time.tick_since(t1)}
 				prior := s.lp_stats.phase_choices
 				if ok {
@@ -953,6 +968,7 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 			assign(s, decision, NO_REASON)
 
 		case:
+			if s.lp_branch {s.lp_refresh = true}
 			if confl == LP_CONFLICT {
 				lp_conflict_backjump(s)
 			}

@@ -408,6 +408,10 @@ lp_row_active :: proc(s: ^Solver, row: LP_Row) -> bool {
 lp_propagate :: proc(s: ^Solver) -> Cref {
 	refresh := s.lp_refresh
 	s.lp_refresh = false
+	if s.lp_branch {
+		if !refresh {return NO_REASON}
+		s.lp_branch_next = -1
+	}
 	lp_dtime := f64(s.lp.work) * LP_WORK_SECONDS
 	if !refresh && lp_dtime > LP_GRACE && lp_dtime > LP_TIME_SHARE * deterministic_time(s) {
 		return NO_REASON // over budget: let the search catch up
@@ -467,8 +471,11 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 		}
 	}
 	// Give a newly pinned objective one bounded solve under its assumptions.
-	// A level-zero call already has its own allowance.
-	if refresh && !root {
+	// During fractional branching, cap each refresh as well as the entire run.
+	if s.lp_branch {
+		left = max(int)
+		s.lp_root_end = lp.work + int(math.floor(f64(0.1) / LP_WORK_SECONDS))
+	} else if refresh && !root {
 		left = max(int)
 		s.lp_root_end = lp.work + int(math.floor(LP_REFRESH_WORK / LP_WORK_SECONDS))
 	}
