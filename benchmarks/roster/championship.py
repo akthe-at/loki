@@ -28,6 +28,7 @@ FAMILIES = (
 )
 CONTROL = ("tiny", "locks", "qualification", "rest", "overload", "easy480", "short480")
 IMPOSSIBLE = {"locks", "qualification", "rest", "overload"}
+BLIND_LOCK = Path(__file__).with_name("productivity.sha256")
 LOCK = Path(__file__).with_name("championship.sha256")
 
 
@@ -240,12 +241,31 @@ def population() -> dict:
     return entries
 
 
-def freeze(root: Path) -> str:
+def blind_population() -> dict:
+    """Productivity v2, separate from every v1 schedule."""
+    entries = {}
+    for base in (607, 613, 619):
+        kinds = ["weighted", "targets", "mixed28", "mixed31"]
+        if base != 619:
+            kinds.extend(["balanced", "permuted", "review"])
+        for kind in kinds:
+            seed = base * 100 + (0 if kind == "permuted" else FAMILIES.index(kind))
+            name = f"{kind}-{base}"
+            entries[name] = ("blind", kind, seed)
+            if base == 607 and kind in ("weighted", "mixed31"):
+                entries[f"{name}-twin"] = entries[name]
+    return entries
+
+
+def freeze(root: Path, *, blind: bool = False) -> str:
     """Hash all inputs, including source semantics, in fixed file order."""
     lines = []
-    for name, (_, kind, seed) in population().items():
+    entries = blind_population() if blind else population()
+    for name, (_, kind, seed) in entries.items():
         data = generate(kind, seed)
-        data["championship"] = VERSION
+        data["championship"] = 2 if blind else VERSION
+        if name.endswith("-twin"):
+            data["permutation"] = seed
         cases.make_input(root, name, data)
         if "fair" in data:
             ids = json.loads((root / f"{name}.json").read_text())["assignments"]
@@ -261,9 +281,10 @@ def _digest(root: Path, name: str) -> str:
     return hashlib.sha256("".join(cases.digest(p) for p in paths).encode()).hexdigest()
 
 
-def verify_lock(root: Path) -> None:
+def verify_lock(root: Path, *, blind: bool = False) -> None:
     """Verify source, ordering, sidecar and grouping identities on replay."""
-    for line in LOCK.read_text().splitlines():
+    lock = BLIND_LOCK if blind else LOCK
+    for line in lock.read_text().splitlines():
         expected, name = line.split()
         require(_digest(root, name) == expected, f"changed championship input {name}")
 
