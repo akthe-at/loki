@@ -429,6 +429,8 @@ Search :: struct {
 	repair_budget:                  f64, // deterministic work for one attempt at a one-slot gap; 0 disables
 	repair_require_tightened_bound: bool, // repair only after propagation improves the objective bound
 	repair_trivial_bound_budget:    f64, // optional cap on repair work at the trivial bound; 0 keeps the full budget
+	lp_branch_budget:               f64, // work for fractional branching on a final weighted Boolean goal
+	partition_budget:               f64, // work for one first-goal probe of disjoint at-most-one choices, 0 disables
 	lp_bounds:                      LP_Bounds, // optional objective relaxation policy
 	lp_phase:                       bool, // Booleans tried first at the LP's values (see Solver.lp_phase)
 	lp_root:                        LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
@@ -445,6 +447,7 @@ Search :: struct {
 	seed:                           u64, // for LNS's random choices; 0 picks a fixed one
 
 	// Report
+	final_bound:                    Maybe(int), // bound on the last ranked cost once all earlier goals are proved
 	proven_goals:                   int, // length of the proved prefix, even on interruption
 	lp_stats:                       LP_Stats, // main optimization solver only
 	presolve_report:                Presolve_Report,
@@ -550,6 +553,7 @@ minimize_lex :: proc(
 	search.restarts, search.propagated = 0, 0
 	search.repair_report = {}
 	search.proven_goals, search.lp_stats = 0, {}
+	search.final_bound = nil
 	search.optimal, search.bound, search.solutions = false, 0, 0
 	search.conflicts, search.deterministic_time = 0, 0
 	search.presolve_report, search.lp_time = {}, 0
@@ -706,6 +710,11 @@ minimize_lex :: proc(
 		main_time, lns_time: f64
 		main_budget := MAIN_BUDGET
 		groups_exhausted := false
+		last := k > 0 && k == len(bounds) - 1
+		ranked_lb := 0
+		branch_left := 0.0
+		if last && gb.weighted_bool && s.has_lp {branch_left = search.lp_branch_budget}
+		try_partition := k == 0 && search.partition_budget > 0
 		for {
 			cost := goal_cost(goals[k], snap)
 			if k == 0 && search.solutions == 1 {
@@ -714,15 +723,31 @@ minimize_lex :: proc(
 			if cost == gb.low {
 				break // nothing can be lower.
 			}
+			if try_partition {
+				try_partition = false
+				probe := probe_partition(&s, m, goals[k], gb, cost, &fixed, search, start)
+				if target, ok := probe.?; ok {
+					snapshot_save(&s, &snap)
+					s.search_work += len(goals[k].lits)
+					ensure(goal_cost(goals[k], snap) == target, "partition bound mismatch")
+					found(&s, &snap, goals, sign, search, reported, start)
+					break // Every disjoint group attained its maximum.
+				}
+			}
 
 			n := len(fixed)
+			branch := branch_left > 0
 			try_lns :=
-				use_lns && !groups_exhausted && lns_time * (1 - LNS_SHARE) < main_time * LNS_SHARE
+				!branch &&
+				use_lns &&
+				!groups_exhausted &&
+				lns_time * (1 - LNS_SHARE) < main_time * LNS_SHARE
 			round: Lns_Round
 			budget := 0.0
 			if use_lns && !groups_exhausted {
 				budget = main_budget
 			}
+			if branch {budget = branch_left}
 			before := deterministic_time(&s) // an LNS try's setup counts as LNS time
 			if try_lns {
 				// The try starts from the best solution; the main search keeps
@@ -836,7 +861,11 @@ minimize_lex :: proc(
 				s.lp_phase = true
 				s.search_work += 1
 			}
+			if last && !try_lns {s.ranked_lb = &ranked_lb}
+			if branch {s.lp_branch, s.lp_refresh = true, true}
 			r := search_round(&s, search, start, fixed[:], budget)
+			s.ranked_lb = nil
+			if branch {s.lp_branch, s.lp_refresh = false, false}
 			if guide {s.lp_phase = false}
 			resize(&fixed, n)
 			if r == .Sat {
@@ -887,8 +916,13 @@ minimize_lex :: proc(
 					search.on_lns_round(search.data, round)
 				}
 			} else {
-				main_time += spent
-				if r == .Unknown {
+				if branch {
+					branch_left -= spent
+					if r == .Unknown {branch_left = 0}
+				} else {
+					main_time += spent
+				}
+				if !branch && r == .Unknown {
 					// Out of budget with no answer: a proof may need a long
 					// run, so give the main search twice as long next time.
 					main_budget *= 2
@@ -900,6 +934,10 @@ minimize_lex :: proc(
 					continue // only this round's budget ran out
 				}
 				stopped = true
+				if last {
+					lower := gb.low + max(ranked_lb, s.int_lb[gb.slack])
+					search.final_bound = sign * min(cost, lower)
+				}
 				// Back at level 0: the integer bounds there hold in every solution.
 				if k == 0 {
 					search.bound = sign * (gb.low + s.int_lb[gb.slack])
@@ -921,6 +959,7 @@ minimize_lex :: proc(
 		if k == 0 {
 			search.bound = sign * goal_cost(goals[0], snap)
 		}
+		if last {search.final_bound = sign * goal_cost(goals[k], snap)}
 		search.proven_goals = k + 1
 		assume_at_most(&s, gb, goal_cost(goals[k], snap), &fixed)
 	}

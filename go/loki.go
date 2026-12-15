@@ -412,6 +412,10 @@ const (
 	ProfileAdaptive Profile = C.LOKI_PROFILE_ADAPTIVE
 	// ProfileBounds adds stronger LP bounds for weighted Boolean and ranked goals.
 	ProfileBounds Profile = C.LOKI_PROFILE_BOUNDS
+	// ProfilePartition adds a first-priority probe for disjoint choices in ranked goals.
+	ProfilePartition Profile = C.LOKI_PROFILE_PARTITION
+	// ProfileBranch adds LP branching on a final weighted Boolean goal.
+	ProfileBranch Profile = C.LOKI_PROFILE_BRANCH
 )
 
 // InitialSearch guides optimization of the first goal. The profile's
@@ -577,6 +581,20 @@ func (m *Model) ObjectiveBound() (int64, error) {
 	defer runtime.KeepAlive(m)
 	var v C.int64_t
 	if _, err := m.check(C.loki_objective_bound(m.h, &v)); err != nil {
+		return 0, err
+	}
+	return int64(v), nil
+}
+
+// FinalBound returns a lower bound on the last cost of a multi-goal solve
+// once the preceding goals have all been proved optimal.
+func (m *Model) FinalBound() (int64, error) {
+	if m.h == nil {
+		return 0, ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	var v C.int64_t
+	if _, err := m.check(C.loki_final_bound(m.h, &v)); err != nil {
 		return 0, err
 	}
 	return int64(v), nil

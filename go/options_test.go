@@ -239,6 +239,36 @@ func TestBoundsProfile(t *testing.T) {
 	}
 }
 
+func TestPartitionProfile(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	a, b, c, d := must(m.NewBool()), must(m.NewBool()), must(m.NewBool()), must(m.NewBool())
+	noErr(t, m.AddLinear([]Lit{a, b}, nil, Le, 1))
+	noErr(t, m.AddLinear([]Lit{c, d}, nil, Le, 1))
+	goals := []Goal{{Lits: []Lit{-a, -b, -c, -d}}, {Lits: []Lit{b, d}}}
+	opts := Options{Profile: ProfilePartition}
+	if must(m.MinimizeLex(context.Background(), goals, &opts)) != Sat ||
+		must(m.GoalValue(0)) != 2 || must(m.GoalValue(1)) != 0 || !must(m.Optimal()) {
+		t.Fatal("expected two covered groups and zero secondary cost")
+	}
+}
+
+func TestBranchProfile(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	a, b, c := must(m.NewBool()), must(m.NewBool()), must(m.NewBool())
+	noErr(t, m.AddExactlyOne([]Lit{a, b, c}))
+	goals := []Goal{{Lits: []Lit{a}}, {Lits: []Lit{a, b, c}, Weights: []int64{-9, -2, -5}}}
+	opts := Options{Profile: ProfileBranch}
+	if must(m.MinimizeLex(context.Background(), goals, &opts)) != Sat || must(m.ObjectiveBound()) != 0 || must(m.FinalBound()) != -5 || !must(m.Optimal()) {
+		t.Fatal("expected final bound conditional on the first goal")
+	}
+	must(m.NewBool())
+	if _, err := m.FinalBound(); err == nil {
+		t.Fatal("stale final bound")
+	}
+}
+
 func TestAdaptiveProfile(t *testing.T) {
 	m := NewModel()
 	defer m.Close()

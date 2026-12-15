@@ -18,10 +18,10 @@ class BoundsTest(unittest.TestCase):
                 championship.freeze_bounds(Path(directory)),
                 championship.BOUNDS_LOCK.read_text(),
             )
-            championship.verify_lock(Path(directory), bounds=True)
+            championship.verify_lock(Path(directory), split="bounds")
             (Path(directory) / "mixed31-701-twin.lex").write_text("0")
             with self.assertRaisesRegex(ValueError, "changed"):
-                championship.verify_lock(Path(directory), bounds=True)
+                championship.verify_lock(Path(directory), split="bounds")
         old = championship.population() | championship.blind_population()
         draws = championship.bounds_population()
         self.assertEqual(len(draws), 24)

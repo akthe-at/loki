@@ -324,6 +324,8 @@ def decode(raw: str) -> tuple[dict, list[dict], list[int] | None, int, int]:
             "counts",
         ):
             _telemetry(extra, tag, data)
+        elif tag == "final_bound":
+            extra["final_bound"] = int(data[0])
         elif tag == "prefix":
             extra["proven_goals"] = int(data[0])
         elif tag == "lp":
@@ -642,7 +644,7 @@ def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict
     rows, events, errors = [], [], []
     if "strategy" in jobs[0]:
         split = jobs[0]["split"]
-        championship.verify_lock(root, blind=split == "blind", bounds=split == "bounds")
+        championship.verify_lock(root, split=split)
     for job in jobs:
         uid = job["id"]
         try:
@@ -743,11 +745,7 @@ def main() -> None:
             .splitlines()[0],
             "python": sys.version,
             "ortools": ortools.__version__,
-            "championship": 3
-            if jobs[0]["split"] == "bounds"
-            else 2
-            if jobs[0]["split"] == "blind"
-            else championship.VERSION
+            "championship": championship.version(jobs[0]["split"])
             if args.suite in championship.SUITES
             else None,
             "generator": cases.VERSION,

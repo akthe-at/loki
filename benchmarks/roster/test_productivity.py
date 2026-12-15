@@ -19,7 +19,7 @@ class ProductivityTest(unittest.TestCase):
             root = Path(directory)
             lock = championship.freeze(root, blind=True)
             self.assertEqual(lock, championship.BLIND_LOCK.read_text())
-            championship.verify_lock(root, blind=True)
+            championship.verify_lock(root, split="blind")
             for name in ("mixed31-607", "weighted-607"):
                 base = json.loads((root / f"{name}.json").read_text())
                 twin = json.loads((root / f"{name}-twin.json").read_text())
@@ -31,7 +31,7 @@ class ProductivityTest(unittest.TestCase):
                 self.assertEqual(base["case"], twin["case"])
             (root / "mixed31-607-twin.lex").write_text("1")
             with self.assertRaisesRegex(ValueError, "changed"):
-                championship.verify_lock(root, blind=True)
+                championship.verify_lock(root, split="blind")
         old = {x[2] for x in championship.population().values()}
         draws = championship.blind_population()
         self.assertTrue(old.isdisjoint({x[2] for x in draws.values()}))

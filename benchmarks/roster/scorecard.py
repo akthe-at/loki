@@ -34,6 +34,13 @@ def _reference(rows: list[dict]) -> int | None:
         if row["upper"] is not None:
             require(-row["upper"] <= best[0], ("bound", row["id"]))
         k = row.get("proven_goals", int(row["status"] == "optimal"))
+        if "final_bound" in row:
+            require(
+                k >= len(best) - 1 and row["final_bound"] <= best[-1],
+                ("invalid final bound", row["id"]),
+            )
+            if k == len(best):
+                require(row["final_bound"] == best[-1], "unmatched final proof")
         require(_vector(row)[:k] == best[:k], ("prefix", row["id"]))
     return min((r["upper"] for r in witnesses if r["upper"] is not None), default=None)
 
@@ -248,12 +255,53 @@ def _prefix(row: dict, goal: int, *, halve: bool) -> list:
     return result
 
 
+def _check_partition_starts(rows: list[dict], history: dict) -> None:
+    """Require an identical first incumbent before the probe."""
+    branch = any(r.get("entry") == "branch/adaptive" for r in rows)
+    reference = "partition/adaptive" if branch else "bounds/adaptive"
+    candidate = "branch/adaptive" if branch else "partition/adaptive"
+    base = {r["block"]: r for r in rows if r.get("entry") == reference}
+    for r in rows:
+        if r.get("entry") != candidate or not r["work_limit"]:
+            continue
+        other = base[r["block"]]
+        for field in ("sha256", "mode", "work_limit", "seed", "first_work"):
+            require(r[field] == other[field], ("different start", field, r["name"]))
+        require(history[r["id"]][:1] == history[other["id"]][:1], "first incumbent")
+        if branch:
+            prefix = max(0, len(_vector(other)) - 1)
+            require(
+                _vector(r)[:prefix] == _vector(other)[:prefix], "earlier priorities"
+            )
+            require(
+                min(prefix, r.get("proven_goals", 0))
+                == min(prefix, other.get("proven_goals", 0)),
+                "prefix proof",
+            )
+            require(
+                [e for e in history[r["id"]] if (e[2] or 0) < prefix]
+                == [e for e in history[other["id"]] if (e[2] or 0) < prefix],
+                "earlier events",
+            )
+            for row in (r, other):
+                require(
+                    "vector" not in row
+                    or row.get("proven_goals", 0) < prefix
+                    or "final_bound" in row,
+                    "missing final bound",
+                )
+        if r["mode"] == "first" or "vector" not in r:
+            for field in ("work", "decisions", "conflicts", "status", "upper"):
+                require(r[field] == other[field], ("inactive partition", field))
+
+
 def check_interventions(rows: list[dict], events: list[dict]) -> None:
     """Reject divergent work, starts or earlier priorities before an intervention."""
     base = {r["block"]: r for r in rows if r.get("config") == "last"}
     history = defaultdict(list)
     for e in events:
         history[e["id"]].append((e["cost"], e.get("vector"), e.get("prefix")))
+    _check_partition_starts(rows, history)
     starts = {}
     for r in rows:
         if r.get("config") == "adaptive" and r["work_limit"]:
@@ -388,6 +436,12 @@ def render(root: Path, rows: list[dict]) -> str:
             ref[r["block"], "last"] = r
         if r["entry"] in ("guided/adaptive", "guided-full/adaptive"):
             ref[r["block"], "adaptive"] = r
+    entries = {r["entry"] for r in rows}
+    reference = "adaptive"
+    if "branch/adaptive" in entries:
+        reference = "partition/adaptive"
+    elif "partition/adaptive" in entries:
+        reference = "bounds/adaptive"
     lines = [
         "# Championship scorecard",
         "",
@@ -397,7 +451,7 @@ def render(root: Path, rows: list[dict]) -> str:
         "Scores maximize the first priority. Vectors minimize all entries.",
         "",
         "|Family|Cap|Mode|Entry|N|Witnesses|Complete|Limits|vs default|vs matched|"
-        "vs native|vs last|vs adaptive|Initial|Final|First|Gain delay|Within 1|"
+        f"vs native|vs last|vs {reference}|Initial|Final|First|Gain delay|Within 1|"
         "At bound|Best|Proof|"
         "At last vector|First final LNS gain|Process ms|Peak KiB|",
         "|" + "---|" * 25,
@@ -412,7 +466,7 @@ def render(root: Path, rows: list[dict]) -> str:
         ]
         cells.extend(
             _paired(runs, ref, e)
-            for e in ("default", "matched", "native", "last", "adaptive")
+            for e in ("default", "matched", "native", "last", reference)
         )
         cells.extend(
             ", ".join(_cell(r[k]) for r in runs) for k in ("first_score", "score")
@@ -422,7 +476,8 @@ def render(root: Path, rows: list[dict]) -> str:
     lines.extend(["", *_adaptation(rows)])
     fields = (
         "id name seed entry cap_ms work_limit mode status initial_vector initial_gap "
-        "score vector upper gap proven_goals reference_upper first_checked_ms "
+        "score vector upper gap proven_goals final_bound reference_upper "
+        "first_checked_ms "
         "build_ms presolve_ns setup_ns root_ns first_work first_reported_ms "
         "first_gain_ms gain_ms within_1_ms within_0_ms best_ms proof_ms solve_ms "
         "process_ms peak_kib conflicts decisions restarts work phase_choices "

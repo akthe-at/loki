@@ -526,6 +526,30 @@ class TestLimits(unittest.TestCase):
             self.assertEqual(m.objective_value(), -3)
             self.assertEqual(m.objective_bound(), -3)
 
+    def test_partition_profile(self) -> None:
+        """Cover both groups before selecting the cheapest alternative."""
+        with Model() as m:
+            a, b, c, d = [m.new_bool() for _ in range(4)]
+            m.add_linear([a, b], "<=", 1)
+            m.add_linear([c, d], "<=", 1)
+            goals = [Goal([-a, -b, -c, -d]), Goal([b, d])]
+            self.assertEqual(m.minimize_lex(goals, profile="partition"), Result.SAT)
+            self.assertEqual((m.goal_value(0), m.goal_value(1)), (2, 0))
+            self.assertTrue(m.optimal())
+
+    def test_branch_profile(self) -> None:
+        """Read the conditional bound and reject it after a model change."""
+        with Model() as m:
+            a, b, c = [m.new_bool() for _ in range(3)]
+            m.add_exactly_one([a, b, c])
+            goals = [Goal([a]), Goal([a, b, c], [-9, -2, -5])]
+            self.assertEqual(m.minimize_lex(goals, profile="branch"), Result.SAT)
+            self.assertEqual((m.objective_bound(), m.final_bound()), (0, -5))
+            self.assertTrue(m.optimal())
+            m.new_bool()
+            with self.assertRaises(LokiError):
+                m.final_bound()
+
     def test_adaptive_profile(self) -> None:
         """Adaptive ranked optimization respects the work limit."""
         with Model() as m:

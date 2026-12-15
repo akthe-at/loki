@@ -162,6 +162,16 @@ static void ranked_goals(void) {
     check(loki_minimize_lex(m, goals, 2, &opts) == LOKI_SAT && loki_optimal(m) == 1,
           "bounds ranked proof");
     check(loki_goal_value(m, 1, &v1) == LOKI_OK && v1 == 1, "bounds second priority");
+    opts.profile = LOKI_PROFILE_PARTITION;
+    check(loki_minimize_lex(m, goals, 2, &opts) == LOKI_SAT && loki_optimal(m) == 1,
+          "partition profile supports integer goals");
+    check(loki_goal_value(m, 1, &v1) == LOKI_OK && v1 == 1, "partition second priority");
+    opts.profile = LOKI_PROFILE_BRANCH;
+    check(loki_minimize_lex(m, goals, 2, &opts) == LOKI_SAT, "branch profile");
+    check(loki_final_bound(m, &bound) == LOKI_OK && bound == 1, "final ranked bound");
+    check(loki_final_bound(m, NULL) == LOKI_ERR_NULL, "null bound");
+    loki_new_bool(m);
+    check(loki_final_bound(m, &bound) == LOKI_ERR_NO_SOLUTION, "stale bound");
     loki_model_free(m);
 }
 
