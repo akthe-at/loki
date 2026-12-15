@@ -28,6 +28,7 @@ FAMILIES = (
 )
 CONTROL = ("tiny", "locks", "qualification", "rest", "overload", "easy480", "short480")
 IMPOSSIBLE = {"locks", "qualification", "rest", "overload"}
+PREFERENCE_LOCK = Path(__file__).with_name("preference.sha256")
 MONTHLY_LOCK = Path(__file__).with_name("monthly.sha256")
 BOUNDS_LOCK = Path(__file__).with_name("bounds.sha256")
 BLIND_LOCK = Path(__file__).with_name("productivity.sha256")
@@ -262,16 +263,25 @@ def bounds_population() -> dict:
 
 def monthly_population() -> dict:
     """Version 4 adds independent monthly draws and both ordering twins."""
-    entries = _holdout((811, 821, 829), "monthly")
-    for base in (839, 853, 857):
+    return _months((811, 821, 829, 839, 853, 857), "monthly")
+
+
+def preference_population() -> dict:
+    """Version 5 reserves fresh ranked months and controls for final bounds."""
+    return _months((907, 911, 919, 929, 937, 941), "preference")
+
+
+def _months(bases: tuple[int, ...], split: str) -> dict:
+    entries = _holdout(bases[:3], split)
+    for base in bases[3:]:
         for kind in ("mixed28", "mixed31"):
             entries[f"{kind}-{base}"] = (
-                "monthly",
+                split,
                 kind,
                 base * 100 + FAMILIES.index(kind),
             )
     for kind in ("mixed28", "mixed31"):
-        for base in (811, 839):
+        for base in (bases[0], bases[3]):
             name = f"{kind}-{base}"
             entries[f"{name}-twin"] = entries[name]
     return entries
