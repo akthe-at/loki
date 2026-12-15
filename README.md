@@ -318,6 +318,8 @@ odin run examples/knapsack      # load a van for the most money: integer amounts
 
 ### tests and benchmarks
 
+The [three-site ED benchmark](benchmarks/roster/README.md#three-site-ed) compares Loki and CP-SAT on 26 weeks of synthetic staffing for 70 physicians.
+
 ```sh
 odin test . -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true     # internals
 odin test tests -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true # public API

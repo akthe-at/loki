@@ -101,6 +101,10 @@ def annotate(rows: list[dict], events: list[dict]) -> None:
                 None,
             )
         log = history[r["id"]]
+        if "greedy_score" in r:
+            r["beat_greedy_ms"] = next(
+                (e["ms"] for e in log if -e["cost"] > r["greedy_score"]), None
+            )
         if len(log) > 1:
             r["first_gain_ms"] = log[1]["ms"]
         if r.get("lp_work") is not None:
@@ -438,7 +442,9 @@ def render(root: Path, rows: list[dict]) -> str:
             ref[r["block"], "adaptive"] = r
     entries = {r["entry"] for r in rows}
     reference = "adaptive"
-    if "branch/adaptive" in entries:
+    if "native-direct" in entries:
+        reference = "native-direct"
+    elif "branch/adaptive" in entries:
         reference = "partition/adaptive"
     elif "partition/adaptive" in entries:
         reference = "bounds/adaptive"
@@ -486,6 +492,8 @@ def render(root: Path, rows: list[dict]) -> str:
         "first_lns_work after_ms at_last_ms reused main_reused "
         "main_improvements main_gain"
     ).split()
+    if rows[0]["split"] == "ed":
+        fields.extend(["hour_range", "retained", "greedy_score", "beat_greedy_ms"])
     lines.extend(
         [
             "",

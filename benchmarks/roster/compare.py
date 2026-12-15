@@ -22,12 +22,18 @@ for before, after in zip(old, new, strict=True):
         if before[key] != after[key]:
             msg = f"mismatched {key} in {after['id']}"
             raise ValueError(msg)
+    population = after["split"]
+    if population == "ed":
+        if before["entry"] != after["entry"]:
+            msg = f"mismatched ED strategy in {after['id']}"
+            raise ValueError(msg)
+        population = f"{after['family']}/{after['entry']}"
     result = compare(after, before)
     if result < 0:
         print("Regression", after["name"], after["id"], before["score"], after["score"])
     metric = "first_checked_ms" if after["mode"] == "first" else "proof_ms"
     ratio = after[metric] / before[metric] if before[metric] and after[metric] else None
-    groups[after["split"], after["mode"], after["cap_ms"]].append((result, ratio))
+    groups[population, after["mode"], after["cap_ms"]].append((result, ratio))
 
 print("Set mode cap_ms W/T/L median new/old time on pairs finishing both")
 for key, pairs in groups.items():
