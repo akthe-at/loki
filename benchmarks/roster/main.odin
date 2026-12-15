@@ -129,6 +129,9 @@ main :: proc() {
 			s.initial_search = .Coefficients
 		case "relaxation":
 			s.initial_search = .Relaxation
+		case "bounds":
+			loki.search_adaptive_profile(&s, 1 if os.args[11] == "-" else 3)
+			s.lp_bounds = .Adaptive
 		case "guided", "guided-presolve", "guided-full":
 			s.initial_search = .Selective if os.args[11] == "-" else .Relaxation
 			if os.args[10] != "guided" {s.presolve = true}
@@ -137,6 +140,26 @@ main :: proc() {
 			s.initial_search = .Selective
 		case "strong":
 			s.initial_search = .Selective; s.lp_root = .Full
+		case "lp-clauses", "lp-clauses-full":
+			s.initial_search = .Selective
+			s.lp_bounds = .Clauses
+			if os.args[10] == "lp-clauses-full" {s.lp_root = .Full}
+		case "ranked-clauses", "ranked-two":
+			s.initial_search = .Relaxation
+			s.presolve = true
+			s.lp_root = .Full
+			if os.args[10] == "ranked-clauses" {s.lp_bounds = .Clauses}
+			if os.args[10] == "ranked-two" {s.linearization_level = 2}
+		case "clause-rows":
+			s.initial_search = .Selective
+			// Keep SAT clauses and expose their nonbinary disjunctions to level 1.
+			for clause in m.formula.clauses {
+				if len(clause) > 2 {loki.add_linear(&m, clause, nil, .Ge, 1)}
+			}
+		case "level-two", "level-two-full":
+			s.initial_search = .Selective
+			s.linearization_level = 2
+			if os.args[10] == "level-two-full" {s.lp_root = .Full}
 		case "reduced":
 			s.initial_search = .Selective; s.presolve = true
 		case "objective":
@@ -157,7 +180,11 @@ main :: proc() {
 	}
 	if len(os.args) >= 10 {
 		s.on_lns_round = record_round
-		switch os.args[7] {
+		policy := os.args[7]
+		if champ && policy == "adaptive" {
+			policy = "short" if os.args[11] == "-" else "reset-short-free-alternatives-advice"
+		}
+		switch policy {
 		case "portfolio":
 		case "keep", "repeat", "keep-repeat", "last":
 			s.lns_final_only = os.args[7] == "last"
@@ -183,12 +210,12 @@ main :: proc() {
 		     "reset-short-free-alternatives-advice":
 			s.lns_final_only, s.lns_keep_size, s.lns_repeat = true, true, true
 			s.lns_tuning = {
-				relaxation     = strings.contains(os.args[7], "advice"),
-				alternatives   = strings.contains(os.args[7], "alternatives"),
-				start_fraction = 0.1 if strings.contains(os.args[7], "narrow") else 0.5 if strings.contains(os.args[7], "reset") else 0,
-				halve          = os.args[7] == "halve",
-				short          = strings.contains(os.args[7], "short"),
-				free_integers  = strings.contains(os.args[7], "free"),
+				relaxation     = strings.contains(policy, "advice"),
+				alternatives   = strings.contains(policy, "alternatives"),
+				start_fraction = 0.1 if strings.contains(policy, "narrow") else 0.5 if strings.contains(policy, "reset") else 0,
+				halve          = policy == "halve",
+				short          = strings.contains(policy, "short"),
+				free_integers  = strings.contains(policy, "free"),
 			}
 		case "off":
 			s.no_lns = true

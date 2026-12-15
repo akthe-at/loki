@@ -103,7 +103,7 @@ capi_options_are_checked :: proc(t: ^testing.T) {
 		opt({max_conflicts = -1}),
 		opt({initial_search = -1}),
 		opt({initial_search = 4}),
-		opt({profile = 4}),
+		opt({profile = 5}),
 		opt({profile = -1}),
 	}
 	for &o in bad {
@@ -160,6 +160,12 @@ capi_adaptive_options :: proc(t: ^testing.T) {
 		for s in ([]loki.Search{single, ranked}) {
 			testing.expect(t, s.lns_final_only && s.lns_keep_size && s.lns_repeat && s.seed == 1)
 		}
+		testing.expect_value(t, ranked.lp_bounds, .Default)
+		o.profile = PROFILE_BOUNDS
+		strong: loki.Search
+		testing.expect_value(t, read_options(nil, #procedure, &o, &strong, 3), OK)
+		testing.expect_value(t, strong.lp_bounds, .Adaptive)
+		testing.expect_value(t, strong.lns_tuning, ranked.lns_tuning)
 		o.initial_search = INITIAL_COEFFICIENTS
 		override: loki.Search
 		testing.expect_value(t, read_options(nil, #procedure, &o, &override, 2), OK)
@@ -190,7 +196,7 @@ capi_optimal_and_bound :: proc(t: ^testing.T) {
 	testing.expect_value(t, loki_add_int_linear(h, raw_data(vars), nil, 2, GE, 4), OK)
 
 	// Each profile finds and proves the same optimum.
-	for profile in ([]i32{PROFILE_DEFAULT, PROFILE_COVERAGE, PROFILE_FULL_ROOT, PROFILE_ADAPTIVE}) {
+	for profile in ([]i32{PROFILE_DEFAULT, PROFILE_COVERAGE, PROFILE_FULL_ROOT, PROFILE_ADAPTIVE, PROFILE_BOUNDS}) {
 		o := opt({profile = profile, seed = 7})
 		testing.expect_value(
 			t,

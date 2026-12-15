@@ -528,7 +528,8 @@ def _check_rounds(job: dict, rounds: list[dict]) -> None:
         "off": set(),
         "portfolio": {"Random_Variables", "Random_Constraints", "Constraint_Graph"},
     }
-    for config in ("keep", "repeat", "keep-repeat", "last", *championship.EXPERIMENTS):
+    feedback = ("adaptive", "keep", "repeat", "keep-repeat", "last")
+    for config in (*feedback, *championship.EXPERIMENTS):
         allowed[config] = allowed["portfolio"]
     kinds = {"Groups"} if job["group"] else allowed[job["config"]]
     previous = 0
@@ -640,7 +641,8 @@ def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict
     """Account for every trial and verify the saved summaries on replay."""
     rows, events, errors = [], [], []
     if "strategy" in jobs[0]:
-        championship.verify_lock(root, blind=jobs[0]["split"] == "blind")
+        split = jobs[0]["split"]
+        championship.verify_lock(root, blind=split == "blind", bounds=split == "bounds")
     for job in jobs:
         uid = job["id"]
         try:
@@ -741,7 +743,9 @@ def main() -> None:
             .splitlines()[0],
             "python": sys.version,
             "ortools": ortools.__version__,
-            "championship": 2
+            "championship": 3
+            if jobs[0]["split"] == "bounds"
+            else 2
             if jobs[0]["split"] == "blind"
             else championship.VERSION
             if args.suite in championship.SUITES

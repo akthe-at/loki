@@ -1942,3 +1942,95 @@ lp_root_policies :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+lp_lazy_clause_bound :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	a, b, c := new_bool_var(&m), new_bool_var(&m), new_bool_var(&m)
+	add_clause(&m, a, lit_not(a), c)
+	add_clause(&m, a, lit_not(b), a, c)
+	gb := goal_bound_make(&m, {lits = {a, lit_not(b), c}, weights = {5, 3, 4}})
+	for enabled in ([2]bool{false, true}) {
+		s := solver_make(&m.formula)
+		defer solver_destroy(&s)
+		s.lp_objective = i32(gb.slack)
+		s.lp_clauses = enabled
+		lp_init(&s)
+		s.lp_ready = true
+		testing.expect_value(t, len(s.lp_waiting), int(enabled))
+		testing.expect_value(t, propagate(&s), NO_REASON)
+		testing.expect_value(t, lp_propagate(&s), NO_REASON)
+		testing.expect_value(t, propagate(&s), NO_REASON)
+		testing.expect_value(t, gb.low + s.int_lb[gb.slack], 3 if enabled else 0)
+		testing.expect(t, !s.lp_cut_round_done)
+	}
+}
+
+@(test)
+lp_bound_selection :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	a, b, c := new_bool_var(&m), new_bool_var(&m), new_bool_var(&m)
+	add_clause(&m, a, b)
+	flat := goal_bound_make(&m, {lits = {a, b, c}, weights = {-3, 0, 3}})
+	weighted := goal_bound_make(&m, {lits = {a, b, c}, weights = {-3, 0, 2}})
+	mixed := goal_bound_make(&m, {lits = {a, b}, weights = {2, 3}, vars = {flat.slack}})
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+	search := Search {
+		lp_bounds = .Adaptive,
+	}
+	lp_configure_bounds(&s, &search, {flat})
+	testing.expect(t, !s.lp_clauses && s.linearization_level == 1)
+	lp_configure_bounds(&s, &search, {mixed})
+	testing.expect(t, !s.lp_clauses && s.linearization_level == 1)
+	lp_configure_bounds(&s, &search, {flat, weighted})
+	testing.expect(t, s.lp_clauses && s.linearization_level == 1)
+	lp_init(&s)
+	testing.expect(t, !s.lp_extra_rows)
+	base := solver_make(&m.formula)
+	defer solver_destroy(&base)
+	lp_init(&base)
+	testing.expect_value(t, deterministic_time(&s), deterministic_time(&base))
+	testing.expect_value(t, len(s.lp_waiting), len(base.lp_waiting))
+	for level in 0 ..= 2 {
+		other := solver_make(&m.formula)
+		defer solver_destroy(&other)
+		lp_configure_bounds(&other, &search, {weighted})
+		testing.expect(t, other.lp_clauses && other.linearization_level == 2)
+		explicit := Search {
+			linearization_level = level,
+			lp_bounds           = .Adaptive,
+		}
+		lp_configure_bounds(&other, &explicit, {weighted})
+		testing.expect(t, !other.lp_clauses && other.linearization_level == level)
+	}
+}
+
+@(test)
+lp_priority_refresh_once :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	a, b, c := new_bool_var(&m), new_bool_var(&m), new_bool_var(&m)
+	add_clause(&m, a, b, c)
+	gb := goal_bound_make(&m, {lits = {a, b, c}})
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+	s.lp_clauses = true
+	s.lp_objective = i32(gb.slack)
+	lp_init(&s)
+	testing.expect(t, s.lp_extra_rows)
+	testing.expect_value(t, propagate(&s), NO_REASON)
+	new_decision_level(&s)
+	s.lp.work = 1_000_000_000 // above the LP grace allowance
+	testing.expect_value(t, lp_propagate(&s), NO_REASON)
+	testing.expect_value(t, s.lp_calls, 0)
+	s.lp_refresh = true
+	testing.expect_value(t, lp_propagate(&s), NO_REASON)
+	testing.expect(t, !s.lp_refresh && s.lp_root_end == 0)
+	testing.expect_value(t, propagate(&s), NO_REASON)
+	testing.expect_value(t, lp_propagate(&s), NO_REASON)
+	testing.expect_value(t, s.lp_calls, 1)
+	testing.expect_value(t, s.int_lb[gb.slack], 1)
+}

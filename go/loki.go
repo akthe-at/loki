@@ -410,6 +410,8 @@ const (
 	// a full root LP and relaxation guidance. Explicit initial modes override
 	// the initial guidance.
 	ProfileAdaptive Profile = C.LOKI_PROFILE_ADAPTIVE
+	// ProfileBounds adds stronger LP bounds for weighted Boolean and ranked goals.
+	ProfileBounds Profile = C.LOKI_PROFILE_BOUNDS
 )
 
 // InitialSearch guides optimization of the first goal. The profile's

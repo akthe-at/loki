@@ -181,6 +181,9 @@ void loki_stop_free(loki_stop *s);
  * relaxation guidance and a wider choice of replacements. An explicit
  * nonzero initial_search overrides only the initial guidance. */
 #define LOKI_PROFILE_ADAPTIVE 3
+/* Adaptive search with stronger LP bounds for unequal Boolean weights
+ * and ranked objectives. */
+#define LOKI_PROFILE_BOUNDS 4
 
 /* Initial guidance for the first objective. Profiles remain in effect,
  * including the coverage profile's persistent LP guidance. */

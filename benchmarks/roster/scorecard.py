@@ -40,6 +40,7 @@ def _reference(rows: list[dict]) -> int | None:
 
 def check_claims(rows: list[dict]) -> dict:
     """Reject contradictory proofs before reporting or accepting replay."""
+    _check_bound_stops(rows)
     groups = defaultdict(list)
     for r in rows:
         groups[
@@ -54,6 +55,24 @@ def check_claims(rows: list[dict]) -> dict:
     ):
         _check_priority_scope(rows)
     return bounds
+
+
+def _check_bound_stops(rows: list[dict]) -> None:
+    """Pair deterministic stop-at-first runs with their full searches."""
+    pairs = defaultdict(dict)
+    for r in rows:
+        if r.get("config") == "adaptive" and r["work_limit"]:
+            key = r["name"], r["entry"], r["seed"], r["work_limit"]
+            require(r["mode"] not in pairs[key], ("duplicate stop", key))
+            pairs[key][r["mode"]] = r
+    for key, pair in pairs.items():
+        require(pair.keys() == {"first", "solve"}, ("missing stop", key))
+        first, full = pair["first"], pair["solve"]
+        for field in ("sha256", "first_work", "first_score"):
+            require(first[field] == full[field], ("different start", key, field))
+        if first["score"] is not None:
+            require(first["score"] == full["first_score"], ("late stop", key))
+            require(full["upper"] <= first["upper"], ("weaker bound", key))
 
 
 def annotate(rows: list[dict], events: list[dict]) -> None:
@@ -235,7 +254,14 @@ def check_interventions(rows: list[dict], events: list[dict]) -> None:
     history = defaultdict(list)
     for e in events:
         history[e["id"]].append((e["cost"], e.get("vector"), e.get("prefix")))
+    starts = {}
     for r in rows:
+        if r.get("config") == "adaptive" and r["work_limit"]:
+            key = r["name"], r["entry"], r["seed"], r["work_limit"]
+            first = history[r["id"]][:1]
+            require(
+                starts.setdefault(key, first) == first, ("changed first vector", key)
+            )
         if r.get("config") not in championship.EXPERIMENTS or not r["work_limit"]:
             continue
         ref = base[r["block"]]
@@ -360,6 +386,8 @@ def render(root: Path, rows: list[dict]) -> str:
     for r in rows:
         if r["config"] == "last":
             ref[r["block"], "last"] = r
+        if r["entry"] in ("guided/adaptive", "guided-full/adaptive"):
+            ref[r["block"], "adaptive"] = r
     lines = [
         "# Championship scorecard",
         "",
@@ -369,9 +397,10 @@ def render(root: Path, rows: list[dict]) -> str:
         "Scores maximize the first priority. Vectors minimize all entries.",
         "",
         "|Family|Cap|Mode|Entry|N|Witnesses|Complete|Limits|vs default|vs matched|"
-        "vs native|vs last|Initial|Final|First|Gain delay|Within 1|At bound|Best|Proof|"
+        "vs native|vs last|vs adaptive|Initial|Final|First|Gain delay|Within 1|"
+        "At bound|Best|Proof|"
         "At last vector|First final LNS gain|Process ms|Peak KiB|",
-        "|" + "---|" * 24,
+        "|" + "---|" * 25,
     ]
     for key, runs in groups.items():
         cells = [
@@ -382,7 +411,8 @@ def render(root: Path, rows: list[dict]) -> str:
             sum(r["cause"] == "limit" for r in runs),
         ]
         cells.extend(
-            _paired(runs, ref, e) for e in ("default", "matched", "native", "last")
+            _paired(runs, ref, e)
+            for e in ("default", "matched", "native", "last", "adaptive")
         )
         cells.extend(
             ", ".join(_cell(r[k]) for r in runs) for k in ("first_score", "score")

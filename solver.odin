@@ -234,7 +234,7 @@ Solver :: struct {
 	lp_root_loaded:         bool, // .Full root policies: the waiting rows are in
 	lp_root_spent:          int, // .Full root policies: LP work spent at level 0
 	lp_root_allowance:      int, // .Full root policies: the LP work level 0 may take (see lp_root_allowance)
-	lp_root_end:            int, // the LP work this level-0 call stops at, or 0
+	lp_root_end:            int, // the LP work this call stops at, or 0
 	lp_time:                time.Duration, // spent in the LP since the solver was made (wall clock; only reported)
 	lp_stats:               LP_Stats,
 	lp_prunes:              int, // LP solves that found a conflict or tightened a bound
@@ -248,6 +248,9 @@ Solver :: struct {
 	reduce_inc:             int,
 	minimize:               Minimize_Mode,
 	linearization_level:    int, // 0: no LP; 1 (default): an LP over every sum when there are integer constraints (an objective is one); 2: also when every sum is Boolean
+	lp_extra_rows:          bool, // clause rows added at level 1
+	lp_refresh:             bool, // one LP call at the next goal
+	lp_clauses:             bool, // opt in to extra clause rows and setup accounting
 	lp_phase:               bool, // try each Boolean first at the value the LP's last optimum gives it (see lp_decision); off by default
 	lp_root:                LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy); .Capped by default
 	// Limits

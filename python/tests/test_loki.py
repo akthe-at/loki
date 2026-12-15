@@ -478,7 +478,7 @@ class TestLimits(unittest.TestCase):
         with Model() as m:
             x, y = m.new_int(0, 5), m.new_int(0, 5)
             m.add_int_linear([x, y], ">=", 4)
-            for profile in ("default", "coverage", "full_root", "adaptive"):
+            for profile in ("default", "coverage", "full_root", "adaptive", "bounds"):
                 r = m.minimize(int_vars=[x, y], coefs=[3, 2], profile=profile, seed=5)
                 self.assertEqual(r, Result.SAT)
                 self.assertEqual(m.objective_value(), 8)
@@ -514,6 +514,17 @@ class TestLimits(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     m.minimize([a], initial_search="other")
                 self.assertEqual(m.search_stats(), stats)
+
+    def test_bounds_profile(self) -> None:
+        """A negated choice with negative rewards has a negative upper bound."""
+        with Model() as m:
+            a, b, c = m.new_bool(), m.new_bool(), m.new_bool()
+            m.add_clause([a, -b, c])
+            result = m.maximize([a, -b, c], [-5, -3, -4], profile="bounds")
+            self.assertEqual(result, Result.SAT)
+            self.assertTrue(m.optimal())
+            self.assertEqual(m.objective_value(), -3)
+            self.assertEqual(m.objective_bound(), -3)
 
     def test_adaptive_profile(self) -> None:
         """Adaptive ranked optimization respects the work limit."""

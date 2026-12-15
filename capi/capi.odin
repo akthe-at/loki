@@ -47,6 +47,7 @@ PROFILE_DEFAULT :: 0
 PROFILE_COVERAGE :: 1 // see loki.search_coverage_profile
 PROFILE_FULL_ROOT :: 2
 PROFILE_ADAPTIVE :: 3
+PROFILE_BOUNDS :: 4
 
 // Stable C values, independent of the internal enum order.
 INITIAL_DEFAULT :: 0
@@ -585,21 +586,9 @@ read_options :: proc(
 	case PROFILE_FULL_ROOT:
 		search.presolve = true
 		search.lp_root = .Full
-	case PROFILE_ADAPTIVE:
-		if goal_count > 0 {
-			search.initial_search = .Selective
-			search.lns_final_only, search.lns_keep_size, search.lns_repeat = true, true, true
-			search.lns_tuning.short = true
-			if goal_count > 1 {
-				search.initial_search = .Relaxation
-				search.presolve = true
-				search.lp_root = .Full
-				search.lns_tuning.start_fraction = 0.5
-				search.lns_tuning.free_integers = true
-				search.lns_tuning.alternatives = true
-				search.lns_tuning.relaxation = true
-			}
-		}
+	case PROFILE_ADAPTIVE, PROFILE_BOUNDS:
+		loki.search_adaptive_profile(search, goal_count)
+		if opts.profile == PROFILE_BOUNDS && goal_count > 0 {search.lp_bounds = .Adaptive}
 	case:
 		return fail(h, ERR_ARGUMENT, caller, "unknown profile %d", opts.profile)
 	}

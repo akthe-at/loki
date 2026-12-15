@@ -110,6 +110,7 @@ If you want more control (settings like restarts, phase saving or clause minimiz
 | `LOKI_INITIAL_SELECTIVE` | `InitialSelective` | `initial_search="selective"` | Use LP guidance selectively |
 | `LOKI_PROFILE_FULL_ROOT` | `ProfileFullRoot` | `profile="full_root"` | Presolve and a full root LP |
 | `LOKI_PROFILE_ADAPTIVE` | `ProfileAdaptive` | `profile="adaptive"` | Guided search and short neighborhoods on the final goal |
+| `LOKI_PROFILE_BOUNDS` | `ProfileBounds` | `profile="bounds"` | Adaptive search with stronger LP bounds for weighted Boolean and ranked goals |
 
 Read optimization statistics with `loki_get_search_stats`, `m.SearchStats()` or `m.search_stats()`.
 Check the solution count before reading the first objective.
