@@ -20,6 +20,14 @@ python3 benchmarks/roster/compare.py bench/roster/baseline.jsonl build/candidate
 
 Open build/candidate/report.md for the paired results. The last command compares Loki with your saved synthetic results. A time ratio below 1 means the new run finished sooner. Check individual score losses first. Compare timings on the same machine with similar load. For a default change rerun the old build as a control, alternate order, and declare limits for coverage, churn and timing before looking at fresh holdout data. The published seeds are now regression fixtures.
 
+## Three-site ED
+
+`scripts/roster-bench.sh champ-ed build/ed` runs three frozen 26-week calendars with 70 synthetic physicians, 2,548 shifts and 22,386 hours across Site A, Site B and Site C. Each solver gets one worker and ten seconds per trial. Replay with `scripts/roster-bench.sh replay build/ed`.
+
+Every shift needs one eligible, available physician. The synthetic limits are 12 hours of rest across sites, three starts per Monday–Sunday week, 40 shifts, 14 overnights and 12 weekend starts. Hours trials add 288–351 hours per person. Preference trials award one point for a preferred site and two for a preferred eight-hour start window.
+
+Warm runs suggest the first 24 weeks of a greedy roster and number those choices first. All assignments remain free. The report compares preference scores against the full greedy roster. Feasibility times use solver return. Use `champ-ed-starts` to isolate hints and ordering, `champ-ed-direct` to skip presolve and LP, or `champ-ed-smoke` for a one-second check.
+
 ## What runs
 
 - Tiny enumerates five two-person cases, tests seven corruptions and an alternate optimum, then checks both adapters. Full cover requires A on day and B on night. Losing B makes full cover impossible and leaves one slot achievable with vacancies.
@@ -38,7 +46,7 @@ Loki's first reported time comes from Search.first_incumbent_time. CP-SAT uses c
 
 Wins rank witness coverage then completion, with coverage alone for first runs. Summary times use every trial in the named group, including repeats. Unfinished trials count beyond the cap for nearest-rank p95. Read the individual rows for small samples. The comparison command excludes local cases and checks ordered input hashes, limits, modes and seeds.
 
-## Lesson 20 baseline
+## Original baseline
 
 Linux x86-64 i5-1135G7, Odin dev-2026-12 709b1cf speed build, Loki e40bfae with benchmark working diff, Python 3.13.18, OR-Tools 9.15.6755. This summary covers 98 synthetic trials. Raw runs and the machine-specific reference stay in ignored directories. The comparison script excludes local Continuum trials from both inputs.
 

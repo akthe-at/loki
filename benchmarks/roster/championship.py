@@ -7,6 +7,7 @@ from pathlib import Path
 from random import Random
 
 import cases
+import ed
 import neighborhoods
 from checks import require
 
@@ -28,6 +29,7 @@ FAMILIES = (
 )
 CONTROL = ("tiny", "locks", "qualification", "rest", "overload", "easy480", "short480")
 IMPOSSIBLE = {"locks", "qualification", "rest", "overload"}
+ED_LOCK = Path(__file__).with_name("ed.sha256")
 PREFERENCE_LOCK = Path(__file__).with_name("preference.sha256")
 MONTHLY_LOCK = Path(__file__).with_name("monthly.sha256")
 BOUNDS_LOCK = Path(__file__).with_name("bounds.sha256")
@@ -333,6 +335,16 @@ def _freeze(root: Path, entries: dict, version: int) -> str:
     return "\n".join(lines) + "\n"
 
 
+def freeze_ed(root: Path) -> str:
+    """Freeze the original calendars, variable IDs, OPB and partial suggestions."""
+    draws = {seed: ed.generate(seed) for seed in ed.SEEDS}
+    lines = []
+    for name, (_, kind, seed) in ed.population().items():
+        ed.write(root, name, draws[seed], kind)
+        lines.append(f"{_digest(root, name)}  {name}")
+    return "\n".join(lines) + "\n"
+
+
 def _digest(root: Path, name: str) -> str:
     paths = sorted(root.glob(f"{name}.*"))
     return hashlib.sha256("".join(cases.digest(p) for p in paths).encode()).hexdigest()
@@ -340,7 +352,9 @@ def _digest(root: Path, name: str) -> str:
 
 def version(split: str) -> int:
     """Identify the locked population for a championship job."""
-    return {"blind": 2, "bounds": 3, "monthly": 4, "preference": 5}.get(split, VERSION)
+    return {"blind": 2, "bounds": 3, "monthly": 4, "preference": 5, "ed": 6}.get(
+        split, VERSION
+    )
 
 
 def verify_lock(root: Path, *, split: str = "control") -> None:
@@ -351,6 +365,7 @@ def verify_lock(root: Path, *, split: str = "control") -> None:
         3: BOUNDS_LOCK,
         4: MONTHLY_LOCK,
         5: PREFERENCE_LOCK,
+        6: ED_LOCK,
     }[version(split)]
     for line in lock.read_text().splitlines():
         expected, name = line.split()
@@ -407,6 +422,9 @@ def _ranked_check(
 
 
 def _population(root: Path, suite: str) -> dict:
+    if suite.startswith("champ-ed"):
+        require(freeze_ed(root) == ED_LOCK.read_text(), "ED population changed")
+        return ed.population()
     blind = suite in (
         "champ-productivity-blind",
         "champ-bounds-cross",
@@ -450,7 +468,11 @@ def plan(root: Path, suite: str) -> list[dict]:
     jobs = []
     block = 0
     for name, (split, kind, seed) in entries.items():
-        schedule = blocks(suite, split, kind)
+        schedule = (
+            ed.blocks(suite, name, kind, seed)
+            if split == "ed"
+            else blocks(suite, split, kind)
+        )
         if suite == "champ-long" and name in ("weighted-503", "mixed28-503"):
             schedule = [(10000, 0, 1, "solve", final_arms(kind))]
         if suite == "champ-productivity-long" and name in (
@@ -480,6 +502,7 @@ def plan(root: Path, suite: str) -> list[dict]:
                     "champ-bounds",
                     "champ-month",
                     "champ-pref",
+                    "champ-ed",
                 )
             ):
                 # Rotate the middle slot as well as reversing order across seeds.
@@ -503,7 +526,9 @@ def plan(root: Path, suite: str) -> list[dict]:
                         "seed": search,
                         "block": block,
                         "mode": mode,
-                        "arm": "cpsat" if strategy in ("matched", "native") else "loki",
+                        "arm": "cpsat"
+                        if strategy in ("matched", "native", "native-direct")
+                        else "loki",
                         "strategy": strategy,
                         "entry": arm,
                         "config": config,
@@ -555,6 +580,10 @@ SELECTORS = (
     *EXPERIMENTS,
 )
 SUITES = (
+    "champ-ed",
+    "champ-ed-smoke",
+    "champ-ed-starts",
+    "champ-ed-direct",
     "champ-pref-screen",
     "champ-pref-repeat",
     "champ-pref-blind",

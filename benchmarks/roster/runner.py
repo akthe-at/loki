@@ -13,6 +13,7 @@ from pathlib import Path
 
 import cases
 import championship
+import ed
 import neighborhoods
 import opb
 from cases import digest, make_input, save
@@ -194,10 +195,20 @@ def run(root: Path, job: dict, n: int) -> dict:
     if "strategy" in job:
         aux = root / (job["name"] + ".lex")
         cmd.append(job["strategy"])
+        hints = (
+            str(root / (job["name"] + ".hints"))
+            if job["mode"] in ("warm", "hints")
+            else None
+        )
         if job["arm"] == "loki":
             cmd.extend(
-                [str(aux) if aux.exists() else "-", "trace" if job["trace"] else "-"]
+                [
+                    str(aux) if aux.exists() else "-",
+                    "trace" if job["trace"] else hints or "-",
+                ]
             )
+        elif hints:
+            cmd.append(hints)
         elif aux.exists():
             cmd.append(str(aux))
     if "hint" in job:
@@ -582,7 +593,16 @@ def reconcile(
             score, upper = -cost, -bound
             gap = upper - score
             require(gap >= 0 and (status != "optimal" or gap == 0), (score, upper))
-    if job["split"] != "local":
+    if job["split"] == "ed":
+        ed.validate(
+            json.loads((root / f"{name}.json").read_text()),
+            stats,
+            witness,
+            score,
+            upper,
+            hinted=job["mode"] in ("warm", "hints"),
+        )
+    elif job["split"] != "local":
         changed = _check_synthetic(
             root,
             name,
@@ -595,6 +615,13 @@ def reconcile(
                 "default" if "config" in job and not name.endswith("480") else None,
             ),
         )
+        if "strategy" in job:
+            case = json.loads((root / f"{name}.json").read_text())["case"]
+            championship.validate(job, stats, events, witness, case)
+            require(
+                not stats.get("proven_goals") or not gap,
+                "proved primary with nonzero gap",
+            )
     elif proven:
         _check_local(name, score, status)
     if "variant" in job:
@@ -604,11 +631,6 @@ def reconcile(
             _check_vector(name, job["variant"], stats, events, witness, first=first)
         else:
             _check_480(name, status, score, upper, proven=proven, opt=opt)
-    if "strategy" in job:
-        case = json.loads((root / f"{name}.json").read_text())["case"]
-        championship.validate(job, stats, events, witness, case)
-        if stats.get("proven_goals"):
-            require(not gap, "proved primary with nonzero gap")
     if "config" in job:
         _check_search(job, stats, events, score, upper)
     _witness(root, uid, witness, replay=replay)
@@ -645,6 +667,7 @@ def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict
     if "strategy" in jobs[0]:
         split = jobs[0]["split"]
         championship.verify_lock(root, split=split)
+    previous = None
     for job in jobs:
         uid = job["id"]
         try:
@@ -655,7 +678,9 @@ def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict
                     digest(path.with_suffix("." + job["group"])) == job["group_hash"],
                     "group hash mismatch",
                 )
-            problem = opb.read(path)
+            if previous != job["sha256"]:
+                problem = opb.read(path)
+                previous = job["sha256"]
             timing = {} if replay else run(root, job, problem[0])
             stats, log = reconcile(root, job, problem, replay=replay)
             rows.append(job | timing | stats)

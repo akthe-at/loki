@@ -1,6 +1,7 @@
 """Run one CP-SAT trial using the same output protocol as Loki."""
 
 import sys
+from pathlib import Path
 from time import perf_counter_ns as now
 
 import opb
@@ -37,6 +38,10 @@ def expression(terms: opb.Expression) -> cp_model.LinearExpr | int:
     )
 
 
+if options[:1] == ["native-direct"]:
+    solver.parameters.cp_model_presolve = False
+    solver.parameters.linearization_level = 0
+    options[0] = "native"
 native = options[:1] == ["native"]
 for terms, rhs in rows:
     if native and rhs == -1 and all(w == -1 and not neg for w, _, neg in terms):
@@ -47,7 +52,10 @@ for terms, rhs in rows:
         model.add(expression(terms) >= rhs)
 if options and options[0] in ("native", "matched"):
     options = options[1:]
-    if options:
+    if options and options[0].endswith(".hints"):
+        for x in Path(options[0]).read_text().split():
+            model.add_hint(variables[int(x) - 1], 1)
+    elif options:
         import lex_cp
 
         lex_cp.solve(

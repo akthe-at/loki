@@ -118,7 +118,20 @@ main :: proc() {
 	champ := len(os.args) == 13
 	defer delete(r.trace)
 	if champ {
-		if os.args[12] == "trace" {s.on_initial_decision = trace}
+		if os.args[12] == "trace" {
+			s.on_initial_decision = trace
+		} else if os.args[12] != "-" {
+			data, read_err := os.read_entire_file(os.args[12], context.allocator)
+			assert(read_err == nil)
+			defer delete(data)
+			words := strings.fields(string(data))
+			defer delete(words)
+			for word in words {
+				id, valid_id := strconv.parse_int(word)
+				assert(valid_id && 1 <= id && id <= n)
+				loki.add_hint(&m, loki.lit_from_dimacs(id), true)
+			}
+		}
 		switch os.args[10] {
 		case "default":
 		case "polarity":
@@ -272,6 +285,14 @@ main :: proc() {
 		delete(costs)
 	} else if opt {
 		result, cost, bits = loki.model_minimize(&m, goal, search = &s)
+	} else if champ {
+		// model_solve exports only conflicts and work. Read the remaining
+		// counters before destroying the same one-shot solver.
+		solver := loki.model_solver_make(&m)
+		defer loki.solver_destroy(&solver)
+		result, bits = loki.model_solver_solve(&m, &solver, nil, search = &s)
+		s.decisions, s.restarts, s.propagated =
+			solver.decisions, solver.restarts, solver.propagated
 	} else {
 		result, bits = loki.model_solve(&m, search = &s)
 	}
