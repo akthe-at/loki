@@ -177,3 +177,27 @@ capi_stops_before_int32_runs_out :: proc(t: ^testing.T) {
 	testing.expect_value(t, h.model.formula.num_vars, u32(max(i32)))
 	h.model.formula.num_vars = 0 // nothing was made for those variables
 }
+
+@(test)
+capi_constraint_inputs_are_borrowed :: proc(t: ^testing.T) {
+	tr: mem.Tracking_Allocator
+	track(&tr)
+	defer untrack(t, &tr)
+	h := loki_model_new()
+	defer loki_model_free(h)
+	xs := [2]i32{loki_new_int(h, 0, 1), loki_new_int(h, 0, 1)}
+	finals := [1]i32{1}
+	edges := [2]Transition{{0, 0, 1}, {1, 1, 2}}
+	apply := proc(h: ^Handle, xs, finals: [^]i32, edges: [^]Transition) -> i32 {
+		return loki_add_automaton(h, xs, 2, 2, 0, finals, 1, edges, 2)
+	}
+	testing.expect_value(t, apply(h, &xs[0], &finals[0], &edges[0]), ERR_ARGUMENT)
+	edges[1].to = 1
+	testing.expect_value(t, apply(h, &xs[0], &finals[0], &edges[0]), OK)
+	testing.expect_value(t, loki_add_all_different(h, &xs[0], 2), OK)
+	xs[1], finals[0], edges[1].value = xs[0], 0, 0
+	testing.expect_value(t, loki_solve(h), SAT)
+	value: i64
+	testing.expect_value(t, loki_int_value(h, 1, &value), OK)
+	testing.expect_value(t, value, 1)
+}

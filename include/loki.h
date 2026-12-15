@@ -141,6 +141,27 @@ int32_t loki_add_min_equality(loki_model *m, int32_t target, const int32_t *vars
  * needs another Boolean variable. */
 int32_t loki_add_abs_equality(loki_model *m, int32_t target, int32_t x);
 
+/* Require pairwise distinct values. Intended for small finite domains,
+ * since the encoding enumerates them. Repeating a variable is infeasible. */
+int32_t loki_add_all_different(loki_model *m, const int32_t *vars, int32_t n);
+
+typedef struct loki_transition {
+  int32_t from;
+  int64_t value;
+  int32_t to;
+} loki_transition;
+
+/* Require a path from start to any accepting state consuming vars in order.
+ * States are numbered 0 through state_count - 1. Multiple paths are allowed.
+ * An empty sequence accepts exactly when start is accepting.
+ * Both constraints honor rules and borrow arrays only during the call.
+ * NULL is allowed for empty arrays. Errors include LOKI_ERR_NULL, _COUNT,
+ * _INT_VAR, _ARGUMENT (invalid state) and _LIMIT (encoding too large). */
+int32_t loki_add_automaton(loki_model *m, const int32_t *vars, int32_t n,
+                           int32_t state_count, int32_t start,
+                           const int32_t *accepting, int32_t n_accepting,
+                           const loki_transition *transitions, int32_t n_transitions);
+
 /* Compares the sum of weights over true lits plus coefs[i] * vars[i] with
  * k using LOKI_LE, LOKI_GE or LOKI_EQ. A NULL weights or coefs means 1 each.
  * Otherwise weights contains n_lits entries and coefs contains n_vars.

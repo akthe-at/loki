@@ -423,6 +423,76 @@ class TestModelingHelpers(unittest.TestCase):
                 self.assertCountEqual(m.broken_rules(), ["helper", "pin"])
 
 
+class TestGlobalConstraints(unittest.TestCase):
+    """Compare both builders with independent sequence predicates."""
+
+    def test_sequence(self) -> None:
+        """Check all 81 four-symbol sequences against the no-consecutive-twos rule."""
+        edges = [(0, 0, 0), (0, 1, 0), (0, 2, 1), (1, 0, 0), (1, 1, 0)]
+        with Model() as m:
+            xs = [m.new_int(0, 2) for _ in range(4)]
+            m.add_automaton(iter(xs), 2, 0, iter([0, 1]), iter(edges))
+            for values in itertools.product(range(3), repeat=4):
+                pins = [m.int_eq(x, v) for x, v in zip(xs, values, strict=True)]
+                expected = (
+                    Result.UNSAT if (2, 2) in itertools.pairwise(values) else Result.SAT
+                )
+                self.assertEqual(m.solve(pins), expected, values)
+
+    def test_distinct_assignments(self) -> None:
+        """Compare 121 assignments, including empty and overfull domains."""
+        for n in range(5):
+            with Model() as m:
+                xs = [m.new_int(-1, 1) for _ in range(n)]
+                pins = [{v: m.int_eq(x, v) for v in range(-1, 2)} for x in xs]
+                self.assertEqual(m.solve(), Result.SAT)
+                m.add_all_different(xs)
+                for values in itertools.product(range(-1, 2), repeat=n):
+                    assumptions = [p[v] for p, v in zip(pins, values, strict=True)]
+                    expected = Result.SAT if len(set(values)) == n else Result.UNSAT
+                    self.assertEqual(m.solve(assumptions), expected, values)
+
+    def test_distinct(self) -> None:
+        """Repeated variables are infeasible even when a domain is not fixed."""
+        with Model() as m:
+            x, y = m.new_int(1, 2), m.new_int(1, 2)
+            m.add_all_different(iter([x, y]))
+            self.assertEqual(m.solve(), Result.SAT)
+            self.assertNotEqual(m.int_value(x), m.int_value(y))
+            with m.rule("duplicate"):
+                m.add_all_different([x, x])
+            self.assertEqual(m.solve(), Result.UNSAT)
+            self.assertEqual(m.broken_rules(), ["duplicate"])
+
+    def test_paths(self) -> None:
+        """Accept any valid path and keep signed 64-bit labels intact."""
+        with Model() as m:
+            v = -(2**36)
+            x = m.new_int(v, v)
+            m.add_automaton([x, x], 3, 0, [2, 2], [(0, v, 0), (0, v, 1), (1, v, 2)])
+            m.add_automaton([], 1, 0, [0], [])
+            self.assertEqual(m.solve(), Result.SAT)
+            with m.rule("no path"):
+                m.add_automaton([x], 1, 0, [0], [])
+            self.assertEqual(m.solve(), Result.UNSAT)
+            self.assertEqual(m.broken_rules(), ["no path"])
+
+    def test_validation(self) -> None:
+        """Reject malformed arguments before changing the model."""
+        with Model() as m:
+            x = m.new_int(3, 3)
+            self.assertEqual(m.solve(), Result.SAT)
+            with self.assertRaises(LokiError):
+                m.add_all_different([IntVar(-1)])
+            with self.assertRaises(LokiError):
+                m.add_automaton([], 1, 0, [0], [(-1, 0, 0)])
+            with self.assertRaises(OverflowError):
+                m.add_automaton([x], 1, 0, [0], [(0, 2**63, 0)])
+            with self.assertRaises(TypeError):
+                m.add_automaton([x], 1, 0, [True], [])
+            self.assertEqual(m.int_value(x), 3)
+
+
 class TestLimits(unittest.TestCase):
     """Limits, stop flags, and what is known about the optimum."""
 
