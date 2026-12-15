@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 import championship
+import scorecard
 
 
 class BoundsTest(unittest.TestCase):
@@ -23,3 +24,26 @@ class BoundsTest(unittest.TestCase):
         seeds = {x[2] for x in draws.values()}
         self.assertEqual(len(seeds), 20)
         self.assertTrue(seeds.isdisjoint(x[2] for x in old.values()))
+
+    def test_stops(self) -> None:
+        """Reject incomplete pairs, changed starts and lost certificates."""
+        first = {
+            "config": "adaptive",
+            "entry": "guided/adaptive",
+            "name": "weighted",
+            "work_limit": 0.8,
+            "seed": 1,
+            "mode": "first",
+            "sha256": "fixed",
+            "first_work": 0.01,
+            "first_score": 3,
+            "score": 3,
+            "upper": 6,
+        }
+        full = dict(first, mode="solve", upper=5, score=4)
+        scorecard._check_bound_stops([first, full])
+        for change in ({"first_work": 0.02}, {"first_score": 2}, {"upper": 7}):
+            with self.assertRaises(ValueError):
+                scorecard._check_bound_stops([first, full | change])
+        with self.assertRaises(ValueError):
+            scorecard._check_bound_stops([first])

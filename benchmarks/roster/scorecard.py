@@ -40,6 +40,7 @@ def _reference(rows: list[dict]) -> int | None:
 
 def check_claims(rows: list[dict]) -> dict:
     """Reject contradictory proofs before reporting or accepting replay."""
+    _check_bound_stops(rows)
     groups = defaultdict(list)
     for r in rows:
         groups[
@@ -54,6 +55,24 @@ def check_claims(rows: list[dict]) -> dict:
     ):
         _check_priority_scope(rows)
     return bounds
+
+
+def _check_bound_stops(rows: list[dict]) -> None:
+    """Pair deterministic stop-at-first runs with their full searches."""
+    pairs = defaultdict(dict)
+    for r in rows:
+        if r.get("config") == "adaptive" and r["work_limit"]:
+            key = r["name"], r["entry"], r["seed"], r["work_limit"]
+            require(r["mode"] not in pairs[key], ("duplicate stop", key))
+            pairs[key][r["mode"]] = r
+    for key, pair in pairs.items():
+        require(pair.keys() == {"first", "solve"}, ("missing stop", key))
+        first, full = pair["first"], pair["solve"]
+        for field in ("sha256", "first_work", "first_score"):
+            require(first[field] == full[field], ("different start", key, field))
+        if first["score"] is not None:
+            require(first["score"] == full["first_score"], ("late stop", key))
+            require(full["upper"] <= first["upper"], ("weaker bound", key))
 
 
 def annotate(rows: list[dict], events: list[dict]) -> None:

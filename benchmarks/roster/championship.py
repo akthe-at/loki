@@ -459,6 +459,7 @@ EXPERIMENTS = (
 )
 SELECTORS = (
     "portfolio",
+    "adaptive",
     "off",
     "days",
     "keep",
@@ -468,6 +469,8 @@ SELECTORS = (
     *EXPERIMENTS,
 )
 SUITES = (
+    "champ-bounds",
+    "champ-bounds-wall",
     "champ-productivity-screen",
     "champ-productivity-combine",
     "champ-productivity-selection",
@@ -501,10 +504,26 @@ FINALIST = "guided"
 
 def blocks(suite: str, split: str, kind: str) -> list:
     """Specify each budget independently, including stop-at-first witnesses."""
+    if suite.startswith("champ-bounds"):
+        return _bounds(suite, kind)
     if suite.startswith("champ-productivity"):
         return _productivity(suite, split, kind)
     if suite.startswith("champ-adapt"):
         return _adaptation(suite, split, kind)
+    return _initial(suite, split, kind)
+
+
+def _bounds(suite: str, kind: str) -> list:
+    if kind != "weighted":
+        return []
+    arms = ["guided/adaptive", "level-two/adaptive", "clause-rows/adaptive"]
+    if suite == "champ-bounds-wall":
+        return [(1000, 0, 1, "solve", [*arms, "matched", "native"])]
+    arms.extend(["strong/adaptive", "level-two-full/adaptive", "reduced/adaptive"])
+    return [(0, 0.8, 1, mode, arms) for mode in ("first", "solve")]
+
+
+def _initial(suite: str, split: str, kind: str) -> list:
     main = (1000, 0, 1, "solve")
     first = (1000, 0, 1, "first")
     if suite == "champ-base" and split in ("dev", "control"):

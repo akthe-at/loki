@@ -528,7 +528,8 @@ def _check_rounds(job: dict, rounds: list[dict]) -> None:
         "off": set(),
         "portfolio": {"Random_Variables", "Random_Constraints", "Constraint_Graph"},
     }
-    for config in ("keep", "repeat", "keep-repeat", "last", *championship.EXPERIMENTS):
+    feedback = ("adaptive", "keep", "repeat", "keep-repeat", "last")
+    for config in (*feedback, *championship.EXPERIMENTS):
         allowed[config] = allowed["portfolio"]
     kinds = {"Groups"} if job["group"] else allowed[job["config"]]
     previous = 0
