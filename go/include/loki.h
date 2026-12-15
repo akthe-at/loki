@@ -176,6 +176,11 @@ void loki_stop_free(loki_stop *s);
 /* Presolve and a full root LP. Pair with LOKI_INITIAL_RELAXATION for
  * the ranked scheduling configuration. */
 #define LOKI_PROFILE_FULL_ROOT 2
+/* Short adaptive neighborhoods on the final priority. One goal uses
+ * selective initial search. Multiple goals use presolve, a full root LP,
+ * relaxation guidance and a wider choice of replacements. An explicit
+ * nonzero initial_search overrides only the initial guidance. */
+#define LOKI_PROFILE_ADAPTIVE 3
 
 /* Initial guidance for the first objective. Profiles remain in effect,
  * including the coverage profile's persistent LP guidance. */

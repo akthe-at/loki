@@ -28,6 +28,7 @@ FAMILIES = (
 )
 CONTROL = ("tiny", "locks", "qualification", "rest", "overload", "easy480", "short480")
 IMPOSSIBLE = {"locks", "qualification", "rest", "overload"}
+BLIND_LOCK = Path(__file__).with_name("productivity.sha256")
 LOCK = Path(__file__).with_name("championship.sha256")
 
 
@@ -240,12 +241,31 @@ def population() -> dict:
     return entries
 
 
-def freeze(root: Path) -> str:
+def blind_population() -> dict:
+    """Productivity v2, separate from every v1 schedule."""
+    entries = {}
+    for base in (607, 613, 619):
+        kinds = ["weighted", "targets", "mixed28", "mixed31"]
+        if base != 619:
+            kinds.extend(["balanced", "permuted", "review"])
+        for kind in kinds:
+            seed = base * 100 + (0 if kind == "permuted" else FAMILIES.index(kind))
+            name = f"{kind}-{base}"
+            entries[name] = ("blind", kind, seed)
+            if base == 607 and kind in ("weighted", "mixed31"):
+                entries[f"{name}-twin"] = entries[name]
+    return entries
+
+
+def freeze(root: Path, *, blind: bool = False) -> str:
     """Hash all inputs, including source semantics, in fixed file order."""
     lines = []
-    for name, (_, kind, seed) in population().items():
+    entries = blind_population() if blind else population()
+    for name, (_, kind, seed) in entries.items():
         data = generate(kind, seed)
-        data["championship"] = VERSION
+        data["championship"] = 2 if blind else VERSION
+        if name.endswith("-twin"):
+            data["permutation"] = seed
         cases.make_input(root, name, data)
         if "fair" in data:
             ids = json.loads((root / f"{name}.json").read_text())["assignments"]
@@ -261,9 +281,10 @@ def _digest(root: Path, name: str) -> str:
     return hashlib.sha256("".join(cases.digest(p) for p in paths).encode()).hexdigest()
 
 
-def verify_lock(root: Path) -> None:
+def verify_lock(root: Path, *, blind: bool = False) -> None:
     """Verify source, ordering, sidecar and grouping identities on replay."""
-    for line in LOCK.read_text().splitlines():
+    lock = BLIND_LOCK if blind else LOCK
+    for line in lock.read_text().splitlines():
         expected, name = line.split()
         require(_digest(root, name) == expected, f"changed championship input {name}")
 
@@ -319,19 +340,43 @@ def _ranked_check(
 
 def plan(root: Path, suite: str) -> list[dict]:
     """Freeze all populations and alternate order before any adapter call."""
-    require(freeze(root) == LOCK.read_text(), "population changed")
+    blind = suite == "champ-productivity-blind"
+    lock = BLIND_LOCK if blind else LOCK
+    require(freeze(root, blind=blind) == lock.read_text(), "population changed")
+    entries = blind_population() if blind else population()
     jobs = []
     block = 0
-    for name, (split, kind, seed) in population().items():
+    for name, (split, kind, seed) in entries.items():
         schedule = blocks(suite, split, kind)
         if suite == "champ-long" and name in ("weighted-503", "mixed28-503"):
             schedule = [(10000, 0, 1, "solve", final_arms(kind))]
+        if suite == "champ-productivity-long" and name in (
+            "weighted-503",
+            "mixed31-509",
+            "balanced-503",
+        ):
+            schedule = [_comparison(kind, 60000 if kind == "balanced" else 10000)]
+        if suite == "champ-productivity-wall" and name in (
+            "weighted-503",
+            "targets-503",
+            "mixed28-503",
+            "mixed31-503",
+        ):
+            # Extra fixed-seed repeat, short cap and wider field.
+            schedule = [
+                *schedule,
+                schedule[0],
+                _comparison(kind, 100),
+                _comparison(kind, 1000, wide=True),
+            ]
         for cap, work, search, mode, arms in schedule:
+            if suite.startswith(("champ-adapt-last", "champ-productivity")):
+                # Rotate the middle slot as well as reversing order across seeds.
+                offset = (block // 2) % len(arms)
+                arms = arms[offset:] + arms[:offset]
             for arm in reversed(arms) if block % 2 else arms:
                 strategy, _, setting = arm.partition("/")
-                config = (
-                    setting if setting in ("portfolio", "off", "days") else "portfolio"
-                )
+                config = setting if setting in SELECTORS else "portfolio"
                 profile = (
                     setting
                     if setting and setting != "portfolio" and config == "portfolio"
@@ -367,7 +412,54 @@ def plan(root: Path, suite: str) -> list[dict]:
     return jobs
 
 
+EXPERIMENTS = (
+    "reset",
+    "halve",
+    "short",
+    "free",
+    "reset-free",
+    "reset-short",
+    "reset-short-free",
+    "advice",
+    "alternatives",
+    "reset-advice",
+    "reset-short-advice",
+    "reset-short-free-advice",
+    "reset-short-free-alternatives",
+    "narrow",
+    "narrow-short-free-alternatives",
+    "narrow-short-free-advice",
+    "narrow-short-free-alternatives-advice",
+    "reset-short-free-alternatives-advice",
+)
+SELECTORS = (
+    "portfolio",
+    "off",
+    "days",
+    "keep",
+    "repeat",
+    "keep-repeat",
+    "last",
+    *EXPERIMENTS,
+)
 SUITES = (
+    "champ-productivity-screen",
+    "champ-productivity-combine",
+    "champ-productivity-selection",
+    "champ-productivity-rebuild",
+    "champ-productivity-cross",
+    "champ-productivity-size",
+    "champ-productivity-small",
+    "champ-productivity-confirm",
+    "champ-productivity-wall",
+    "champ-productivity-long",
+    "champ-productivity-blind",
+    "champ-adapt-last",
+    "champ-adapt-last-wall",
+    "champ-adapt-last-check",
+    "champ-adapt-wall",
+    "champ-adapt-base",
+    "champ-adapt",
     "champ-confirm",
     "champ-refine",
     "champ-screen",
@@ -384,6 +476,10 @@ FINALIST = "guided"
 
 def blocks(suite: str, split: str, kind: str) -> list:
     """Specify each budget independently, including stop-at-first witnesses."""
+    if suite.startswith("champ-productivity"):
+        return _productivity(suite, split, kind)
+    if suite.startswith("champ-adapt"):
+        return _adaptation(suite, split, kind)
     main = (1000, 0, 1, "solve")
     first = (1000, 0, 1, "first")
     if suite == "champ-base" and split in ("dev", "control"):
@@ -446,6 +542,126 @@ def blocks(suite: str, split: str, kind: str) -> list:
     if suite == "champ-interactions":
         return _interactions(split, kind)
     return _final(suite, split, kind)
+
+
+def _candidate(kind: str) -> str:
+    if final_arms(kind)[1] == "guided-full":
+        return "reset-short-free-alternatives-advice"
+    return "short"
+
+
+def _comparison(kind: str, cap: int, *, wide: bool = False) -> tuple:
+    default, guided, matched, native = final_arms(kind)
+    arms = [default, f"{guided}/last", f"{guided}/{_candidate(kind)}", matched, native]
+    if wide:
+        arms.extend(f"{guided}/{p}" for p in ("off", "portfolio", "keep-repeat"))
+    return (cap, 0, 1, "solve", arms)
+
+
+def _productivity(suite: str, split: str, kind: str) -> list:
+    """Use independent serial caps and the same guided strategy per block."""
+    guided = final_arms(kind)[1]
+    if suite == "champ-productivity-blind":
+        return [_comparison(kind, 1000)]
+    if suite == "champ-productivity-long":
+        return []
+    if suite in ("champ-productivity-wall", "champ-productivity-confirm"):
+        controls = ("easy480", "short480")
+        if suite == "champ-productivity-wall" and kind in controls:
+            return [_comparison(kind, 1000)]
+        if split != "final" or kind not in (
+            "weighted",
+            "targets",
+            "mixed28",
+            "mixed31",
+        ):
+            return []
+        arms = [f"{guided}/last", f"{guided}/{_candidate(kind)}"]
+        if suite == "champ-productivity-wall":
+            return [(1000, 0, seed, "solve", arms) for seed in (1, 2)]
+        work = 1.6 if kind.startswith("mixed") else 0.8
+        return [(0, work, 1, "solve", arms)]
+    return _screen(suite, split, kind)
+
+
+def _screen(suite: str, split: str, kind: str) -> list:
+    """Keep single-policy screens separate from combinations and validation."""
+    guided = final_arms(kind)[1]
+    if suite == "champ-productivity-cross":
+        if split != "tune" or kind not in ("weighted", "targets", "mixed28", "mixed31"):
+            return []
+        policies = (
+            "last",
+            "advice",
+            "reset-short-free",
+            "reset-short-free-advice",
+            "reset-short-free-alternatives",
+        )
+        arms = [f"{guided}/{setting}" for setting in policies]
+        work = 1.6 if kind.startswith("mixed") else 0.8
+        return [(0, work, seed, "solve", arms) for seed in (1, 2)]
+    if split != "final" or kind not in ("mixed28", "mixed31"):
+        return []
+    if suite == "champ-productivity-size":
+        policies = ("last", "narrow")
+    elif suite == "champ-productivity-small":
+        policies = (
+            "last",
+            "narrow-short-free-alternatives",
+            "narrow-short-free-advice",
+            "narrow-short-free-alternatives-advice",
+            "reset-short-free-alternatives-advice",
+        )
+    elif suite == "champ-productivity-selection":
+        policies = ("last", "advice", "alternatives")
+    elif suite == "champ-productivity-rebuild":
+        policies = (
+            "last",
+            "reset-advice",
+            "reset-short-advice",
+            "reset-short-free-advice",
+            "reset-short-free-alternatives",
+        )
+    elif suite == "champ-productivity-screen":
+        policies = ("last", "reset", "halve", "short", "free")
+    else:
+        policies = ("last", "reset-free", "reset-short", "reset-short-free")
+    arms = [f"{guided}/{setting}" for setting in policies]
+    return [(0, 1.6, 1, "solve", arms)]
+
+
+def _adaptation(suite: str, split: str, kind: str) -> list:
+    """Compare LNS only, at equal work with the same initial guidance."""
+    if kind not in ("weighted", "targets", "mixed28", "mixed31"):
+        return []
+    if suite.startswith("champ-adapt-last"):
+        arms = [
+            f"{final_arms(kind)[1]}/{s}" for s in ("portfolio", "keep-repeat", "last")
+        ]
+        if suite == "champ-adapt-last" and split in ("dev", "tune"):
+            return [(0, 0.65, seed, "solve", arms) for seed in (1, 2)]
+        if suite == "champ-adapt-last-wall" and split == "final":
+            return [(1000, 0, seed, "solve", arms) for seed in (1, 2)]
+        if (
+            suite == "champ-adapt-last-check"
+            and split == "final"
+            and kind in ("mixed28", "mixed31")
+        ):
+            return [(0, 1.6, 1, "solve", arms)]
+        return []
+    if suite == "champ-adapt-wall":
+        if split != "final":
+            return []
+        strategy = final_arms(kind)[1]
+        arms = [f"{strategy}/portfolio", f"{strategy}/keep-repeat"]
+        return [(1000, 0, seed, "solve", arms) for seed in (1, 2)]
+    if split not in ("dev", "tune"):
+        return []
+    selectors = ["portfolio"]
+    if suite == "champ-adapt":
+        selectors.extend(["keep", "repeat", "keep-repeat"])
+    arms = [f"{final_arms(kind)[1]}/{s}" for s in selectors]
+    return [(0, 0.65, seed, "solve", arms) for seed in (1, 2)]
 
 
 def _interactions(split: str, kind: str) -> list:

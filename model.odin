@@ -424,6 +424,10 @@ Search :: struct {
 	lp_root:                        LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
 	on_solution:                    proc(data: rawptr, costs: []int), // called with each better solution's costs
 	data:                           rawptr, // passed to on_solution
+	lns_tuning:                     Lns_Tuning,
+	lns_final_only:                 bool, // restrict keep_size and repeat to the last priority
+	lns_keep_size:                  bool, // keep the selector's size after an improvement
+	lns_repeat:                     bool, // give a successful portfolio selector one extra draw
 	lns_only:                       Maybe(Neighbourhood), // nil rotates the three built-in selectors
 	lns_groups:                     [][]Var, // borrowed for .Groups, original Boolean IDs. Invalid and non-fixable IDs are ignored.
 	on_lns_round:                   proc(data: rawptr, round: Lns_Round),
@@ -445,6 +449,8 @@ Search :: struct {
 	conflicts:                      int, // over the whole call
 	deterministic_time:             f64, // over the whole call
 	decisions:                      int,
+	lns_reused, lns_main_reused:    int, // diagnostic propagations from interrupted rounds
+	lp_work:                        f64,
 	lns_build_time:                 time.Duration,
 	lns_tries:                      int, // LNS neighbourhoods searched
 	lns_improvements:               int, // LNS tries that found a better solution
@@ -523,6 +529,7 @@ minimize_lex :: proc(
 	search.first_incumbent_time, search.first_incumbent_work, search.first_objective = 0, 0, 0
 
 	search.decisions, search.lns_build_time = 0, 0
+	search.lns_reused, search.lns_main_reused, search.lp_work = 0, 0, 0
 	search.lns_tries, search.lns_improvements, search.lns_deterministic_time = 0, 0, 0
 
 	bounds := make([]Goal_Bound, len(goals))
@@ -583,6 +590,11 @@ minimize_lex :: proc(
 		search.decisions = s.decisions + search.repair_report.decisions
 		search.deterministic_time = search_work_used(&s, search)
 		search.lp_time = s.lp_time + search.repair_report.lp_wall
+		search.lp_work = f64(s.lp.work) * LP_WORK_SECONDS
+		when LOKI_LNS_PROFILE {
+			search.lns_reused, search.lns_main_reused =
+				s.lns_profile.reused, s.lns_profile.main_reused
+		}
 	}
 
 	reported := make([]int, len(goals))
@@ -652,6 +664,18 @@ minimize_lex :: proc(
 	stopped := false
 	repair_attempted := false
 	goals_loop: for gb, k in bounds {
+		lns.retry = nil // success on one priority says little about the next
+		// Entering the final goal means all earlier optima have been
+		// proved and pinned. Preserve ordinary sizing and work until then.
+		tuning: Lns_Tuning
+		if k == len(bounds) - 1 {tuning = search.lns_tuning}
+		reset_size :=
+			tuning.start_fraction > 0 &&
+			tuning.start_fraction <= 1 &&
+			(k > 0 || tuning.start_fraction != 0.5)
+		feedback := !search.lns_final_only || k == len(bounds) - 1
+		keep_size := feedback && search.lns_keep_size
+		repeat := feedback && search.lns_repeat && search.lns_only == nil
 		s.lp_objective = i32(gb.slack) // the LP bounds the goal being lowered
 		main_time, lns_time: f64
 		main_budget := MAIN_BUDGET
@@ -678,22 +702,40 @@ minimize_lex :: proc(
 				// The try starts from the best solution; the main search keeps
 				// its own phases, put back after the try.
 				setup_start := time.tick_now()
+				if search.on_lns_round != nil {
+					round.start_work = search_work_used(&s, search)
+					round.start_time = time.tick_diff(start, setup_start)
+					round.conflicts, round.decisions, round.propagated =
+						s.conflicts, s.decisions, s.propagated
+					round.lp_time, round.lp_work = s.lp_time, f64(s.lp.work) * LP_WORK_SECONDS
+				}
 				phases_save(&s, &saved)
 				solver_phases_from(&s, snap)
+				// Defer intervention until the first actual draw on this goal.
+				if reset_size {
+					lns_reset_size(&lns, tuning.start_fraction)
+					s.search_work += 2 * len(lns.size)
+					reset_size = false
+				}
 				round.kind = lns_choose(&lns, search.lns_only)
+				round.goal, round.fraction = k, lns.size[round.kind]
+				if tuning.alternatives {lns_release_alternatives(&lns, &s, snap)}
+				if tuning.free_integers {lns_release_integers(&lns, &s)}
 				lns_hold(&lns, &s, snap, &fixed)
 				round.setup = time.tick_since(setup_start)
 				if search.on_lns_round != nil {
+					round.pool, round.selected, round.holds =
+						len(lns.pool), len(lns.queue), len(lns.held_lits)
+					round.setup_work = deterministic_time(&s) - before
 					for id in lns.queue {
-						x := int(id) - lns.num_bools
-						if (x < 0 && s.values[id] == .Undef) ||
-						   (x >= 0 && s.int_lb[x] < s.int_ub[x]) {
+						if lns_unfixed(&s, &lns, id) {
 							round.released += 1
 						}
 					}
 				}
 				setup := deterministic_time(&s) - before
-				budget = max(LNS_BUDGET - setup, LNS_BUDGET / 10)
+				limit := LNS_BUDGET / 5 if tuning.short else LNS_BUDGET
+				budget = max(limit - setup, limit / 10)
 			}
 			if !assume_at_most(&s, gb, cost - 1, &fixed) {
 				resize(&fixed, n)
@@ -752,20 +794,41 @@ minimize_lex :: proc(
 					}
 				}
 			}
+			when LOKI_LNS_PROFILE {
+				if try_lns &&
+				   search.on_lns_round != nil {profile_begin(&s, &lns, &round, snap, goals[k])}
+			}
+			// The LP was already solving with the active objective. Use its
+			// point only as a polarity suggestion during reconstruction.
+			guide :=
+				try_lns &&
+				tuning.relaxation &&
+				s.has_lp &&
+				!s.lp_phase &&
+				s.lp_root != .Full_Guided
+			if guide {
+				s.lp_phase = true
+				s.search_work += 1
+			}
 			r := search_round(&s, search, start, fixed[:], budget)
+			if guide {s.lp_phase = false}
 			resize(&fixed, n)
 			if r == .Sat {
 				groups_exhausted = false
 				if try_lns {
 					search.lns_improvements += 1
+					// Charge the extra feedback only once it applies. Charging
+					// setup could shift a cutoff before the first improvement.
+					if keep_size || repeat {s.search_work += 1}
 				}
 				// Before the phases go back: that takes the solution off the trail.
 				snapshot_save(&s, &snap)
 				found(&s, &snap, goals, sign, search, reported, start)
 				// The bound allows at most cost - 1, so every Sat round lowers
 				// the cost. If it didn't, the loop would never end.
+				round.gain = cost - goal_cost(goals[k], snap)
 				ensure(
-					goal_cost(goals[k], snap) < cost,
+					round.gain > 0,
 					"loki: internal error: the cost bound didn't lower the cost",
 				)
 			}
@@ -777,14 +840,26 @@ minimize_lex :: proc(
 				lns_time += spent
 				search.lns_deterministic_time += spent
 				search.lns_tries += 1
-				// A first improvement does not establish that a larger
-				// group is affordable. Grow only after local exhaustion.
-				if round.kind != .Groups || r != .Sat {
-					lns_learn(&lns, round.kind, r != .Unknown)
-				}
+				lns_feedback(&lns, round.kind, r, keep_size, repeat, tuning.halve)
 				round.result, round.work = r, spent
 				round.local = r == .Unsat && lns_blamed(&lns, &s)
-				if search.on_lns_round != nil {search.on_lns_round(search.data, round)}
+				if search.on_lns_round != nil {
+					round.end_time = time.tick_since(start)
+					round.next_fraction = lns.size[round.kind]
+					round.conflicts = s.conflicts - round.conflicts
+					round.decisions = s.decisions - round.decisions
+					round.propagated = s.propagated - round.propagated
+					round.lp_time = s.lp_time - round.lp_time
+					round.lp_work = f64(s.lp.work) * LP_WORK_SECONDS - round.lp_work
+					when LOKI_LNS_PROFILE {
+						p := &s.lns_profile
+						round.propagation = p.propagation - round.propagation
+						round.reused = p.reused
+						append(&p.interrupted, r == .Unknown)
+						p.current = nil
+					}
+					search.on_lns_round(search.data, round)
+				}
 			} else {
 				main_time += spent
 				if r == .Unknown {

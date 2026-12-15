@@ -150,6 +150,13 @@ static void ranked_goals(void) {
     check(loki_optimal(m) == 1, "proven optimal");
     int64_t bound = -1;
     check(loki_objective_bound(m, &bound) == LOKI_OK && bound == 10, "the bound meets the cost");
+    opts.profile = LOKI_PROFILE_ADAPTIVE;
+    opts.initial_search = LOKI_INITIAL_DEFAULT;
+    check(loki_minimize_lex(m, goals, 2, &opts) == LOKI_SAT && loki_optimal(m) == 1,
+          "adaptive ranked proof");
+    check(loki_goal_value(m, 1, &v1) == LOKI_OK && v1 == 1, "adaptive second priority");
+    opts.max_work = 1e-12;
+    check(loki_minimize_lex(m, goals, 2, &opts) == LOKI_UNKNOWN, "adaptive limit");
     loki_model_free(m);
 }
 

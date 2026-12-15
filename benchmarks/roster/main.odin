@@ -159,6 +159,37 @@ main :: proc() {
 		s.on_lns_round = record_round
 		switch os.args[7] {
 		case "portfolio":
+		case "keep", "repeat", "keep-repeat", "last":
+			s.lns_final_only = os.args[7] == "last"
+			s.lns_keep_size = os.args[7] != "repeat"
+			s.lns_repeat = os.args[7] != "keep"
+		case "reset",
+		     "halve",
+		     "short",
+		     "free",
+		     "reset-free",
+		     "reset-short",
+		     "reset-short-free",
+		     "advice",
+		     "alternatives",
+		     "reset-advice",
+		     "reset-short-advice",
+		     "reset-short-free-advice",
+		     "reset-short-free-alternatives",
+		     "narrow",
+		     "narrow-short-free-alternatives",
+		     "narrow-short-free-advice",
+		     "narrow-short-free-alternatives-advice",
+		     "reset-short-free-alternatives-advice":
+			s.lns_final_only, s.lns_keep_size, s.lns_repeat = true, true, true
+			s.lns_tuning = {
+				relaxation     = strings.contains(os.args[7], "advice"),
+				alternatives   = strings.contains(os.args[7], "alternatives"),
+				start_fraction = 0.1 if strings.contains(os.args[7], "narrow") else 0.5 if strings.contains(os.args[7], "reset") else 0,
+				halve          = os.args[7] == "halve",
+				short          = strings.contains(os.args[7], "short"),
+				free_integers  = strings.contains(os.args[7], "free"),
+			}
 		case "off":
 			s.no_lns = true
 		case "random":
@@ -243,8 +274,52 @@ main :: proc() {
 			s.repair_report.work,
 			s.first_incumbent_work,
 		)
+		fmt.println("account", s.lp_work, s.lns_reused, s.lns_main_reused)
 		for a in r.rounds {
-			fmt.println("round", a.kind, a.result, a.local, a.released, a.work, int(a.setup))
+			fmt.println(
+				"round",
+				a.kind,
+				a.result,
+				a.local,
+				a.released,
+				a.work,
+				int(a.setup),
+				a.goal,
+				a.fraction,
+				a.gain,
+			)
+			fmt.println(
+				"effort",
+				a.pool,
+				a.selected,
+				a.holds,
+				a.start_work,
+				a.setup_work,
+				a.lp_work,
+				a.next_fraction,
+				int(a.start_time),
+				int(a.end_time),
+				int(a.lp_time),
+				a.conflicts,
+				a.decisions,
+				a.propagated,
+			)
+			when loki.LOKI_LNS_PROFILE {
+				fmt.println(
+					"domains",
+					a.fixed,
+					a.objective,
+					a.integers,
+					a.positive,
+					a.open,
+					a.overlap,
+					a.components,
+					a.constraints,
+					a.propagation,
+					a.reused,
+					a.trace,
+				)
+			}
 		}
 	}
 	for e in r.events {

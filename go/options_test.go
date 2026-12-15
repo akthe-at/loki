@@ -73,7 +73,7 @@ func TestOptimalAndBound(t *testing.T) {
 	x, y := must(m.NewInt(0, 5)), must(m.NewInt(0, 5))
 	noErr(t, m.AddIntLinear([]IntVar{x, y}, nil, Ge, 4))
 	g := Goal{Vars: []IntVar{x, y}, Coefs: []int64{3, 2}}
-	for _, p := range []Profile{ProfileDefault, ProfileCoverage, ProfileFullRoot} {
+	for _, p := range []Profile{ProfileDefault, ProfileCoverage, ProfileFullRoot, ProfileAdaptive} {
 		r := must(m.MinimizeContext(context.Background(), g, &Options{Profile: p, Seed: 3}))
 		if r != Sat || must(m.ObjectiveValue()) != 8 || !must(m.Optimal()) || must(m.ObjectiveBound()) != 8 {
 			t.Fatalf("profile %d: got %v, cost %d, bound %d; want Sat, proven 8", p, r,
@@ -223,6 +223,24 @@ func TestInitialSearch(t *testing.T) {
 			(stats.LPPhaseChoices > 0) != (mode == InitialRelaxation || mode == InitialSelective) {
 			t.Fatalf("mode %d: unexpected stats %+v", mode, stats)
 		}
+	}
+}
+
+func TestAdaptiveProfile(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	a, b := must(m.NewBool()), must(m.NewBool())
+	noErr(t, m.AddExactlyOne([]Lit{a, b}))
+	goals := []Goal{{Lits: []Lit{b}, Weights: []int64{-7}}, {Lits: []Lit{a}}}
+	opts := Options{Profile: ProfileAdaptive, Seed: 1}
+	ctx := context.Background()
+	if must(m.MinimizeLex(ctx, goals, &opts)) != Sat || must(m.SearchStats()).ProvenGoals != 2 ||
+		must(m.GoalValue(0)) != -7 || must(m.GoalValue(1)) != 0 {
+		t.Fatal("expected proven adaptive optimum")
+	}
+	opts.MaxWork = 1e-12
+	if must(m.MinimizeLex(ctx, goals, &opts)) != Unknown {
+		t.Fatal("expected interruption before first solution")
 	}
 }
 

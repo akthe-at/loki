@@ -46,6 +46,7 @@ EQ :: 3
 PROFILE_DEFAULT :: 0
 PROFILE_COVERAGE :: 1 // see loki.search_coverage_profile
 PROFILE_FULL_ROOT :: 2
+PROFILE_ADAPTIVE :: 3
 
 // Stable C values, independent of the internal enum order.
 INITIAL_DEFAULT :: 0
@@ -531,7 +532,13 @@ forget_solution :: proc(h: ^Handle) {
 // max_work that is negative, not a number or LIMIT_MAX or more; a negative
 // max_conflicts; an unknown profile or initial search mode.
 @(private)
-read_options :: proc(h: ^Handle, caller: string, opts: ^Options, search: ^loki.Search) -> i32 {
+read_options :: proc(
+	h: ^Handle,
+	caller: string,
+	opts: ^Options,
+	search: ^loki.Search,
+	goal_count: int = 0,
+) -> i32 {
 	if opts == nil {
 		return OK
 	}
@@ -578,6 +585,21 @@ read_options :: proc(h: ^Handle, caller: string, opts: ^Options, search: ^loki.S
 	case PROFILE_FULL_ROOT:
 		search.presolve = true
 		search.lp_root = .Full
+	case PROFILE_ADAPTIVE:
+		if goal_count > 0 {
+			search.initial_search = .Selective
+			search.lns_final_only, search.lns_keep_size, search.lns_repeat = true, true, true
+			search.lns_tuning.short = true
+			if goal_count > 1 {
+				search.initial_search = .Relaxation
+				search.presolve = true
+				search.lp_root = .Full
+				search.lns_tuning.start_fraction = 0.5
+				search.lns_tuning.free_integers = true
+				search.lns_tuning.alternatives = true
+				search.lns_tuning.relaxation = true
+			}
+		}
 	case:
 		return fail(h, ERR_ARGUMENT, caller, "unknown profile %d", opts.profile)
 	}
@@ -1021,7 +1043,7 @@ optimize :: proc(
 	opts: ^Options,
 ) -> i32 {
 	search: loki.Search
-	if code := read_options(h, caller, opts, &search); code != OK {
+	if code := read_options(h, caller, opts, &search, len(in_goals)); code != OK {
 		return code
 	}
 	if len(in_goals) == 0 {

@@ -28,12 +28,74 @@ Neighbourhood :: enum {
 // Lns_Round describes one search under temporary holds. Unsat with
 // local=true rules out an improvement only with those holds in force.
 Lns_Round :: struct {
-	kind:     Neighbourhood,
-	released: int, // distinct choices, excluding root-fixed variables
-	result:   Result,
-	local:    bool,
-	work:     f64,
-	setup:    time.Duration, // phases, selection and holds, excluding repair
+	kind:                                           Neighbourhood,
+	goal:                                           int, // zero-based priority under improvement
+	fraction:                                       f64, // requested share, before rounding or whole constraints
+	gain:                                           int, // decrease in the active cost, zero unless Sat
+	released:                                       int, // distinct choices, excluding root-fixed variables
+	result:                                         Result,
+	local:                                          bool,
+	work:                                           f64,
+	setup:                                          time.Duration, // phases, selection and holds, excluding repair
+	pool, selected, holds:                          int,
+	start_work, setup_work, lp_work, next_fraction: f64,
+	start_time, end_time, lp_time:                  time.Duration,
+	conflicts, decisions, propagated:               int,
+	// Extra diagnostics in LOKI_LNS_PROFILE builds only.
+	fixed, objective, integers, positive:           int,
+	open, overlap, components, constraints:         int,
+	propagation, reused:                            int,
+	trace:                                          u64,
+}
+
+// Experimental policies for the last objective only. A zero value preserves
+// the portfolio and inherits its per-selector history across goals.
+Lns_Tuning :: struct {
+	start_fraction: f64, // in (0,1] resets sizes and step counts on the first draw
+	halve:          bool, // halve after interruption instead of the diminishing step
+	short:          bool, // spend a fifth of the usual budget per draw
+	relaxation:     bool, // borrow existing LP phases during reconstruction
+	alternatives:   bool, // let propagation exclude incumbent-false alternatives
+	free_integers:  bool, // omit integer holds, including on auxiliary counts
+}
+
+@(private)
+lns_reset_size :: proc(lns: ^Lns, fraction := 0.5) {
+	for &x in lns.size {x = fraction}
+	lns.changes = {}
+}
+
+@(private)
+lns_release_integers :: proc(lns: ^Lns, s: ^Solver) {
+	s.search_work += len(lns.fixable) - lns.num_bools
+	for id in lns.num_bools ..< len(lns.fixable) {
+		if lns.fixable[id] && !lns.free[id] {
+			lns.free[id] = true
+			append(&lns.queue, i32(id))
+			s.search_work += 1
+		}
+	}
+}
+
+// Keep the chosen incumbent-true decisions outside the draw. A replacement
+// may need any of the currently unused alternatives, even a distant one.
+@(private)
+lns_release_alternatives :: proc(lns: ^Lns, s: ^Solver, snap: Snapshot) {
+	s.search_work += lns.num_bools
+	for id in 0 ..< lns.num_bools {
+		if !snap.bools[id] && lns.fixable[id] && !lns.free[id] {
+			lns.free[id] = true
+			append(&lns.queue, i32(id))
+			s.search_work += 1
+		}
+	}
+}
+
+@(private)
+lns_unfixed :: proc(s: ^Solver, lns: ^Lns, id: i32) -> bool {
+	x := int(id) - lns.num_bools
+	if x < 0 {return s.values[id] == .Undef}
+	return s.int_lb[x] < s.int_ub[x]
 }
 
 // LNS_BUDGET is the deterministic time one LNS try may use. MAIN_BUDGET is
@@ -70,7 +132,8 @@ Lns :: struct {
 	con_vars:     []i32,
 	size:         [Neighbourhood]f64, // the fraction of fixable variables each kind frees
 	changes:      [Neighbourhood]int, // how many times size has changed, for the step
-	next:         Neighbourhood, // the kind of the next try
+	next:         Neighbourhood, // next in the regular rotation
+	retry:        Maybe(Neighbourhood), // one extra draw before resuming rotation
 	free:         []bool, // by id: freed in the current try
 	queue:        [dynamic]i32,
 	held:         [dynamic]bool, // by solver variable: an assumption of the current try
@@ -133,9 +196,7 @@ lns_make :: proc(
 			lns.fixable[lit_var(vl.lit)] = false
 		}
 	}
-	for &x in lns.size {
-		x = 0.5
-	}
+	lns_reset_size(&lns)
 	pool: [dynamic]i32
 	for x, id in lns.fixable {
 		if x {
@@ -272,6 +333,8 @@ lns_choose :: proc(lns: ^Lns, only: Maybe(Neighbourhood) = nil) -> Neighbourhood
 	kind := lns.next
 	if selected, ok := only.?; ok {
 		kind = selected
+	} else if retry, ok := lns.retry.?; ok {
+		kind = retry
 	} else {
 		// Preserve the original three-way rotation.
 		lns.next = Neighbourhood((int(kind) + 1) % int(Neighbourhood.Groups))
@@ -436,6 +499,30 @@ lns_blamed :: proc(lns: ^Lns, s: ^Solver) -> bool {
 		}
 	}
 	return false
+}
+
+// A first improvement can arrive long before the neighbourhood is
+// exhausted. Optionally retain its size, or sample the successful selector
+// once more. A bonus draw cannot earn another bonus.
+@(private)
+lns_feedback :: proc(
+	lns: ^Lns,
+	kind: Neighbourhood,
+	result: Result,
+	keep_size, repeat: bool,
+	halve := false,
+) {
+	if halve && result == .Unknown {
+		lns.size[kind] = max(0.001, lns.size[kind] * 0.5)
+		lns.changes[kind] += 1
+	} else if result != .Sat || (kind != .Groups && !keep_size) {
+		lns_learn(lns, kind, result != .Unknown)
+	}
+	if repeat && result == .Sat && lns.retry == nil {
+		lns.retry = kind
+	} else {
+		lns.retry = nil
+	}
 }
 
 // lns_learn grows or shrinks the size of kind's neighbourhoods: bigger after

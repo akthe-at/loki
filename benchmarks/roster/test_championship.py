@@ -28,6 +28,81 @@ class ChampionshipTest(unittest.TestCase):
         self.assertEqual(sum(map(len, seeds)), len(set.union(*seeds)))
         self.assertEqual(len(set(lock.split()[::2])), len(championship.population()))
 
+    def test_adaptation(self) -> None:
+        """Compare policies under the same first-solution strategy and budget."""
+        with tempfile.TemporaryDirectory() as directory:
+            jobs = championship.plan(Path(directory), "champ-adapt-wall")
+            self.assertEqual(len(jobs), 64)
+            for i in range(0, len(jobs), 4):
+                group = jobs[i : i + 4]
+                self.assertEqual(len({j["sha256"] for j in group}), 1)
+                self.assertEqual(len({j["strategy"] for j in group}), 1)
+                self.assertEqual([j["seed"] for j in group], [1, 1, 2, 2])
+                self.assertEqual(
+                    [j["config"] for j in group],
+                    ["portfolio", "keep-repeat", "keep-repeat", "portfolio"],
+                )
+
+    def test_feedback_start(self) -> None:
+        """Detect a cutoff change before either option can affect search."""
+        a = {"result": "Unknown", "setup_ns": 17, "work": 0.05}
+        b = {"result": "Sat", "setup_ns": 9, "work": 0.01}
+        baseline = scorecard._before_feedback({"rounds": [a, b]})
+        same = {"rounds": [dict(a, setup_ns=19), dict(b, work=0.010000007), a]}
+        self.assertEqual(baseline, scorecard._before_feedback(same))
+        same["rounds"][0]["work"] += 0.000000007
+        self.assertNotEqual(baseline, scorecard._before_feedback(same))
+
+    def test_last_priority(self) -> None:
+        """Reject differences after a successful round on an earlier goal."""
+        a = {"goal": 0, "result": "Sat", "setup_ns": 17, "work": 0.05}
+        b = {"goal": 2, "result": "Sat", "setup_ns": 9, "work": 0.01}
+        base = {
+            "config": "portfolio",
+            "name": "example",
+            "seed": 1,
+            "block": 0,
+            "work_limit": 1,
+            "score": 42,
+            "vector": [-42, 1, -200],
+            "proven_goals": 2,
+            "rounds": [a, b],
+        }
+        last = dict(base, config="last", rounds=[a, b, b], vector=[-42, 1, -202])
+        scorecard._check_priority_scope([base, last])
+        with self.assertRaisesRegex(ValueError, "premature"):
+            changed = dict(last, rounds=[dict(a, work=0.050000007), b])
+            scorecard._check_priority_scope([base, changed])
+        with self.assertRaisesRegex(ValueError, "earlier priorities"):
+            scorecard._check_priority_scope([base, dict(last, vector=[-41, 1, -202])])
+
+    def test_last_plan(self) -> None:
+        """Keep paired budgets, guidance, input order and search seeds aligned."""
+        with tempfile.TemporaryDirectory() as directory:
+            jobs = championship.plan(Path(directory), "champ-adapt-last-wall")
+        self.assertEqual(len(jobs), 96)
+        for i in range(0, len(jobs), 6):
+            runs = jobs[i : i + 6]
+            self.assertEqual(len({r["sha256"] for r in runs}), 1)
+            self.assertEqual(len({r["strategy"] for r in runs}), 1)
+            self.assertEqual([r["seed"] for r in runs], [1, 1, 1, 2, 2, 2])
+            configs = [r["config"] for r in runs]
+            self.assertEqual(set(configs[:3]), {"portfolio", "keep-repeat", "last"})
+            self.assertEqual(configs[:3], configs[:2:-1])
+
+    def test_round_gains(self) -> None:
+        """A reported gain must match a transition on the active priority."""
+        events = [
+            {"cost": -7, "vector": [-7, 2, -5], "prefix": 0},
+            {"cost": -7, "vector": [-7, 1, -2], "prefix": 1},
+            {"cost": -7, "vector": [-7, 1, -8], "prefix": 2},
+        ]
+        row = {"goal": 2, "result": "Sat", "gain": 6}
+        runner._check_gains([row], events)
+        for bad in ([dict(row, goal=1)], [dict(row, gain=7)], [row, row]):
+            with self.assertRaisesRegex(ValueError, "gain"):
+                runner._check_gains(bad, events)
+
     def test_ordering(self) -> None:
         """Reindex the shuffled OPB and compare every coefficient and row."""
 
