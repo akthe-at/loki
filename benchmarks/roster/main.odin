@@ -134,6 +134,9 @@ main :: proc() {
 		}
 		switch os.args[10] {
 		case "default":
+		case "priority", "priority-direct":
+			s.prioritize_hints = true
+			if os.args[10] == "priority-direct" {s.linearization_level = 0}
 		case "polarity":
 			s.initial_search = .Polarity
 		case "activity":

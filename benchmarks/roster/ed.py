@@ -25,8 +25,10 @@ DAILY = {
     ],
 }
 WEEKS = 26
-PREFIX = 24 * 7 * 14
+WEEK_SLOTS = 7 * sum(map(len, DAILY.values()))
+PREFIX = 24 * WEEK_SLOTS
 SEEDS = (1001, 1002, 1003)
+HOLDOUT = (8101, 8102, 8103)
 
 
 def generate(seed: int) -> dict:
@@ -189,6 +191,30 @@ def _index(case: dict, prefix: list) -> dict:
     return {key: j for j, key in enumerate(ids, 1)}
 
 
+def _promoted(name: str, kind: str) -> bool:
+    return name.endswith("-twin") or (
+        kind == "ed-points" and not name.endswith("-ordinary")
+    )
+
+
+def _suggestions(name: str, case: dict, index: dict) -> list[int]:
+    limit = PREFIX
+    if name.endswith("-4w"):
+        limit = 4 * WEEK_SLOTS
+    elif name.endswith("-12w"):
+        limit = 12 * WEEK_SLOTS
+    hints = []
+    for i, p in enumerate(case["greedy"][:limit]):
+        if name.endswith("-noisy") and i % 10 == 9:
+            # Change one in ten picks to the next available person, wrapping
+            # at the end. Do not repair rest or load violations.
+            n = len(case["sites"])
+            others = ((p + j) % n for j in range(1, n))
+            p = next(q for q in others if (i, q) in index)
+        hints.append(index[i, p])
+    return hints
+
+
 def write(root: Path, name: str, data: dict, kind: str) -> None:
     """Compile the same sparse assignment model for both adapters."""
     case = dict(data, optimize=kind == "ed-points")
@@ -196,8 +222,11 @@ def write(root: Path, name: str, data: dict, kind: str) -> None:
         case["hours"] = None
     verify(dict(case, optimize=False), case["greedy"], None)
     prefix = list(enumerate(case["greedy"][:PREFIX]))
-    promoted = name.endswith("-twin") or case["optimize"]
-    index = _index(case, prefix if promoted else [])
+    index = _index(case, prefix if _promoted(name, kind) else [])
+    if name.endswith("-shuffled"):
+        keys = list(index)
+        Random(case["seed"]).shuffle(keys)  # noqa: S311 - reproducible permutation
+        index = {key: j for j, key in enumerate(keys, 1)}
     people = [[] for _ in case["sites"]]
     rows, points = [], []
     for i, (a, b, site) in enumerate(case["slots"]):
@@ -222,7 +251,8 @@ def write(root: Path, name: str, data: dict, kind: str) -> None:
     (root / f"{name}.json").write_text(
         json.dumps({"case": case, "assignments": list(index)})
     )
-    (root / f"{name}.hints").write_text(" ".join(str(index[key]) for key in prefix))
+    hints = _suggestions(name, case, index)
+    (root / f"{name}.hints").write_text(" ".join(map(str, hints)))
 
 
 def validate(
@@ -232,7 +262,7 @@ def validate(
     score: int | None,
     upper: int | None,
     *,
-    hinted: bool,
+    hints: list[int] | None = None,
 ) -> None:
     """Independently score the reference and any solver witness."""
     case = data["case"]
@@ -257,30 +287,71 @@ def validate(
     witness.update(roster=roster, report=report)
     hours = [r["hours"] for r in report["loads"]]
     stats["hour_range"] = [min(hours), max(hours)]
-    if hinted:
-        stats["retained"] = sum(
-            a == b
-            for a, b in zip(roster[:PREFIX], case["greedy"][:PREFIX], strict=True)
+    if hints is not None:
+        stats["retained"] = len(set(hints).intersection(witness["true_ids"]))
+
+
+def annotate(row: dict, events: list[dict]) -> None:
+    """Feasibility ends at the checked solution. Optimization can continue."""
+    if row.get("split") in ("ed-priority", "ed-holdout"):
+        row["report_family"] = row["name"].replace(f"-{row['data_seed']}", "")
+    if row.get("family") in ("ed-cover", "ed-hours") and row["witness_id"]:
+        row["first_checked_ms"] = row["solve_ms"]
+        row["first_work"] = row["work"]
+    if "greedy_score" in row:
+        row["beat_greedy_ms"] = next(
+            (e["ms"] for e in events if -e["cost"] > row["greedy_score"]), None
         )
 
 
-def population() -> dict:
-    """Keep the same leave and shift data across all four models per draw."""
+def population(split: str = "ed") -> dict:
+    """Leave the published v6 inputs and their lock unchanged."""
+    seeds = HOLDOUT if split == "ed-holdout" else SEEDS
+    models = [("ed-hours", ""), ("ed-hours", "-twin"), ("ed-points", "")]
+    if split == "ed":
+        models.insert(0, ("ed-cover", ""))
+    else:
+        models.append(("ed-points", "-ordinary"))
+        if split == "ed-priority":
+            models.extend(
+                ("ed-hours", suffix)
+                for suffix in ("-4w", "-12w", "-noisy", "-shuffled")
+            )
     return {
-        f"{kind}-{seed}{suffix}": ("ed", kind, seed)
-        for seed in SEEDS
-        for kind, suffix in (
-            ("ed-cover", ""),
-            ("ed-hours", ""),
-            ("ed-hours", "-twin"),
-            ("ed-points", ""),
-        )
+        f"{kind}-{seed}{suffix}": (split, kind, seed)
+        for seed in seeds
+        for kind, suffix in models
     }
+
+
+def _priority_blocks(suite: str, name: str, kind: str) -> list:
+    promoted = _promoted(name, kind)
+    if suite == "champ-ed-compare":
+        if kind != "ed-points" or promoted:
+            return []
+        return [
+            (10000, 0, 1, "hints", ["priority", "matched", "native"]),
+            (10000, 0, 1, "first", ["priority-direct", "native-direct"]),
+            (10000, 0, 1, "hints", ["priority-direct", "native-direct"]),
+        ]
+    arms = ["default"] if promoted else ["default", "priority"]
+    mode = "warm" if promoted else "hints"
+    if kind == "ed-hours":
+        if suite == "champ-ed-holdout":
+            return [(1000, 0, 1, mode, arms)]
+        return [(0, 0.4, 1, mode, arms)]
+    # The same deterministic cap with and without stopping at the first
+    # incumbent lets the checker verify that incumbent independently.
+    if not promoted and suite == "champ-ed-holdout":
+        arms = ["priority"]
+    return [(0, 6, 1, m, arms) for m in ("first", mode)]
 
 
 def blocks(suite: str, name: str, kind: str, seed: int) -> list:
     """Separate chronological versus promoted IDs and with versus without hints."""
-    promoted = name.endswith("-twin") or kind == "ed-points"
+    if suite in ("champ-ed-priority", "champ-ed-holdout", "champ-ed-compare"):
+        return _priority_blocks(suite, name, kind)
+    promoted = _promoted(name, kind)
     mode = "warm" if promoted else "cold"
     arms = ["default", "matched", "native"]
     if suite == "champ-ed-direct":
@@ -291,7 +362,10 @@ def blocks(suite: str, name: str, kind: str, seed: int) -> list:
         if kind != "ed-hours":
             return []
         modes = ("ordered", "warm") if promoted else ("cold", "hints")
-        return [(10000, 0, 1, m, ["default"]) for m in modes]
+        return [
+            (10000, 0, 1, m, ["default", "priority"] if m == "hints" else ["default"])
+            for m in modes
+        ]
     if suite == "champ-ed-smoke":
         return [(1000, 0, 1, mode, arms)] if seed == SEEDS[0] and promoted else []
     if kind == "ed-points":

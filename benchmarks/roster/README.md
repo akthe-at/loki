@@ -26,7 +26,12 @@ Open build/candidate/report.md for the paired results. The last command compares
 
 Every shift needs one eligible, available physician. The synthetic limits are 12 hours of rest across sites, three starts per Monday–Sunday week, 40 shifts, 14 overnights and 12 weekend starts. Hours trials add 288–351 hours per person. Preference trials award one point for a preferred site and two for a preferred eight-hour start window.
 
-Warm runs suggest the first 24 weeks of a greedy roster and number those choices first. All assignments remain free. The report compares preference scores against the full greedy roster. Feasibility times use solver return. Use `champ-ed-starts` to isolate hints and ordering, `champ-ed-direct` to skip presolve and LP, or `champ-ed-smoke` for a one-second check.
+Warm runs suggest the first 24 weeks of a greedy roster and number those choices first. All assignments remain free. The report compares preference scores against the full greedy roster. Feasibility times use solver return. Use `champ-ed-direct` to skip presolve and LP, or `champ-ed-smoke` for a one-second check.
+
+- `champ-ed-starts` adds priority on the original IDs to the four controls crossing variable order with phase hints.
+- `champ-ed-priority` compares Loki at equal work. Hours cases include 4, 12 and 24 weeks of hints, a shuffled ID mapping and a run replacing every tenth pick. Preference runs pair a separately checked first solution with a full search.
+- `champ-ed-compare` gives Loki and matched and native CP-SAT the same ordinary-order preference model and hints for ten seconds. A separate direct comparison disables presolve and LP.
+- `champ-ed-holdout` uses seeds 8101–8103, one second for hours and equal Loki work for preferences. These seeds are now regression fixtures.
 
 ## What runs
 
