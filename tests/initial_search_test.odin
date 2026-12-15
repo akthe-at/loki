@@ -156,3 +156,31 @@ initial_empty :: proc(t: ^testing.T) {
 		testing.expect(t, r == .Sat && len(values) == 0 && s.optimal && s.proven_goals == 0)
 	}
 }
+
+// An explicit LP phase can override a hint, even for a prioritized
+// variable. The decision still uses the hint's position in the order.
+@(test)
+priority_lp_phase :: proc(t: ^testing.T) {
+	for guided in ([2]bool{false, true}) {
+		m: loki.Model
+		defer loki.model_destroy(&m)
+		a := loki.new_bool_var(&m)
+		b := loki.new_bool_var(&m)
+		loki.add_clause(&m, a, b)
+		loki.add_hint(&m, b, false)
+		seen: First_Choice
+		s := loki.Search {
+			prioritize_hints    = true,
+			lp_phase            = guided,
+			on_solution         = observe_cost,
+			on_initial_decision = observe_choice,
+			data                = &seen,
+		}
+		r, best, bits := loki.model_minimize(&m, {lits = {loki.lit_not(b)}}, search = &s)
+		defer delete(bits)
+		testing.expect(t, r == .Sat && s.optimal && best == 0)
+		testing.expect_value(t, seen.first, b if guided else loki.lit_not(b))
+		testing.expect(t, !seen.saved && seen.lp == guided)
+		testing.expect_value(t, seen.initial, 0 if guided else 1)
+	}
+}

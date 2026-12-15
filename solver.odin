@@ -818,6 +818,11 @@ deterministic_time :: proc(s: ^Solver) -> f64 {
 // assumptions that is already Unsat with the formula; if it is empty, the
 // formula is Unsat on its own, and every later solve returns .Unsat.
 solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
+	return solve_ordered(s, assumptions, nil)
+}
+
+@(private)
+solve_ordered :: proc(s: ^Solver, assumptions, order: []Literal) -> Result {
 	start := time.tick_now() // the time limit counts the LP's setup too
 	clear(&s.failed_assumptions)
 	if s.proven_unsat {
@@ -848,6 +853,8 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 		s.lp_ready = true
 	}
 
+	next_hint := 0
+	if len(order) > 0 {s.search_work += 1}
 	restart_limit := s.restart_unit
 	interval := s.reduce_first
 	next_reduce := s.conflicts + s.reduce_first
@@ -936,7 +943,13 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 				when LOKI_PROFILE {t1 := time.tick_now()}
 				v: Var
 				ok := false
-				if s.lp_branch && s.lp_has_solution {
+				// Give control back to conflict-driven search on the first
+				// conflict. Backjumps and restarts never replay the prefix.
+				if next_hint < len(order) && s.conflicts == start_conflicts {
+					v, ok = pick_hint(s, order, &next_hint)
+					if limit_reached(s) {continue}
+				}
+				if !ok && s.lp_branch && s.lp_has_solution {
 					v, ok = lp_branch_pick(s)
 					if limit_reached(s) {continue}
 				}
