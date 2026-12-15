@@ -28,6 +28,7 @@ FAMILIES = (
 )
 CONTROL = ("tiny", "locks", "qualification", "rest", "overload", "easy480", "short480")
 IMPOSSIBLE = {"locks", "qualification", "rest", "overload"}
+MONTHLY_LOCK = Path(__file__).with_name("monthly.sha256")
 BOUNDS_LOCK = Path(__file__).with_name("bounds.sha256")
 BLIND_LOCK = Path(__file__).with_name("productivity.sha256")
 LOCK = Path(__file__).with_name("championship.sha256")
@@ -256,6 +257,21 @@ def bounds_population() -> dict:
             "weighted",
             base * 100 + FAMILIES.index("weighted"),
         )
+    return entries
+
+
+def monthly_population() -> dict:
+    """Version 4 adds independent monthly draws and both ordering twins."""
+    entries = _holdout((811, 821, 829), "monthly")
+    for base in (839, 853, 857):
+        for kind in ("mixed28", "mixed31"):
+            entries[f"{kind}-{base}"] = (
+                "monthly", kind, base * 100 + FAMILIES.index(kind)
+            )
+    for kind in ("mixed28", "mixed31"):
+        for base in (811, 839):
+            name = f"{kind}-{base}"
+            entries[f"{name}-twin"] = entries[name]
     return entries
 
 
