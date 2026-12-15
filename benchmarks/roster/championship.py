@@ -29,7 +29,10 @@ FAMILIES = (
 )
 CONTROL = ("tiny", "locks", "qualification", "rest", "overload", "easy480", "short480")
 IMPOSSIBLE = {"locks", "qualification", "rest", "overload"}
-ED_LOCK = Path(__file__).with_name("ed.sha256")
+ED_LOCKS = {
+    split: Path(__file__).with_name(f"{split}.sha256")
+    for split in ("ed", "ed-priority", "ed-holdout")
+}
 PREFERENCE_LOCK = Path(__file__).with_name("preference.sha256")
 MONTHLY_LOCK = Path(__file__).with_name("monthly.sha256")
 BOUNDS_LOCK = Path(__file__).with_name("bounds.sha256")
@@ -335,11 +338,12 @@ def _freeze(root: Path, entries: dict, version: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def freeze_ed(root: Path) -> str:
+def freeze_ed(root: Path, split: str = "ed") -> str:
     """Freeze the original calendars, variable IDs, OPB and partial suggestions."""
-    draws = {seed: ed.generate(seed) for seed in ed.SEEDS}
+    entries = ed.population(split)
+    draws = {seed: ed.generate(seed) for seed in {v[2] for v in entries.values()}}
     lines = []
-    for name, (_, kind, seed) in ed.population().items():
+    for name, (_, kind, seed) in entries.items():
         ed.write(root, name, draws[seed], kind)
         lines.append(f"{_digest(root, name)}  {name}")
     return "\n".join(lines) + "\n"
@@ -352,21 +356,24 @@ def _digest(root: Path, name: str) -> str:
 
 def version(split: str) -> int:
     """Identify the locked population for a championship job."""
-    return {"blind": 2, "bounds": 3, "monthly": 4, "preference": 5, "ed": 6}.get(
-        split, VERSION
-    )
+    if split in ED_LOCKS:
+        return 6
+    return {"blind": 2, "bounds": 3, "monthly": 4, "preference": 5}.get(split, VERSION)
 
 
 def verify_lock(root: Path, *, split: str = "control") -> None:
     """Verify source, ordering, sidecar and grouping identities on replay."""
-    lock = {
-        1: LOCK,
-        2: BLIND_LOCK,
-        3: BOUNDS_LOCK,
-        4: MONTHLY_LOCK,
-        5: PREFERENCE_LOCK,
-        6: ED_LOCK,
-    }[version(split)]
+    lock = (
+        ED_LOCKS[split]
+        if split in ED_LOCKS
+        else {
+            1: LOCK,
+            2: BLIND_LOCK,
+            3: BOUNDS_LOCK,
+            4: MONTHLY_LOCK,
+            5: PREFERENCE_LOCK,
+        }[version(split)]
+    )
     for line in lock.read_text().splitlines():
         expected, name = line.split()
         require(_digest(root, name) == expected, f"changed championship input {name}")
@@ -423,8 +430,16 @@ def _ranked_check(
 
 def _population(root: Path, suite: str) -> dict:
     if suite.startswith("champ-ed"):
-        require(freeze_ed(root) == ED_LOCK.read_text(), "ED population changed")
-        return ed.population()
+        split = {
+            "champ-ed-priority": "ed-priority",
+            "champ-ed-compare": "ed-priority",
+            "champ-ed-holdout": "ed-holdout",
+        }.get(suite, "ed")
+        require(
+            freeze_ed(root, split) == ED_LOCKS[split].read_text(),
+            "ED population changed",
+        )
+        return ed.population(split)
     blind = suite in (
         "champ-productivity-blind",
         "champ-bounds-cross",
@@ -470,7 +485,7 @@ def plan(root: Path, suite: str) -> list[dict]:
     for name, (split, kind, seed) in entries.items():
         schedule = (
             ed.blocks(suite, name, kind, seed)
-            if split == "ed"
+            if split in ED_LOCKS
             else blocks(suite, split, kind)
         )
         if suite == "champ-long" and name in ("weighted-503", "mixed28-503"):
@@ -583,6 +598,9 @@ SUITES = (
     "champ-ed",
     "champ-ed-smoke",
     "champ-ed-starts",
+    "champ-ed-priority",
+    "champ-ed-compare",
+    "champ-ed-holdout",
     "champ-ed-direct",
     "champ-pref-screen",
     "champ-pref-repeat",

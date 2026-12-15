@@ -6,6 +6,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import championship
+import ed
 from checks import require
 
 
@@ -50,9 +51,8 @@ def check_claims(rows: list[dict]) -> dict:
     _check_bound_stops(rows)
     groups = defaultdict(list)
     for r in rows:
-        groups[
-            r["name"].replace("permuted-", "balanced-").removesuffix("-twin")
-        ].append(r)
+        name = r["name"].replace("permuted-", "balanced-").removesuffix("-twin")
+        groups[name.removesuffix("-ordinary")].append(r)
     bounds = {}
     for group in groups.values():
         bound = _reference(group)
@@ -64,14 +64,21 @@ def check_claims(rows: list[dict]) -> dict:
     return bounds
 
 
+def _paired_start(row: dict) -> bool:
+    return (
+        row.get("config") == "adaptive" or row.get("family") == "ed-points"
+    ) and bool(row["work_limit"])
+
+
 def _check_bound_stops(rows: list[dict]) -> None:
     """Pair deterministic stop-at-first runs with their full searches."""
     pairs = defaultdict(dict)
     for r in rows:
-        if r.get("config") == "adaptive" and r["work_limit"]:
+        if _paired_start(r):
             key = r["name"], r["entry"], r["seed"], r["work_limit"]
-            require(r["mode"] not in pairs[key], ("duplicate stop", key))
-            pairs[key][r["mode"]] = r
+            mode = "solve" if r["mode"] in ("hints", "warm") else r["mode"]
+            require(mode not in pairs[key], ("duplicate stop", key))
+            pairs[key][mode] = r
     for key, pair in pairs.items():
         require(pair.keys() == {"first", "solve"}, ("missing stop", key))
         first, full = pair["first"], pair["solve"]
@@ -101,10 +108,7 @@ def annotate(rows: list[dict], events: list[dict]) -> None:
                 None,
             )
         log = history[r["id"]]
-        if "greedy_score" in r:
-            r["beat_greedy_ms"] = next(
-                (e["ms"] for e in log if -e["cost"] > r["greedy_score"]), None
-            )
+        ed.annotate(r, log)
         if len(log) > 1:
             r["first_gain_ms"] = log[1]["ms"]
         if r.get("lp_work") is not None:
@@ -308,7 +312,7 @@ def check_interventions(rows: list[dict], events: list[dict]) -> None:
     _check_partition_starts(rows, history)
     starts = {}
     for r in rows:
-        if r.get("config") == "adaptive" and r["work_limit"]:
+        if _paired_start(r):
             key = r["name"], r["entry"], r["seed"], r["work_limit"]
             first = history[r["id"]][:1]
             require(
@@ -429,7 +433,8 @@ def render(root: Path, rows: list[dict]) -> str:
     ref = {}
     for r in rows:
         cap = f"{r['cap_ms']}ms" if r["cap_ms"] else f"{r['work_limit']}w"
-        groups[r["family"], cap, r["mode"], r["entry"]].append(r)
+        family = r.get("report_family", r["family"])
+        groups[family, cap, r["mode"], r["entry"]].append(r)
         ref[r["block"], r["entry"]] = r
     metrics = (
         "first_reported_ms gain_ms within_1_ms within_0_ms best_ms proof_ms "
@@ -492,7 +497,7 @@ def render(root: Path, rows: list[dict]) -> str:
         "first_lns_work after_ms at_last_ms reused main_reused "
         "main_improvements main_gain"
     ).split()
-    if rows[0]["split"] == "ed":
+    if rows[0]["split"] in championship.ED_LOCKS:
         fields.extend(["hour_range", "retained", "greedy_score", "beat_greedy_ms"])
     lines.extend(
         [

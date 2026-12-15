@@ -160,6 +160,16 @@ def _original_plan(root: Path, suite: str) -> list[dict]:
     return jobs
 
 
+def _hints(root: Path, job: dict) -> Path | None:
+    if job["split"] in championship.ED_LOCKS and job["mode"] in (
+        "warm",
+        "hints",
+        "first",
+    ):
+        return root / (job["name"] + ".hints")
+    return None
+
+
 def run(root: Path, job: dict, n: int) -> dict:
     """Measure a single adapter process and retain its raw output."""
     cmd = (
@@ -195,11 +205,7 @@ def run(root: Path, job: dict, n: int) -> dict:
     if "strategy" in job:
         aux = root / (job["name"] + ".lex")
         cmd.append(job["strategy"])
-        hints = (
-            str(root / (job["name"] + ".hints"))
-            if job["mode"] in ("warm", "hints")
-            else None
-        )
+        hints = _hints(root, job)
         if job["arm"] == "loki":
             cmd.extend(
                 [
@@ -593,14 +599,15 @@ def reconcile(
             score, upper = -cost, -bound
             gap = upper - score
             require(gap >= 0 and (status != "optimal" or gap == 0), (score, upper))
-    if job["split"] == "ed":
+    if job["split"] in championship.ED_LOCKS:
+        path = _hints(root, job)
         ed.validate(
             json.loads((root / f"{name}.json").read_text()),
             stats,
             witness,
             score,
             upper,
-            hinted=job["mode"] in ("warm", "hints"),
+            hints=list(map(int, path.read_text().split())) if path else None,
         )
     elif job["split"] != "local":
         changed = _check_synthetic(
