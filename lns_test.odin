@@ -617,3 +617,81 @@ lns_success_feedback :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+lns_restart_sizes :: proc(t: ^testing.T) {
+	lns: Lns
+	lns.next = .Random_Constraints
+	lns_reset_size(&lns)
+	lns_feedback(&lns, .Constraint_Graph, .Sat, false, false)
+	lns_feedback(&lns, .Random_Variables, .Unknown, false, false)
+	lns_reset_size(&lns, 0.1)
+	for k in Neighbourhood {
+		testing.expect_value(t, lns.size[k], 0.1)
+		testing.expect_value(t, lns.changes[k], 0)
+	}
+	testing.expect_value(t, lns.next, Neighbourhood.Random_Constraints)
+	lns_feedback(&lns, .Random_Constraints, .Unknown, true, true, true)
+	lns_feedback(&lns, .Random_Constraints, .Unknown, true, true, true)
+	testing.expect_value(t, lns.size[.Random_Constraints], 0.025)
+	for _ in 0 ..< 20 {lns_feedback(&lns, .Random_Constraints, .Unknown, true, true, true)}
+	testing.expect_value(t, lns.size[.Random_Constraints], 0.001)
+	lns_feedback(&lns, .Random_Constraints, .Unsat, true, true, true)
+	testing.expect(t, lns.size[.Random_Constraints] > 0.001 && lns.retry == nil)
+}
+
+// There are exactly two legal assignments. A fixed total blocks the only
+// improvement even after both alternatives have been released.
+@(test)
+lns_dependent_total :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	a, b := new_bool_var(&m), new_bool_var(&m)
+	total := new_int_var(&m, 0, 1)
+	label := begin_rule(&m, "choose")
+	add_exactly_one(&m, {a, b})
+	end_rule(&m)
+	add_mixed_linear(&m, {a}, nil, {total}, {-1}, .Eq, 0)
+	g := Goal {
+		lits = {lit_not(b)},
+	}
+	gb := goal_bound_make(&m, g)
+	lns := lns_make(&m, {gb}, 1, 1)
+	defer lns_destroy(&lns)
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+	snap := snapshot_make(&m)
+	defer snapshot_destroy(&snap)
+	snap.bools[lit_var(a)] = true
+	snap.bools[lit_var(label)] = true
+	snap.ints[total] = 1
+	lns.free[lit_var(a)] = true
+	append(&lns.queue, i32(lit_var(a)))
+	lns_release_alternatives(&lns, &s, snap)
+	testing.expect_value(t, len(lns.queue), 2)
+	testing.expect(t, lns.free[lit_var(b)] && !lns.free[lit_var(label)])
+	fixed: [dynamic]Literal
+	defer delete(fixed)
+	for release in ([2]bool{false, true}) {
+		if release {
+			before := s.search_work
+			lns_release_integers(&lns, &s)
+			testing.expect_value(t, s.search_work - before, 3)
+			testing.expect_value(t, len(lns.queue), 3)
+			testing.expect(t, !lns.free[lns.num_bools + int(gb.slack)])
+		}
+		clear(&fixed)
+		append(&fixed, label)
+		lns_hold(&lns, &s, snap, &fixed)
+		testing.expect(t, assume_at_most(&s, gb, 0, &fixed))
+		result := solve_with_assumptions(&s, fixed[:])
+		if release {
+			testing.expect(
+				t,
+				result == .Sat && s.values[lit_var(b)] == .True && s.int_lb[total] == 0,
+			)
+		} else {
+			testing.expect(t, result == .Unsat && lns_blamed(&lns, &s))
+		}
+	}
+}

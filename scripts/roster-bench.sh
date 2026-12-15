@@ -9,7 +9,11 @@ else
     source scripts/env.sh
     export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$PWD/build/zig-cache}"
     mkdir -p build
-    odin build benchmarks/roster -o:speed -out:build/roster-bench
+    flags=(-o:speed)
+    if [[ ${LOKI_LNS_PROFILE:-0} == 1 ]]; then
+        flags+=(-define:LOKI_LNS_PROFILE=true)
+    fi
+    odin build benchmarks/roster "${flags[@]}" -out:build/roster-bench
     if [[ -n ${BENCH_PYTHON:-} ]]; then
         "$BENCH_PYTHON" benchmarks/roster/runner.py "$suite" "$dir"
     else

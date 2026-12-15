@@ -218,6 +218,19 @@ def run(root: Path, job: dict, n: int) -> dict:
     return {"process_ms": elapsed / 1e6, "peak_kib": usage.ru_maxrss}
 
 
+def _details(row: dict, fields: str, data: list[str]) -> None:
+    for key, value in zip(fields.split(), data, strict=True):
+        numeric = float if key.endswith(("_work", "_fraction")) else int
+        row[key] = numeric(value)
+    if "selected" in row:
+        require(row["released"] <= row["selected"] <= row["pool"], "invalid release")
+        require(0 <= row["setup_work"] <= row["work"], "invalid setup")
+        require(row["start_ns"] <= row["end_ns"], "round clock")
+    if "open" in row:
+        require(-1 <= row["open"] <= row["released"], "invalid open domains")
+        require(row["positive"] + row["integers"] <= row["released"], "release mix")
+
+
 def _telemetry(extra: dict, tag: str, data: list[str]) -> None:
     if tag == "meter":
         keys = (
@@ -254,6 +267,20 @@ def _telemetry(extra: dict, tag: str, data: list[str]) -> None:
         )
     elif tag == "branches":
         extra["decisions"] = int(data[0])
+    elif tag == "account":
+        extra.update(
+            lp_work=float(data[0]), reused=int(data[1]), main_reused=int(data[2])
+        )
+    elif tag in ("effort", "domains"):
+        fields = (
+            "pool selected holds start_work setup_work lp_work next_fraction "
+            "start_ns end_ns lp_ns conflicts decisions propagated"
+            if tag == "effort"
+            else "fixed objective integers positive open overlap "
+            "components constraints "
+            "propagation reused trace"
+        )
+        _details(extra["rounds"][-1], fields, data)
     elif tag == "round":
         kind, outcome, local, released, work, setup, *feedback = data
         extra.setdefault("rounds", []).append(
@@ -285,7 +312,17 @@ def decode(raw: str) -> tuple[dict, list[dict], list[int] | None, int, int]:
             if vector:
                 fairness, avoid, prefix = vector
                 events[-1].update(vector=[cost, fairness, avoid], prefix=prefix)
-        elif tag in ("stats", "branches", "round", "meter", "choice", "counts"):
+        elif tag in (
+            "effort",
+            "domains",
+            "account",
+            "stats",
+            "branches",
+            "round",
+            "meter",
+            "choice",
+            "counts",
+        ):
             _telemetry(extra, tag, data)
         elif tag == "prefix":
             extra["proven_goals"] = int(data[0])
@@ -491,7 +528,7 @@ def _check_rounds(job: dict, rounds: list[dict]) -> None:
         "off": set(),
         "portfolio": {"Random_Variables", "Random_Constraints", "Constraint_Graph"},
     }
-    for config in ("keep", "repeat", "keep-repeat", "last"):
+    for config in ("keep", "repeat", "keep-repeat", "last", *championship.EXPERIMENTS):
         allowed[config] = allowed["portfolio"]
     kinds = {"Groups"} if job["group"] else allowed[job["config"]]
     previous = 0
@@ -603,7 +640,7 @@ def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict
     """Account for every trial and verify the saved summaries on replay."""
     rows, events, errors = [], [], []
     if "strategy" in jobs[0]:
-        championship.verify_lock(root)
+        championship.verify_lock(root, blind=jobs[0]["split"] == "blind")
     for job in jobs:
         uid = job["id"]
         try:
@@ -644,6 +681,7 @@ def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict
         import scorecard
 
         scorecard.check_claims(rows)
+        scorecard.check_interventions(rows, events)
     return rows
 
 
@@ -703,7 +741,9 @@ def main() -> None:
             .splitlines()[0],
             "python": sys.version,
             "ortools": ortools.__version__,
-            "championship": championship.VERSION
+            "championship": 2
+            if jobs[0]["split"] == "blind"
+            else championship.VERSION
             if args.suite in championship.SUITES
             else None,
             "generator": cases.VERSION,
@@ -719,7 +759,9 @@ def main() -> None:
                 for p in HERE.glob("*.*")
                 if p.suffix in (".odin", ".py")
             },
-            "flags": "-o:speed",
+            "flags": "-o:speed -define:LOKI_LNS_PROFILE=true"
+            if os.getenv("LOKI_LNS_PROFILE") == "1"
+            else "-o:speed",
             "workers": 1,
             "variant": "championship, see entry and profile per job"
             if args.suite in championship.SUITES

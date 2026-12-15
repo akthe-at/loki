@@ -1,6 +1,7 @@
 package tests
 
 import loki ".."
+import "base:intrinsics"
 import "core:testing"
 
 // independent_set builds the largest-independent-set problem on a random
@@ -226,12 +227,22 @@ lns_final_priority_scope :: proc(t: ^testing.T) {
 					append((^[dynamic]loki.Lns_Round)(data), round)
 				},
 			}
+			if scoped && placement == 0 {
+				search.lns_tuning = {
+					start_fraction = 0.1,
+					short          = true,
+					halve          = true,
+					alternatives   = true,
+					free_integers  = true,
+					relaxation     = true,
+				}
+			}
 			result, costs, bits := loki.model_minimize_lex(&m, goals[:n], search = &search)
 			defer delete(costs)
 			defer delete(bits)
 			testing.expect(t, result == .Sat && !search.optimal && search.lns_improvements > 0)
 			testing.expect_value(t, search.proven_goals, 1 if placement == 1 else 0)
-			for &a in rounds {a.setup = 0}
+			for &a in rounds {a.setup, a.start_time, a.end_time, a.lp_time = 0, 0, 0, 0}
 			if !scoped {
 				append(&expected, ..rounds[:])
 				work = search.deterministic_time
@@ -244,4 +255,105 @@ lns_final_priority_scope :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+@(test)
+lns_productivity_limits :: proc(t: ^testing.T) {
+	for active in ([2]bool{false, true}) {
+		m: loki.Model
+		defer loki.model_destroy(&m)
+		x := independent_set(&m, 300, 900)
+		defer delete(x)
+		rounds: [dynamic]loki.Lns_Round
+		defer delete(rounds)
+		search := loki.Search {
+			max_deterministic_time = 0.35,
+			lns_tuning = {
+				start_fraction = 0.1,
+				short = true,
+				free_integers = true,
+				relaxation = true,
+				alternatives = true,
+				halve = true,
+			},
+			data = &rounds,
+			on_lns_round = proc(data: rawptr, a: loki.Lns_Round) {
+				append((^[dynamic]loki.Lns_Round)(data), a)
+			},
+		}
+		weights := make([]int, len(x))
+		defer delete(weights)
+		for &w in weights {w = -1}
+		hard := loki.Goal {
+			lits    = x,
+			weights = weights,
+		}
+		goals := [2]loki.Goal{hard, {}}
+		if active {goals[0], goals[1] = goals[1], goals[0]}
+		result, costs, bits := loki.model_minimize_lex(&m, goals[:], search = &search)
+		defer delete(costs)
+		defer delete(bits)
+		testing.expect(t, result == .Sat && !search.optimal)
+		testing.expect(t, search.deterministic_time >= 0.35 && search.deterministic_time < 0.36)
+		k := 1 if active else 0
+		testing.expect_value(t, search.proven_goals, k)
+		taken := 0
+		for l in x {if loki.lit_is_true(l, bits) {taken += 1}}
+		testing.expect_value(t, costs[k], -taken)
+		if !testing.expect(t, len(rounds) > 0) {return}
+		testing.expect_value(t, rounds[0].fraction, 0.1 if active else 0.5)
+		for a in rounds {
+			testing.expect_value(t, a.goal, k)
+			testing.expect(
+				t,
+				a.work >= a.setup_work && a.released <= a.selected && a.selected <= a.pool,
+			)
+			if active {
+				testing.expect(t, a.work < 0.012)
+				if a.result == .Unknown {
+					testing.expect_value(t, a.next_fraction, max(0.001, a.fraction / 2))
+				}
+			}
+		}
+	}
+}
+
+// Cancellation between grouped attempts must return the best saved witness.
+@(test)
+lns_tuning_cancel :: proc(t: ^testing.T) {
+	m: loki.Model
+	defer loki.model_destroy(&m)
+	x := independent_set(&m, 300, 900)
+	defer delete(x)
+	loki.begin_rule(&m, "required")
+	loki.add_clause(&m, loki.lit_not(x[0]))
+	loki.end_rule(&m)
+	loki.add_hint(&m, x[0], true)
+	ids: [300]loki.Var
+	for l, i in x {ids[i] = loki.lit_var(l)}
+	stop := false
+	search := loki.Search {
+		lns_tuning = {
+			start_fraction = 0.1,
+			short = true,
+			alternatives = true,
+			free_integers = true,
+			relaxation = true,
+		},
+		lns_only = .Groups,
+		lns_groups = {ids[:150], ids[150:]},
+		stop = &stop,
+		data = &stop,
+		on_lns_round = proc(data: rawptr, round: loki.Lns_Round) {
+			intrinsics.atomic_store((^bool)(data), true)
+		},
+	}
+	result, value, bits := loki.model_maximize(&m, {lits = x}, search = &search)
+	defer delete(bits)
+	testing.expect(t, result == .Sat && !search.optimal && stop && search.bound >= value)
+	testing.expect(t, search.lns_tries >= 1 && search.lns_tries <= 2)
+	testing.expect(t, !loki.lit_is_true(x[0], bits) && value >= search.first_objective)
+	taken := 0
+	for l in x {if loki.lit_is_true(l, bits) {taken += 1}}
+	testing.expect_value(t, taken, value)
 }

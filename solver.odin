@@ -238,6 +238,7 @@ Solver :: struct {
 	lp_time:                time.Duration, // spent in the LP since the solver was made (wall clock; only reported)
 	lp_stats:               LP_Stats,
 	lp_prunes:              int, // LP solves that found a conflict or tightened a bound
+	lns_profile:            Lns_Profile,
 	search_work:            int, // work counted for deterministic_time (see SEARCH_WORK_SECONDS)
 	// Settings
 	phase_saving:           bool,
@@ -398,6 +399,7 @@ solver_make :: proc(f: ^Formula, allocator := context.allocator) -> Solver {
 
 // solver_destroy frees the solver's internal state. It does not free the formula.
 solver_destroy :: proc(s: ^Solver) {
+	when LOKI_LNS_PROFILE {profile_destroy(&s.lns_profile)}
 	// Slices don't remember their allocator, so they're freed with s.allocator.
 	// Dynamic arrays do, so a plain delete is enough.
 	delete(s.values)
@@ -521,6 +523,7 @@ clause_satisfied :: proc(c: Clause, assignment: []bool) -> bool {
 @(private)
 assign :: proc(s: ^Solver, l: Literal, reason: Cref) {
 	v := lit_var(l)
+	when LOKI_LNS_PROFILE {profile_reuse(&s.lns_profile, reason)}
 	s.reasons[v] = reason
 	s.levels[v] = decision_level(s)
 	s.trail_pos[v] = len(s.trail)
@@ -856,7 +859,9 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 		}
 
 		when LOKI_PROFILE {t0 := time.tick_now()}
+		when LOKI_LNS_PROFILE {prior_work := s.search_work}
 		confl := propagate(s)
+		when LOKI_LNS_PROFILE {s.lns_profile.propagation += s.search_work - prior_work}
 		when LOKI_PROFILE {s.prop_time += time.tick_since(t0)}
 		if confl == NO_REASON && s.qhead < len(s.trail) {
 			continue // propagate stopped at a limit: the check above ends the search
@@ -915,6 +920,7 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 				break
 			}
 			if !assumed {
+				when LOKI_LNS_PROFILE {profile_domains(s)}
 				when LOKI_PROFILE {t1 := time.tick_now()}
 				v, ok := pick_unassigned(s)
 				when LOKI_PROFILE {s.pick_time += time.tick_since(t1)}
@@ -939,6 +945,8 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 				s.decisions += 1
 			}
 			new_decision_level(s)
+			when LOKI_LNS_PROFILE {s.lns_profile.trace =
+					s.lns_profile.trace * 1099511628211 + u64(decision) + 1}
 			assign(s, decision, NO_REASON)
 
 		case:
@@ -961,6 +969,10 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 				assign(s, learnt[0], NO_REASON)
 			} else {
 				cr := clause_alloc(s, learnt[:], learned = true, lbd = lbd)
+				when LOKI_LNS_PROFILE {
+					if s.lns_profile.current !=
+					   nil {s.lns_profile.origin[cr] = len(s.lns_profile.interrupted)}
+				}
 				append(&s.learnts, cr)
 				attach(s, cr)
 				assign(s, learnt[0], cr)
@@ -1322,6 +1334,14 @@ arena_compact :: proc(s: ^Solver) {
 
 	for &cr in s.learnts {
 		cr = relocate(s.arena[:], cr)
+	}
+	when LOKI_LNS_PROFILE {
+		live: map[Cref]int
+		for cr, id in s.lns_profile.origin {
+			if s.arena[cr] & RELOCATED_BIT != 0 {live[relocate(s.arena[:], cr)] = id}
+		}
+		delete(s.lns_profile.origin)
+		s.lns_profile.origin = live
 	}
 	// Part 3 - swap
 	delete(s.arena)
