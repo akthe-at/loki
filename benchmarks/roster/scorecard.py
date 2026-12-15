@@ -91,6 +91,81 @@ def _cell(value: object) -> str:
     )
 
 
+def _before_feedback(row: dict) -> list:
+    """Exclude clocks and the successful round's own feedback charge."""
+    prefix = []
+    for a in row.get("rounds", []):
+        record = a.copy()
+        del record["setup_ns"]
+        prefix.append(record)
+        if a["result"] == "Sat":
+            del record["work"]
+            break
+    return prefix
+
+
+def _adaptation(rows: list[dict]) -> list[str]:
+    """Pair each arm with the same guided start and separate priority units."""
+    if not any(r["config"] in ("keep", "repeat", "keep-repeat") for r in rows):
+        return []
+    ref = {(r["block"], "portfolio"): r for r in rows if r["config"] == "portfolio"}
+    families = defaultdict(list)
+    goals = defaultdict(list)
+    mismatches = 0
+    for r in rows:
+        base = ref[r["block"], "portfolio"]
+        keys = (
+            "sha256",
+            "strategy",
+            "profile",
+            "seed",
+            "work_limit",
+            "cap_ms",
+            "initial_vector",
+            "first_work",
+        )
+        require(all(r.get(k) == base.get(k) for k in keys), "unmatched LNS start")
+        if r["work_limit"] and _before_feedback(r) != _before_feedback(base):
+            mismatches += 1
+        families[r["family"], r["config"]].append(r)
+        for a in r.get("rounds", []):
+            goals[r["family"], r["config"], a["goal"]].append(a)
+    lines = [
+        "## Neighborhood feedback",
+        "",
+        "Pairs compare final vectors then proof against the guided portfolio.",
+        f"Work-limited pairs with differing traces before feedback: {mismatches}.",
+        "",
+        "|Family|Policy|Wins/ties/losses|",
+        "|---|---|---|",
+    ]
+    for (family, policy), runs in families.items():
+        lines.append(f"|{family}|{policy}|{_paired(runs, ref, 'portfolio')}|")
+    lines.extend(
+        [
+            "",
+            "Goals are zero-based. Gain counts only improvements within LNS.",
+            "",
+            "|Family|Policy|Goal|Tries|Improved|Unknown|Work|Unknown work|Gain/work|",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+    )
+    for key, attempts in sorted(goals.items()):
+        work = sum(a["work"] for a in attempts)
+        unknown = [a for a in attempts if a["result"] == "Unknown"]
+        cells = [
+            *key,
+            len(attempts),
+            sum(a["result"] == "Sat" for a in attempts),
+            len(unknown),
+            work,
+            sum(a["work"] for a in unknown),
+            sum(a["gain"] for a in attempts) / work if work else None,
+        ]
+        lines.append("|" + "|".join(map(_cell, cells)) + "|")
+    return [*lines, ""]
+
+
 def render(root: Path, rows: list[dict]) -> str:
     """Keep limits and first-witness experiments separate. Show raw quality."""
     from report import distribution
@@ -131,6 +206,7 @@ def render(root: Path, rows: list[dict]) -> str:
         )
         cells.extend(distribution([r.get(m) for r in runs]) for m in metrics)
         lines.append("|" + "|".join(map(str, cells)) + "|")
+    lines.extend(["", *_adaptation(rows)])
     fields = (
         "id name seed entry cap_ms work_limit mode status initial_vector initial_gap "
         "score vector upper gap proven_goals reference_upper first_checked_ms "

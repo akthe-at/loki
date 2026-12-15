@@ -28,6 +28,44 @@ class ChampionshipTest(unittest.TestCase):
         self.assertEqual(sum(map(len, seeds)), len(set.union(*seeds)))
         self.assertEqual(len(set(lock.split()[::2])), len(championship.population()))
 
+    def test_adaptation(self) -> None:
+        """Compare policies under the same first-solution strategy and budget."""
+        with tempfile.TemporaryDirectory() as directory:
+            jobs = championship.plan(Path(directory), "champ-adapt-wall")
+            self.assertEqual(len(jobs), 64)
+            for i in range(0, len(jobs), 4):
+                group = jobs[i : i + 4]
+                self.assertEqual(len({j["sha256"] for j in group}), 1)
+                self.assertEqual(len({j["strategy"] for j in group}), 1)
+                self.assertEqual([j["seed"] for j in group], [1, 1, 2, 2])
+                self.assertEqual(
+                    [j["config"] for j in group],
+                    ["portfolio", "keep-repeat", "keep-repeat", "portfolio"],
+                )
+
+    def test_feedback_start(self) -> None:
+        """Detect a cutoff change before either option can affect search."""
+        a = {"result": "Unknown", "setup_ns": 17, "work": 0.05}
+        b = {"result": "Sat", "setup_ns": 9, "work": 0.01}
+        baseline = scorecard._before_feedback({"rounds": [a, b]})
+        same = {"rounds": [dict(a, setup_ns=19), dict(b, work=0.010000007), a]}
+        self.assertEqual(baseline, scorecard._before_feedback(same))
+        same["rounds"][0]["work"] += 0.000000007
+        self.assertNotEqual(baseline, scorecard._before_feedback(same))
+
+    def test_round_gains(self) -> None:
+        """A reported gain must match a transition on the active priority."""
+        events = [
+            {"cost": -7, "vector": [-7, 2, -5], "prefix": 0},
+            {"cost": -7, "vector": [-7, 1, -2], "prefix": 1},
+            {"cost": -7, "vector": [-7, 1, -8], "prefix": 2},
+        ]
+        row = {"goal": 2, "result": "Sat", "gain": 6}
+        runner._check_gains([row], events)
+        for bad in ([dict(row, goal=1)], [dict(row, gain=7)], [row, row]):
+            with self.assertRaisesRegex(ValueError, "gain"):
+                runner._check_gains(bad, events)
+
     def test_ordering(self) -> None:
         """Reindex the shuffled OPB and compare every coefficient and row."""
 

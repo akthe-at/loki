@@ -424,6 +424,8 @@ Search :: struct {
 	lp_root:                        LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
 	on_solution:                    proc(data: rawptr, costs: []int), // called with each better solution's costs
 	data:                           rawptr, // passed to on_solution
+	lns_keep_size:                  bool, // keep the selector's size after an improvement
+	lns_repeat:                     bool, // give a successful portfolio selector one extra draw
 	lns_only:                       Maybe(Neighbourhood), // nil rotates the three built-in selectors
 	lns_groups:                     [][]Var, // borrowed for .Groups, original Boolean IDs. Invalid and non-fixable IDs are ignored.
 	on_lns_round:                   proc(data: rawptr, round: Lns_Round),
@@ -652,6 +654,7 @@ minimize_lex :: proc(
 	stopped := false
 	repair_attempted := false
 	goals_loop: for gb, k in bounds {
+		lns.retry = nil // success on one priority says little about the next
 		s.lp_objective = i32(gb.slack) // the LP bounds the goal being lowered
 		main_time, lns_time: f64
 		main_budget := MAIN_BUDGET
@@ -681,6 +684,7 @@ minimize_lex :: proc(
 				phases_save(&s, &saved)
 				solver_phases_from(&s, snap)
 				round.kind = lns_choose(&lns, search.lns_only)
+				round.goal, round.fraction = k, lns.size[round.kind]
 				lns_hold(&lns, &s, snap, &fixed)
 				round.setup = time.tick_since(setup_start)
 				if search.on_lns_round != nil {
@@ -758,14 +762,18 @@ minimize_lex :: proc(
 				groups_exhausted = false
 				if try_lns {
 					search.lns_improvements += 1
+					// Charge the extra feedback only once it applies. Charging
+					// setup could shift a cutoff before the first improvement.
+					if search.lns_keep_size || search.lns_repeat {s.search_work += 1}
 				}
 				// Before the phases go back: that takes the solution off the trail.
 				snapshot_save(&s, &snap)
 				found(&s, &snap, goals, sign, search, reported, start)
 				// The bound allows at most cost - 1, so every Sat round lowers
 				// the cost. If it didn't, the loop would never end.
+				round.gain = cost - goal_cost(goals[k], snap)
 				ensure(
-					goal_cost(goals[k], snap) < cost,
+					round.gain > 0,
 					"loki: internal error: the cost bound didn't lower the cost",
 				)
 			}
@@ -777,11 +785,7 @@ minimize_lex :: proc(
 				lns_time += spent
 				search.lns_deterministic_time += spent
 				search.lns_tries += 1
-				// A first improvement does not establish that a larger
-				// group is affordable. Grow only after local exhaustion.
-				if round.kind != .Groups || r != .Sat {
-					lns_learn(&lns, round.kind, r != .Unknown)
-				}
+				lns_feedback(&lns, search, round.kind, r)
 				round.result, round.work = r, spent
 				round.local = r == .Unsat && lns_blamed(&lns, &s)
 				if search.on_lns_round != nil {search.on_lns_round(search.data, round)}

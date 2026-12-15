@@ -255,7 +255,7 @@ def _telemetry(extra: dict, tag: str, data: list[str]) -> None:
     elif tag == "branches":
         extra["decisions"] = int(data[0])
     elif tag == "round":
-        kind, outcome, local, released, work, setup = data
+        kind, outcome, local, released, work, setup, *feedback = data
         extra.setdefault("rounds", []).append(
             {
                 "kind": kind,
@@ -266,6 +266,11 @@ def _telemetry(extra: dict, tag: str, data: list[str]) -> None:
                 "setup_ns": int(setup),
             }
         )
+        if feedback:
+            goal, fraction, gain = feedback
+            extra["rounds"][-1].update(
+                goal=int(goal), fraction=float(fraction), gain=int(gain)
+            )
 
 
 def decode(raw: str) -> tuple[dict, list[dict], list[int] | None, int, int]:
@@ -453,6 +458,29 @@ def _check_search(
             "round totals",
         )
         _check_rounds(job, rounds)
+        if rounds and "goal" in rounds[0]:
+            _check_gains(rounds, events)
+
+
+def _check_gains(rounds: list[dict], events: list[dict]) -> None:
+    """LNS improvements must occur in order among all incumbent changes."""
+    require(events, "LNS without an incumbent")
+    changes = iter(itertools.pairwise(events))
+    for row in rounds:
+        k = row["goal"]
+        require(0 <= k < len(events[0].get("vector", [0])), "invalid priority")
+        if row["result"] != "Sat":
+            continue
+        for before, after in changes:
+            if after.get("prefix", 0) != k:
+                continue
+            old = before.get("vector", [before["cost"]])
+            new = after.get("vector", [after["cost"]])
+            if old[k] - new[k] == row["gain"]:
+                break
+        else:
+            msg = "LNS gain missing from incumbent history"
+            raise ValueError(msg)
 
 
 def _check_rounds(job: dict, rounds: list[dict]) -> None:
@@ -463,8 +491,19 @@ def _check_rounds(job: dict, rounds: list[dict]) -> None:
         "off": set(),
         "portfolio": {"Random_Variables", "Random_Constraints", "Constraint_Graph"},
     }
+    for config in ("keep", "repeat", "keep-repeat"):
+        allowed[config] = allowed["portfolio"]
     kinds = {"Groups"} if job["group"] else allowed[job["config"]]
+    previous = 0
     for row in rounds:
+        if "goal" in row:
+            require(previous <= row["goal"], "priority moved backwards")
+            previous = row["goal"]
+            require(0 < row["fraction"] <= 1, "invalid neighborhood fraction")
+            require(
+                row["gain"] >= 0 and (row["gain"] > 0) == (row["result"] == "Sat"),
+                "invalid gain",
+            )
         require(row["kind"] in kinds, "unexpected selector")
         require(row["result"] in ("Sat", "Unsat", "Unknown"), "unknown outcome")
         require(not row["local"] or row["result"] == "Unsat", "invalid local core")

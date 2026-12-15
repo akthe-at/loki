@@ -584,3 +584,41 @@ lns_group_ids_survive_presolve :: proc(t: ^testing.T) {
 	defer delete(bits)
 	testing.expect(t, result == .Sat && search.optimal && cost == 1 && bits[lit_var(lock)])
 }
+
+@(test)
+lns_success_feedback :: proc(t: ^testing.T) {
+	c: Chain
+	defer model_destroy(&c.m)
+	chain_make(&c)
+	for keep in ([2]bool{false, true}) {
+		for repeat in ([2]bool{false, true}) {
+			lns := lns_make(&c.m, c.bounds[:], 1, 3)
+			defer lns_destroy(&lns)
+			search := Search {
+				lns_keep_size = keep,
+				lns_repeat    = repeat,
+			}
+			first := lns_choose(&lns)
+			lns_feedback(&lns, &search, first, .Sat)
+			testing.expect_value(t, lns.size[first], 0.5 if keep else 0.75)
+			if repeat {
+				testing.expect_value(t, lns_choose(&lns), first)
+				lns_feedback(&lns, &search, first, .Sat)
+			}
+			// Even a second improvement must hand back the turn.
+			graph := lns_choose(&lns)
+			testing.expect_value(t, graph, Neighbourhood.Constraint_Graph)
+			lns_feedback(&lns, &search, graph, .Unknown)
+			testing.expect_value(t, lns.size[graph], 0.25)
+			cons := lns_choose(&lns)
+			testing.expect_value(t, cons, Neighbourhood.Random_Constraints)
+			lns_feedback(&lns, &search, cons, .Unsat)
+			testing.expect_value(t, lns.size[cons], 0.75)
+			testing.expect_value(t, lns_choose(&lns), first)
+			search.lns_only = .Groups
+			lns_feedback(&lns, &search, .Groups, .Sat)
+			testing.expect_value(t, lns.size[.Groups], 0.5)
+			testing.expect(t, lns.retry == nil)
+		}
+	}
+}

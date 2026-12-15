@@ -29,6 +29,9 @@ Neighbourhood :: enum {
 // local=true rules out an improvement only with those holds in force.
 Lns_Round :: struct {
 	kind:     Neighbourhood,
+	goal:     int, // zero-based priority under improvement
+	fraction: f64, // requested share, before rounding or whole constraints
+	gain:     int, // decrease in the active cost, zero unless Sat
 	released: int, // distinct choices, excluding root-fixed variables
 	result:   Result,
 	local:    bool,
@@ -70,7 +73,8 @@ Lns :: struct {
 	con_vars:     []i32,
 	size:         [Neighbourhood]f64, // the fraction of fixable variables each kind frees
 	changes:      [Neighbourhood]int, // how many times size has changed, for the step
-	next:         Neighbourhood, // the kind of the next try
+	next:         Neighbourhood, // next in the regular rotation
+	retry:        Maybe(Neighbourhood), // one extra draw before resuming rotation
 	free:         []bool, // by id: freed in the current try
 	queue:        [dynamic]i32,
 	held:         [dynamic]bool, // by solver variable: an assumption of the current try
@@ -272,6 +276,8 @@ lns_choose :: proc(lns: ^Lns, only: Maybe(Neighbourhood) = nil) -> Neighbourhood
 	kind := lns.next
 	if selected, ok := only.?; ok {
 		kind = selected
+	} else if retry, ok := lns.retry.?; ok {
+		kind = retry
 	} else {
 		// Preserve the original three-way rotation.
 		lns.next = Neighbourhood((int(kind) + 1) % int(Neighbourhood.Groups))
@@ -436,6 +442,21 @@ lns_blamed :: proc(lns: ^Lns, s: ^Solver) -> bool {
 		}
 	}
 	return false
+}
+
+// A first improvement can arrive long before the neighbourhood is
+// exhausted. Optionally retain its size, or sample the successful selector
+// once more. A bonus draw cannot earn another bonus.
+@(private)
+lns_feedback :: proc(lns: ^Lns, search: ^Search, kind: Neighbourhood, result: Result) {
+	if result != .Sat || (kind != .Groups && !search.lns_keep_size) {
+		lns_learn(lns, kind, result != .Unknown)
+	}
+	if search.lns_repeat && search.lns_only == nil && result == .Sat && lns.retry == nil {
+		lns.retry = kind
+	} else {
+		lns.retry = nil
+	}
 }
 
 // lns_learn grows or shrinks the size of kind's neighbourhoods: bigger after

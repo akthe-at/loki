@@ -329,9 +329,7 @@ def plan(root: Path, suite: str) -> list[dict]:
         for cap, work, search, mode, arms in schedule:
             for arm in reversed(arms) if block % 2 else arms:
                 strategy, _, setting = arm.partition("/")
-                config = (
-                    setting if setting in ("portfolio", "off", "days") else "portfolio"
-                )
+                config = setting if setting in SELECTORS else "portfolio"
                 profile = (
                     setting
                     if setting and setting != "portfolio" and config == "portfolio"
@@ -367,7 +365,11 @@ def plan(root: Path, suite: str) -> list[dict]:
     return jobs
 
 
+SELECTORS = ("portfolio", "off", "days", "keep", "repeat", "keep-repeat")
 SUITES = (
+    "champ-adapt-wall",
+    "champ-adapt-base",
+    "champ-adapt",
     "champ-confirm",
     "champ-refine",
     "champ-screen",
@@ -384,6 +386,8 @@ FINALIST = "guided"
 
 def blocks(suite: str, split: str, kind: str) -> list:
     """Specify each budget independently, including stop-at-first witnesses."""
+    if suite.startswith("champ-adapt"):
+        return _adaptation(suite, split, kind)
     main = (1000, 0, 1, "solve")
     first = (1000, 0, 1, "first")
     if suite == "champ-base" and split in ("dev", "control"):
@@ -446,6 +450,25 @@ def blocks(suite: str, split: str, kind: str) -> list:
     if suite == "champ-interactions":
         return _interactions(split, kind)
     return _final(suite, split, kind)
+
+
+def _adaptation(suite: str, split: str, kind: str) -> list:
+    """Compare LNS only, at equal work with the same initial guidance."""
+    if kind not in ("weighted", "targets", "mixed28", "mixed31"):
+        return []
+    if suite == "champ-adapt-wall":
+        if split != "final":
+            return []
+        strategy = final_arms(kind)[1]
+        arms = [f"{strategy}/portfolio", f"{strategy}/keep-repeat"]
+        return [(1000, 0, seed, "solve", arms) for seed in (1, 2)]
+    if split not in ("dev", "tune"):
+        return []
+    selectors = ["portfolio"]
+    if suite == "champ-adapt":
+        selectors.extend(["keep", "repeat", "keep-repeat"])
+    arms = [f"{final_arms(kind)[1]}/{s}" for s in selectors]
+    return [(0, 0.65, seed, "solve", arms) for seed in (1, 2)]
 
 
 def _interactions(split: str, kind: str) -> list:

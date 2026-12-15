@@ -152,3 +152,39 @@ group_rounds_are_scoped :: proc(t: ^testing.T) {
 		testing.expect(t, search.lns_deterministic_time < search.deterministic_time)
 	}
 }
+
+@(test)
+lns_feedback_preserves_incumbent_and_budget :: proc(t: ^testing.T) {
+	for repeat in ([2]bool{false, true}) {
+		m: loki.Model
+		defer loki.model_destroy(&m)
+		x := independent_set(&m, 300, 900)
+		defer delete(x)
+		rounds: [dynamic]loki.Lns_Round
+		defer delete(rounds)
+		search := loki.Search {
+			lns_keep_size = true,
+			lns_repeat = repeat,
+			max_deterministic_time = 0.5,
+			seed = 1,
+			data = &rounds,
+			on_lns_round = proc(data: rawptr, round: loki.Lns_Round) {
+				append((^[dynamic]loki.Lns_Round)(data), round)
+			},
+		}
+		result, value, bits := loki.model_maximize(&m, {lits = x}, search = &search)
+		defer delete(bits)
+		testing.expect(t, result == .Sat && !search.optimal && search.bound >= value)
+		testing.expect(t, search.deterministic_time >= 0.5 && search.deterministic_time < 0.51)
+		testing.expect(t, len(rounds) > 0 && len(rounds) == search.lns_tries)
+		gain, successes := 0, 0
+		for a in rounds {
+			testing.expect(t, a.goal == 0 && a.fraction > 0 && a.fraction <= 1)
+			testing.expect(t, a.gain >= 0 && (a.gain > 0) == (a.result == .Sat))
+			if a.result == .Sat {successes += 1}
+			gain += a.gain
+		}
+		testing.expect(t, successes == search.lns_improvements && gain > 0)
+		testing.expect(t, search.first_objective + gain <= value)
+	}
+}

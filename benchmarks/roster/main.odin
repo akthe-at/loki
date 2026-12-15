@@ -159,6 +159,9 @@ main :: proc() {
 		s.on_lns_round = record_round
 		switch os.args[7] {
 		case "portfolio":
+		case "keep", "repeat", "keep-repeat":
+			s.lns_keep_size = os.args[7] != "repeat"
+			s.lns_repeat = os.args[7] != "keep"
 		case "off":
 			s.no_lns = true
 		case "random":
@@ -244,7 +247,18 @@ main :: proc() {
 			s.first_incumbent_work,
 		)
 		for a in r.rounds {
-			fmt.println("round", a.kind, a.result, a.local, a.released, a.work, int(a.setup))
+			fmt.println(
+				"round",
+				a.kind,
+				a.result,
+				a.local,
+				a.released,
+				a.work,
+				int(a.setup),
+				a.goal,
+				a.fraction,
+				a.gain,
+			)
 		}
 	}
 	for e in r.events {
