@@ -321,6 +321,53 @@ func (m *Model) AddMinEquality(target IntVar, xs []IntVar) error {
 	}, target, xs)
 }
 
+// AddAllDifferent requires pairwise distinct values. Use small finite
+// domains, as the encoding enumerates every value.
+func (m *Model) AddAllDifferent(xs []IntVar) error {
+	if m.h == nil {
+		return ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	p, n, err := vars(xs)
+	if err != nil {
+		return err
+	}
+	_, err = m.check(C.loki_add_all_different(m.h, p, n))
+	return err
+}
+
+// Transition consumes Value and moves from state From to state To.
+type Transition struct {
+	From  int32
+	Value int64
+	To    int32
+}
+
+// AddAutomaton requires a path from start to an accepting state consuming
+// xs in order. States range from zero through stateCount-1. For empty xs,
+// start must be accepting. Multiple paths may consume the same sequence.
+func (m *Model) AddAutomaton(xs []IntVar, stateCount, start int32, accepting []int32, transitions []Transition) error {
+	if m.h == nil {
+		return ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	p, n, err := vars(xs)
+	if err != nil {
+		return err
+	}
+	if len(accepting) > math.MaxInt32 || len(transitions) > math.MaxInt32 {
+		return errors.New("loki: automaton array length exceeds int32")
+	}
+	edges := make([]C.loki_transition, len(transitions))
+	for i, e := range transitions {
+		edges[i] = C.loki_transition{from: C.int32_t(e.From), value: C.int64_t(e.Value), to: C.int32_t(e.To)}
+	}
+	finals := (*C.int32_t)(unsafe.Pointer(unsafe.SliceData(accepting)))
+	_, err = m.check(C.loki_add_automaton(m.h, p, n, C.int32_t(stateCount), C.int32_t(start),
+		finals, C.int32_t(len(accepting)), unsafe.SliceData(edges), C.int32_t(len(edges))))
+	return err
+}
+
 // AddAbsEquality requires target to equal the absolute value of x.
 func (m *Model) AddAbsEquality(target, x IntVar) error {
 	if m.h == nil {

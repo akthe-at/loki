@@ -172,6 +172,11 @@ class _Goal(ctypes.Structure):
 
 _OPTS = ctypes.POINTER(_Options)
 
+
+class _Transition(ctypes.Structure):
+    _fields_ = [("source", _I32), ("value", _I64), ("target", _I32)]
+
+
 # Every function's argument and result types. Without them ctypes assumes
 # every result is a C int (32 bits): a 64-bit pointer would come back cut in
 # half.
@@ -191,6 +196,21 @@ _SIGNATURES = {
     "loki_add_int_linear": ([_HANDLE, _I32P, _I64P, _I32, _I32, _I64], _I32),
     "loki_add_max_equality": ([_HANDLE, _I32, _I32P, _I32], _I32),
     "loki_add_min_equality": ([_HANDLE, _I32, _I32P, _I32], _I32),
+    "loki_add_all_different": ([_HANDLE, _I32P, _I32], _I32),
+    "loki_add_automaton": (
+        [
+            _HANDLE,
+            _I32P,
+            _I32,
+            _I32,
+            _I32,
+            _I32P,
+            _I32,
+            ctypes.POINTER(_Transition),
+            _I32,
+        ],
+        _I32,
+    ),
     "loki_add_abs_equality": ([_HANDLE, _I32, _I32], _I32),
     "loki_add_mixed_linear": (
         [_HANDLE, _I32P, _I64P, _I32, _I32P, _I64P, _I32, _I32, _I64],
@@ -551,6 +571,49 @@ class Model:
     def add_min_equality(self, target: IntVar, int_vars: Iterable[IntVar]) -> None:
         """Require target to equal the smallest of the nonempty int_vars."""
         self._add_extreme_equality(_lib.loki_add_min_equality, target, int_vars)
+
+    def add_all_different(self, int_vars: Iterable[IntVar]) -> None:
+        """Require distinct values. Use small domains as each value is enumerated."""
+        xs = _array32([_index(x) for x in int_vars], "variable")
+        self._check(
+            _lib.loki_add_all_different(self._handle(), xs, _i32(len(xs), "length"))
+        )
+
+    def add_automaton(
+        self,
+        int_vars: Iterable[IntVar],
+        state_count: int,
+        start: int,
+        accepting: Iterable[int],
+        transitions: Iterable[tuple[int, int, int]],
+    ) -> None:
+        """
+        Require a path from start to an accepting state consuming int_vars in order.
+
+        Each transition is (source, value, destination). States are numbered
+        from zero to state_count - 1. An empty input accepts if start is accepting.
+        """
+        xs = _array32([_index(x) for x in int_vars], "variable")
+        finals = _array32(list(accepting), "accepting state")
+        edges = [
+            _Transition(
+                _i32(src, "source"), _i64(value, "value"), _i32(dst, "destination")
+            )
+            for src, value, dst in transitions
+        ]
+        self._check(
+            _lib.loki_add_automaton(
+                self._handle(),
+                xs,
+                _i32(len(xs), "length"),
+                _i32(state_count, "state count"),
+                _i32(start, "start"),
+                finals,
+                _i32(len(finals), "accepting count"),
+                (_Transition * len(edges))(*edges),
+                _i32(len(edges), "transition count"),
+            )
+        )
 
     def add_abs_equality(self, target: IntVar, x: IntVar) -> None:
         """Require target to equal the absolute value of x."""

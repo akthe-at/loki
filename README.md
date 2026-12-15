@@ -202,6 +202,31 @@ CGO_ENABLED=1 CC="zig cc -target x86_64-linux-musl" \
   go build -ldflags '-linkmode external -extldflags -static' ./examples/nqueens
 ```
 
+### Distinct values and sequences
+
+| Constraint | C | Go | Python |
+|---|---|---|---|
+| Pairwise distinct integers | `loki_add_all_different` | `AddAllDifferent` | `add_all_different` |
+| Accepted integer sequence | `loki_add_automaton` | `AddAutomaton` | `add_automaton` |
+
+Both constraints honor named rules. Use small finite domains for distinct values because Loki enumerates their values. Repeating a variable in that constraint makes it infeasible.
+
+An automaton reads one integer per step. Each transition gives the source state, signed 64-bit input value and destination state. Use `loki_transition` in C, `loki.Transition` in Go or a triple in Python. State numbers start at zero. Any path ending in an accepting state suffices. An empty sequence succeeds exactly when the start state is accepting.
+
+For example, assign three distinct jobs numbered 0 through 2. State 0 allows any job. State 1 follows job 2 and forbids job 0 immediately afterward.
+
+```python
+from loki import Model, Result
+
+with Model() as m:
+    jobs = [m.new_int(0, 2) for _ in range(3)]
+    m.add_all_different(jobs)
+    edges = [(0, 0, 0), (0, 1, 0), (0, 2, 1), (1, 1, 0), (1, 2, 1)]
+    m.add_automaton(jobs, state_count=2, start=0, accepting=[0, 1], transitions=edges)
+    if m.solve() == Result.SAT:
+        print([m.int_value(x) for x in jobs])
+```
+
 ### building a model
 
 Writing DIMACS by hand gets old fast. With a `Model` you make variables and add constraints in code:

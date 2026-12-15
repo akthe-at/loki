@@ -67,7 +67,8 @@ Handle :: struct {
 	model:       loki.Model,
 	solver:      Maybe(loki.Solver), // for model as it was at solver_size; see solver_for
 	solver_size: Model_Size,
-	solution:    []bool, // from the last solve that said SAT; nil otherwise
+	sat:         bool, // a SAT model with no Boolean variables has an empty solution
+	solution:    []bool,
 	costs:       []int, // each goal's value in that solution, after an optimization
 	optimal:     bool, // those values are proven best
 	final_bound: Maybe(int),
@@ -286,6 +287,7 @@ loki_solve_assuming :: proc "c" (h: ^Handle, lits: [^]i32, n: i32, opts: ^Option
 	)
 	#partial switch result {
 	case .Sat:
+		h.sat = true
 		h.solution = solution
 		return SAT
 	case .Unsat:
@@ -489,7 +491,7 @@ loki_value :: proc "c" (h: ^Handle, lit: i32) -> i32 {
 	if !ok {
 		return fail_literal(h, #procedure, lit)
 	}
-	if h.solution == nil {
+	if !h.sat {
 		return fail(h, ERR_NO_SOLUTION, #procedure, "no solution to read")
 	}
 
@@ -517,6 +519,7 @@ to_literal :: proc(h: ^Handle, x: i32) -> (loki.Literal, bool) {
 @(private)
 forget_solution :: proc(h: ^Handle) {
 	delete(h.solution)
+	h.sat = false
 	h.solution = nil
 	delete(h.costs)
 	h.costs = nil
@@ -1014,7 +1017,7 @@ loki_int_value :: proc "c" (h: ^Handle, x: i32, value: ^i64) -> i32 {
 	if !int_var_ok(h, x) {
 		return fail_int_var(h, #procedure, x)
 	}
-	if h.solution == nil {
+	if !h.sat {
 		return fail(h, ERR_NO_SOLUTION, #procedure, "no solution to read")
 	}
 
@@ -1115,6 +1118,7 @@ optimize :: proc(
 	}
 	#partial switch result {
 	case .Sat:
+		h.sat = true
 		h.solution = solution
 		h.optimal = search.optimal
 		h.bound = search.bound
