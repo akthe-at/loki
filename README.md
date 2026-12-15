@@ -101,6 +101,18 @@ main :: proc() {
 
 If you want more control (settings like restarts, phase saving or clause minimization, or stats after the solve), use `parse_dimacs` + `solver_make` + `solve` directly. `api.odin` shows how they fit together.
 
+### Optimization options
+
+| C | Go | Python | Effect |
+|---|---|---|---|
+| `LOKI_INITIAL_COEFFICIENTS` | `InitialCoefficients` | `initial_search="coefficients"` | Favor large objective terms |
+| `LOKI_INITIAL_RELAXATION` | `InitialRelaxation` | `initial_search="relaxation"` | Try LP values first |
+| `LOKI_INITIAL_SELECTIVE` | `InitialSelective` | `initial_search="selective"` | Use LP guidance selectively |
+| `LOKI_PROFILE_FULL_ROOT` | `ProfileFullRoot` | `profile="full_root"` | Presolve and a full root LP |
+
+Read optimization statistics with `loki_get_search_stats`, `m.SearchStats()` or `m.search_stats()`.
+Check the solution count before reading the first objective.
+
 ### from C and Python
 
 loki builds as a shared library with a C API, so other languages can use it too:
@@ -113,7 +125,7 @@ From C, include `include/loki.h` and link with `-lloki`. Every function checks i
 
 Everything the CLI's flags do is there too, plus a few things the CLI can't do:
 
-- **limits and stopping**: `loki_solve_opts`, `loki_minimize_opts` and friends take a `loki_options` (start from `LOKI_OPTIONS_INIT`): a time limit, deterministic work, conflicts, the seed, the coverage profile, and a `loki_stop` flag another thread can set. A stopped optimization keeps its best solution; `loki_optimal` and `loki_objective_bound` say how good it is, and `loki_first_solution_time` and `loki_solution_count` how soon it found a solution and how many better ones followed (the CLI's `o` lines).
+- **limits and stopping**: `loki_solve_opts`, `loki_minimize_opts` and friends take a `loki_options` (start from `LOKI_OPTIONS_INIT`): a time limit, deterministic work, conflicts, the seed, the optimization profile, initial search guidance, and a `loki_stop` flag another thread can set. A stopped optimization keeps its best solution; `loki_optimal` and `loki_objective_bound` say how good it is, and `loki_first_solution_time` and `loki_solution_count` how soon it found a solution and how many better ones followed (the CLI's `o` lines).
 - **why is it Unsat?**: `loki_begin_rule` / `loki_end_rule` name groups of constraints, and `loki_broken_rule` names the ones that clash. `loki_solve_assuming` tries assumptions, and `loki_failed` says which ones are to blame. A model keeps its solver between solves while it doesn't change, so what it learned carries over.
 - **hints**: `loki_add_hint` and `loki_add_int_hint`, say last week's roster.
 - **ranked goals**: `loki_minimize_lex` minimizes several goals in priority order.

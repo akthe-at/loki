@@ -37,8 +37,23 @@ def expression(terms: opb.Expression) -> cp_model.LinearExpr | int:
     )
 
 
+native = options[:1] == ["native"]
 for terms, rhs in rows:
-    model.add(expression(terms) >= rhs)
+    if native and rhs == -1 and all(w == -1 and not neg for w, _, neg in terms):
+        model.add_at_most_one(variables[i - 1] for _, i, _ in terms)
+    elif native and rhs == 1 and all(w == 1 and not neg for w, _, neg in terms):
+        model.add_bool_or(variables[i - 1] for _, i, _ in terms)
+    else:
+        model.add(expression(terms) >= rhs)
+if options and options[0] in ("native", "matched"):
+    options = options[1:]
+    if options:
+        import lex_cp
+
+        lex_cp.solve(
+            model, variables, expression(goal), solver, options[0], mode, begin
+        )
+        sys.exit()
 if options and options[0] in ("spread", "targets"):
     import lex_cp
 
@@ -52,6 +67,13 @@ if goal is not None:
 start = now()
 status = solver.solve(model, callback if goal is not None else None)
 done = now()
+print("branches", solver.num_branches)
+print(
+    "counts",
+    solver.response_proto.num_restarts,
+    solver.response_proto.num_binary_propagations,
+    solver.response_proto.num_integer_propagations,
+)
 for stamp, cost in events:
     print("event", stamp, cost)
 label = solver.status_name(status).lower()

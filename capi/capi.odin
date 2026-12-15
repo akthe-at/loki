@@ -45,6 +45,13 @@ EQ :: 3
 // Optimization profiles for Options.profile.
 PROFILE_DEFAULT :: 0
 PROFILE_COVERAGE :: 1 // see loki.search_coverage_profile
+PROFILE_FULL_ROOT :: 2
+
+// Stable C values, independent of the internal enum order.
+INITIAL_DEFAULT :: 0
+INITIAL_COEFFICIENTS :: 1
+INITIAL_RELAXATION :: 2
+INITIAL_SELECTIVE :: 3
 
 // LIMIT_MAX is one more than the largest time_limit or max_work, in seconds,
 // that Options takes (as the CLI does): more would overflow a time.Duration.
@@ -60,8 +67,7 @@ Handle :: struct {
 	costs:       []int, // each goal's value in that solution, after an optimization
 	optimal:     bool, // those values are proven best
 	bound:       Maybe(int), // no solution beats this on the first goal, after an optimization said SAT or UNKNOWN
-	first_time:  time.Duration, // from the start of the optimization that found costs to its first solution
-	solutions:   int, // the solutions that optimization found, each better than the one before
+	stats:       Maybe(Search_Stats), // available after any optimization, even without a solution
 	unsat:       bool, // the last solve said UNSAT: failed and broken are its explanation
 	failed:      [dynamic]loki.Literal, // the assumptions to blame (rule labels among them)
 	broken:      [dynamic]cstring, // the names of the rules to blame, owned here
@@ -106,21 +112,32 @@ Stop :: struct {
 // older caller's smaller struct from its own and treat the missing fields as
 // zero. Every other zero field means no limit, seed 0 or the default profile.
 Options :: struct {
-	size:          i32, // size_of(Options) as the caller knows it
-	profile:       i32, // PROFILE_DEFAULT or PROFILE_COVERAGE (optimization only)
-	time_limit:    f64, // seconds for the whole call; 0 for none
-	max_work:      f64, // deterministic seconds (see loki.deterministic_time); 0 for none
-	max_conflicts: i64, // for the whole call; 0 for none
-	seed:          u64, // for LNS's random choices (optimization only)
-	stop:          ^Stop, // nil for none
+	size:           i32, // size_of(Options) as the caller knows it
+	profile:        i32, // optimization only
+	time_limit:     f64, // seconds for the whole call; 0 for none
+	max_work:       f64, // deterministic seconds (see loki.deterministic_time); 0 for none
+	max_conflicts:  i64, // for the whole call; 0 for none
+	seed:           u64, // for LNS's random choices (optimization only)
+	stop:           ^Stop, // nil for none
+	initial_search: i32, // only present after the original 48-byte layout
 }
-#assert(size_of(Options) == 48)
+#assert(size_of(Options) == 56)
+#assert(offset_of(Options, initial_search) == 48)
 #assert(offset_of(Options, time_limit) == 8)
 #assert(offset_of(Options, stop) == 40)
 
 // OPTIONS_SIZES are the sizes loki_options has had; read_options takes any.
 @(private)
-OPTIONS_SIZES :: [?]i32{48}
+OPTIONS_SIZES :: [?]i32{48, 56}
+
+// Search_Stats mirrors loki_search_stats in loki.h.
+Search_Stats :: struct {
+	first_solution_time, first_solution_work, deterministic_time: f64,
+	first_objective, solutions, proven_goals:                     i64,
+	conflicts, decisions, propagations, restarts:                 i64,
+	lp_phase_choices, lns_tries, lns_improvements:                i64,
+}
+#assert(size_of(Search_Stats) == 104)
 
 // Bound is which literal int_literal makes.
 @(private)
@@ -224,7 +241,7 @@ loki_solve :: proc "c" (h: ^Handle) -> i32 {
 }
 
 // loki_solve_opts is loki_solve within the limits of opts (nil for none). A
-// limit or a stop ends it with UNKNOWN. seed and profile don't apply. Errors:
+// limit or a stop ends it with UNKNOWN. Optimization settings do not apply. Errors:
 // ERR_NULL for a nil h, ERR_ARGUMENT for bad options (see read_options).
 @(export)
 loki_solve_opts :: proc "c" (h: ^Handle, opts: ^Options) -> i32 {
@@ -500,8 +517,7 @@ forget_solution :: proc(h: ^Handle) {
 	h.costs = nil
 	h.optimal = false
 	h.bound = nil
-	h.first_time = 0
-	h.solutions = 0
+	h.stats = nil
 	h.unsat = false
 	clear(&h.failed)
 	for name in h.broken {
@@ -513,7 +529,7 @@ forget_solution :: proc(h: ^Handle) {
 // read_options turns opts into search's settings and returns OK. A nil opts
 // leaves search as it is: no limits. Errors (ERR_ARGUMENT): a time_limit or
 // max_work that is negative, not a number or LIMIT_MAX or more; a negative
-// max_conflicts; a profile that isn't PROFILE_DEFAULT or PROFILE_COVERAGE.
+// max_conflicts; an unknown profile or initial search mode.
 @(private)
 read_options :: proc(h: ^Handle, caller: string, opts: ^Options, search: ^loki.Search) -> i32 {
 	if opts == nil {
@@ -559,14 +575,24 @@ read_options :: proc(h: ^Handle, caller: string, opts: ^Options, search: ^loki.S
 	case PROFILE_DEFAULT:
 	case PROFILE_COVERAGE:
 		loki.search_coverage_profile(search)
+	case PROFILE_FULL_ROOT:
+		search.presolve = true
+		search.lp_root = .Full
 	case:
-		return fail(
-			h,
-			ERR_ARGUMENT,
-			caller,
-			"profile %d is not LOKI_PROFILE_DEFAULT or LOKI_PROFILE_COVERAGE",
-			opts.profile,
-		)
+		return fail(h, ERR_ARGUMENT, caller, "unknown profile %d", opts.profile)
+	}
+	if opts.size >= 56 {
+		switch opts.initial_search {
+		case INITIAL_DEFAULT:
+		case INITIAL_COEFFICIENTS:
+			search.initial_search = .Coefficients
+		case INITIAL_RELAXATION:
+			search.initial_search = .Relaxation
+		case INITIAL_SELECTIVE:
+			search.initial_search = .Selective
+		case:
+			return fail(h, ERR_ARGUMENT, caller, "unknown initial_search %d", opts.initial_search)
+		}
 	}
 
 	search.time_limit = time.Duration(opts.time_limit * f64(time.Second))
@@ -1053,13 +1079,26 @@ optimize :: proc(
 			&search,
 		)
 	}
+	h.stats = Search_Stats {
+		first_solution_time = time.duration_seconds(search.first_incumbent_time),
+		first_solution_work = search.first_incumbent_work,
+		deterministic_time  = search.deterministic_time,
+		first_objective     = i64(search.first_objective),
+		solutions           = i64(search.solutions),
+		proven_goals        = i64(search.proven_goals),
+		conflicts           = i64(search.conflicts),
+		decisions           = i64(search.decisions),
+		propagations        = i64(search.propagated),
+		restarts            = i64(search.restarts),
+		lp_phase_choices    = i64(search.lp_stats.phase_choices),
+		lns_tries           = i64(search.lns_tries),
+		lns_improvements    = i64(search.lns_improvements),
+	}
 	#partial switch result {
 	case .Sat:
 		h.solution = solution
 		h.optimal = search.optimal
 		h.bound = search.bound
-		h.first_time = search.first_incumbent_time
-		h.solutions = search.solutions
 		return SAT
 	case .Unsat:
 		return UNSAT
@@ -1276,6 +1315,22 @@ loki_objective_bound :: proc "c" (h: ^Handle, bound: ^i64) -> i32 {
 	return OK
 }
 
+// Copy a snapshot to caller-owned storage. Check the size before writing.
+@(export)
+loki_get_search_stats :: proc "c" (h: ^Handle, stats: ^Search_Stats, size: i32) -> i32 {
+	context = capi_context()
+	if h == nil {return ERR_NULL}
+	begin(h)
+	if stats == nil {return fail(h, ERR_NULL, #procedure, "stats is NULL")}
+	if size != size_of(Search_Stats) {
+		return fail(h, ERR_ARGUMENT, #procedure, "unknown search stats size %d", size)
+	}
+	report, ok := h.stats.?
+	if !ok {return fail(h, ERR_NO_SOLUTION, #procedure, "no optimization statistics")}
+	stats^ = report
+	return OK
+}
+
 // loki_first_solution_time writes to seconds how long the last optimization
 // took to find its first solution, from when the solver started on it
 // (presolve included, reading the arguments not), and returns OK. Errors:
@@ -1294,7 +1349,7 @@ loki_first_solution_time :: proc "c" (h: ^Handle, seconds: ^f64) -> i32 {
 	if h.costs == nil {
 		return fail(h, ERR_NO_SOLUTION, #procedure, "no solution: minimize or maximize first")
 	}
-	seconds^ = time.duration_seconds(h.first_time)
+	seconds^ = h.stats.?.first_solution_time
 	return OK
 }
 
@@ -1314,7 +1369,7 @@ loki_solution_count :: proc "c" (h: ^Handle, count: ^i64) -> i32 {
 	if h.costs == nil {
 		return fail(h, ERR_NO_SOLUTION, #procedure, "no solution: minimize or maximize first")
 	}
-	count^ = i64(h.solutions)
+	count^ = h.stats.?.solutions
 	return OK
 }
 

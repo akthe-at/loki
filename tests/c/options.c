@@ -1,6 +1,7 @@
 /* options.c: limits, a stop from another thread, rules, assumptions, hints
  * and ranked goals, through loki.h. Exit code 0 means every check passed. */
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -135,7 +136,13 @@ static void ranked_goals(void) {
     /* First the smallest x + y, then the smallest x among those. */
     int64_t minus_y[] = {1};
     loki_goal goals[2] = {{.vars = xy, .n_vars = 2}, {.vars = xy, .coefs = minus_y, .n_vars = 1}};
-    check(loki_minimize_lex(m, goals, 2, NULL) == LOKI_SAT, "minimize two goals");
+    loki_options opts = LOKI_OPTIONS_INIT;
+    opts.profile = LOKI_PROFILE_FULL_ROOT;
+    opts.initial_search = LOKI_INITIAL_RELAXATION;
+    check(loki_minimize_lex(m, goals, 2, &opts) == LOKI_SAT, "minimize two goals");
+    loki_search_stats stats;
+    check(loki_get_search_stats(m, &stats, sizeof stats) == LOKI_OK && stats.proven_goals == 2,
+          "both priorities proven");
     int64_t v0 = -1, v1 = -1;
     loki_goal_value(m, 0, &v0);
     loki_goal_value(m, 1, &v1);
@@ -173,11 +180,62 @@ static void first_solution(void) {
     loki_model_free(m);
 }
 
+static void initial_search(void) {
+    _Static_assert(offsetof(loki_options, initial_search) == 48, "original options layout");
+    loki_model *m = loki_model_new();
+    loki_options opts = LOKI_OPTIONS_INIT;
+    loki_search_stats stats = {0};
+    int32_t a = loki_new_bool(m), b = loki_new_bool(m);
+    int32_t both[] = {a, b};
+    int64_t weight = 7;
+    loki_add_exactly_one(m, both, 2);
+    check(loki_get_search_stats(NULL, &stats, sizeof stats) == LOKI_ERR_NULL, "null model");
+    check(loki_get_search_stats(m, NULL, sizeof stats) == LOKI_ERR_NULL, "null stats");
+    check(loki_get_search_stats(m, &stats, sizeof stats) == LOKI_ERR_NO_SOLUTION, "no stats yet");
+
+    /* A legacy caller owns only the prefix. Poison the bytes beyond it. */
+    opts.size = 48;
+    opts.initial_search = -1;
+    check(loki_maximize_opts(m, &b, &weight, 1, NULL, NULL, 0, &opts) == LOKI_SAT,
+          "original options still work");
+    opts.size = sizeof opts;
+    check(loki_maximize_opts(m, &b, &weight, 1, NULL, NULL, 0, &opts) == LOKI_ERR_ARGUMENT,
+          "reject unknown initial search");
+    check(loki_get_search_stats(m, &stats, sizeof stats) == LOKI_OK &&
+          stats.first_objective == 0 && stats.solutions == 2, "default stats survive bad options");
+
+    opts.initial_search = LOKI_INITIAL_SELECTIVE;
+    check(loki_maximize_opts(m, &b, &weight, 1, NULL, NULL, 0, &opts) == LOKI_SAT, "selective");
+    check(loki_get_search_stats(m, &stats, sizeof stats - 1) == LOKI_ERR_ARGUMENT &&
+          stats.solutions == 2, "refuse wrong size without writing");
+    check(loki_get_search_stats(m, &stats, sizeof stats) == LOKI_OK &&
+          stats.first_objective == 7 && stats.solutions == 1 && stats.lp_phase_choices > 0 &&
+          stats.first_solution_work > 0 && stats.deterministic_time >= stats.first_solution_work,
+          "LP guidance finds the best solution first");
+
+    opts.stop = loki_stop_new();
+    loki_stop_request(opts.stop);
+    check(loki_minimize_opts(m, &a, NULL, 1, NULL, NULL, 0, &opts) == LOKI_UNKNOWN, "stopped");
+    loki_stop_free(opts.stop);
+    check(loki_get_search_stats(m, &stats, sizeof stats) == LOKI_OK &&
+          stats.first_objective == 0 && stats.solutions == 0 && stats.proven_goals == 0 &&
+          stats.first_solution_time == 0 && stats.first_solution_work == 0, "fresh UNKNOWN stats");
+    loki_add_clause(m, NULL, 0);
+    check(loki_minimize(m, &a, NULL, 1, NULL, NULL, 0) == LOKI_UNSAT, "infeasible");
+    check(loki_get_search_stats(m, &stats, sizeof stats) == LOKI_OK && stats.solutions == 0,
+          "UNSAT stats");
+    loki_solve(m);
+    check(loki_get_search_stats(m, &stats, sizeof stats) == LOKI_ERR_NO_SOLUTION,
+          "plain solve clears stats");
+    loki_model_free(m);
+}
+
 int main(void) {
     limits_and_stop();
     rules_and_assumptions();
     ranked_goals();
     first_solution();
+    initial_search();
     if (failures > 0) {
         printf("%d checks failed\n", failures);
         return 1;

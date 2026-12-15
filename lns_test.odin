@@ -245,6 +245,7 @@ lns_choices_vary :: proc(t: ^testing.T) {
 	lns := lns_make(&c.m, c.bounds[:], 1, 9)
 	defer lns_destroy(&lns)
 	for kind in Neighbourhood {
+		if kind == .Groups {continue}
 		sets: [8][dynamic]bool
 		defer for set in sets {
 			delete(set)
@@ -474,4 +475,112 @@ stopped_solver_builds_no_lp :: proc(t: ^testing.T) {
 	s.stop = &stop
 	testing.expect_value(t, solve(&s), Result.Unknown)
 	testing.expect(t, !s.lp_ready)
+}
+
+// Position i can stay with i or rotate to (i+1)%n. Each person can
+// appear once. Exhaustively check the independent combinatorial oracle.
+@(test)
+lns_cycles_need_every_position :: proc(t: ^testing.T) {
+	for n in 2 ..= 3 {
+		count := 0
+		for mask in 0 ..< 1 << u32(n) {
+			seen: [3]bool
+			legal := true
+			for i in 0 ..< n {
+				person := (i + ((mask >> u32(i)) & 1)) % n
+				legal &&= !seen[person]
+				seen[person] = true
+			}
+			if legal {
+				count += 1
+				testing.expect(t, mask == 0 || mask == (1 << u32(n)) - 1)
+			}
+		}
+		testing.expect_value(t, count, 2)
+		m: Model
+		defer model_destroy(&m)
+		stay, move: [3]Literal
+		ids: [6]Var
+		for i in 0 ..< n {
+			stay[i], move[i] = new_bool_var(&m), new_bool_var(&m)
+			ids[2 * i], ids[2 * i + 1] = lit_var(stay[i]), lit_var(move[i])
+			add_clause(&m, stay[i], move[i])
+			add_clause(&m, lit_not(stay[i]), lit_not(move[i]))
+		}
+		for i in 0 ..< n {
+			add_clause(&m, lit_not(move[i]), lit_not(stay[(i + 1) % n]))
+		}
+		goal := Goal {
+			lits = stay[:n],
+		}
+		bounds := [1]Goal_Bound{goal_bound_make(&m, goal)}
+		s := solver_make(&m.formula)
+		defer solver_destroy(&s)
+		testing.expect_value(t, solve_with_assumptions(&s, stay[:n]), Result.Sat)
+		snap := snapshot_make(&m)
+		defer snapshot_destroy(&snap)
+		snapshot_save(&s, &snap)
+		testing.expect_value(t, goal_cost(goal, snap), n)
+		groups := [1][]Var{ids[:2 * (n - 1)]}
+		lns := lns_make(&m, bounds[:], 1, 1, groups = groups[:])
+		defer lns_destroy(&lns)
+		fixed: [dynamic]Literal
+		defer delete(fixed)
+		saved: Phases
+		defer phases_destroy(&saved)
+		bound: Literal
+		for expected in ([3]Result{.Unsat, .Unknown, .Sat}) {
+			clear(&fixed)
+			if expected != .Unsat {groups[0] = ids[:2 * n]}
+			phases_save(&s, &saved)
+			solver_phases_from(&s, snap)
+			lns_choose(&lns, .Groups)
+			lns_hold(&lns, &s, snap, &fixed)
+			if expected == .Unsat {
+				testing.expect_value(t, len(fixed), 2)
+				testing.expect_value(t, solve_with_assumptions(&s, fixed[:]), Result.Sat)
+				backtrack(&s, 0)
+			}
+			testing.expect(t, assume_at_most(&s, bounds[0], n - 1, &fixed))
+			if expected == .Unsat {bound = fixed[len(fixed) - 1]}
+			testing.expect_value(t, fixed[len(fixed) - 1], bound)
+			s.max_deterministic_time = 1e-12 if expected == .Unknown else 0
+			testing.expect_value(t, solve_with_assumptions(&s, fixed[:]), expected)
+			if expected == .Sat {
+				for l in move[:n] {testing.expect_value(t, s.values[lit_var(l)], LBool.True)}
+			}
+			phases_restore(&s, saved)
+			for b, i in saved.polarity {testing.expect_value(t, s.polarity[i], b)}
+			for v, i in saved.int_phase {testing.expect(t, s.int_phase[i] == v)}
+			testing.expect_value(t, lns_blamed(&lns, &s), expected == .Unsat)
+			testing.expect(t, !s.proven_unsat)
+		}
+	}
+}
+
+@(test)
+lns_group_ids_survive_presolve :: proc(t: ^testing.T) {
+	m: Model
+	defer model_destroy(&m)
+	a := new_bool_var(&m)
+	lock := new_bool_var(&m)
+	b := new_bool_var(&m)
+	add_clause(&m, lock)
+	reduced, _ := formula_presolve(&m.formula)
+	defer formula_destroy(&reduced)
+	groups := [3][]Var{{lit_var(a), lit_var(lock)}, {}, {lit_var(a), lit_var(b), 999}}
+	lns := lns_make(&m, nil, 0, 2, &reduced, groups[:])
+	defer lns_destroy(&lns)
+	lns.size[.Groups] = 1
+	lns_choose(&lns, .Groups)
+	testing.expect_value(t, len(lns.queue), 2)
+	testing.expect(t, lns.free[lit_var(a)] && lns.free[lit_var(b)] && !lns.free[lit_var(lock)])
+	search := Search {
+		presolve   = true,
+		lns_only   = .Groups,
+		lns_groups = groups[:],
+	}
+	result, cost, bits := model_minimize(&m, {lits = {a, lock, b}}, search = &search)
+	defer delete(bits)
+	testing.expect(t, result == .Sat && search.optimal && cost == 1 && bits[lit_var(lock)])
 }

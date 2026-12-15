@@ -1,0 +1,517 @@
+"""Frozen synthetic championship populations and independent application metrics."""
+
+import hashlib
+import json
+from itertools import product
+from pathlib import Path
+from random import Random
+
+import cases
+import neighborhoods
+from checks import require
+
+VERSION = 1
+SEEDS = {"dev": (307,), "tune": (401, 409), "final": (503, 509, 521, 523)}
+FAMILIES = (
+    "balanced",
+    "permuted",
+    "review",
+    "weighted",
+    "week",
+    "tight",
+    "shortage",
+    "spread",
+    "targets",
+    "mixed28",
+    "mixed31",
+    "capacity",
+)
+CONTROL = ("tiny", "locks", "qualification", "rest", "overload", "easy480", "short480")
+IMPOSSIBLE = {"locks", "qualification", "rest", "overload"}
+LOCK = Path(__file__).with_name("championship.sha256")
+
+
+def _control(kind: str) -> dict:
+    if kind.endswith("480"):
+        return cases.coverage_case(kind)
+    if kind == "tiny":
+        data = cases.fairness_case("choice")
+        data.pop("targets")
+        data.update(
+            fair="targets",
+            contracts={"A": 1, "B": 2, "C": 0},
+            points={s: dict.fromkeys("ABC", 0) for s in data["slots"]},
+        )
+        data["points"]["2.0.D"]["A"] = -2
+        return data
+    # Four simultaneous/day-or-night duties need four distinct people.
+    data = cases.generate(kind, 0, 3, 6, 2)
+    data.update(full=True, objectives=[])
+    if kind == "locks":
+        data["locks"] = {"0.0.D": "B", "0.1.D": "B"}
+    elif kind == "rest":
+        data["locks"] = {"0.0.N": "B", "1.0.D": "B"}
+    elif kind == "qualification":
+        data["eligible"]["N"] = ["B"]
+    else:
+        data["capacity"] = dict.fromkeys(data["staff"], 2)
+        data["capacity"]["A"] = 1
+    return data
+
+
+def _mixed(data: dict, rng: Random) -> None:
+    staff = data["staff"]
+    people = rng.sample(staff, len(staff))
+    data["categories"] = dict(
+        zip(people, ["attending"] * 6 + ["resident"] * 5 + ["flight"] * 3, strict=True)
+    )
+    data["eligible"] = {
+        "D": people[:11],
+        "N": people[:9],
+        "specialist": people[:4],
+        "medflight": [*people[11:], people[4]],
+    }
+    data.update(fair="targets", night_limit=2)
+    for d in range(data["days"]):
+        for site, role, hour in [(0, "specialist", 0), (1, "medflight", 12)]:
+            t = 24 * d + hour
+            data["slots"][f"{d}.{site}.{role}"] = {
+                "start": t,
+                "end": t + 12,
+                "role": role,
+                "site": site,
+                "need": 1,
+            }
+    data["locks"] = {"0.0.specialist": people[0], "4.1.medflight": people[-1]}
+
+
+def generate(kind: str, seed: int) -> dict:
+    """Generate unrelated draws without planting or passing a solution."""
+    if kind in CONTROL:
+        return _control(kind)
+    if kind in ("balanced", "permuted", "review", "weighted", "capacity"):
+        data = neighborhoods.balanced(seed, review=kind == "review")
+        if kind == "permuted":
+            data["permutation"] = seed
+        if kind == "capacity":
+            data.pop("preferred")
+            data["objectives"] = []
+        if kind != "weighted":
+            return data
+        data.pop("preferred")
+        data.update(weighted=True, objectives=["maximize signed points"])
+    else:
+        days, people = {
+            "week": (7, 10),
+            "tight": (14, 7),
+            "shortage": (28, 9),
+            "spread": (7, 7),
+            "targets": (14, 9),
+            "mixed28": (28, 14),
+            "mixed31": (31, 14),
+        }[kind]
+        data = cases.generate(kind, seed, days, people, 2)
+        data["days"] = days
+    rng = Random(seed)  # noqa: S311 - synthetic inputs
+    if kind.startswith("mixed"):
+        _mixed(data, rng)
+    if kind in ("spread", "targets"):
+        data.update(fair=kind, full=True)
+    _preferences(data, kind, rng)
+    if "categories" in data:
+        data["night"] = {
+            p: (
+                0
+                if p not in data["eligible"]["N"] + data["eligible"]["medflight"]
+                else 7
+            )
+            for p in data["staff"]
+        }
+        data["weekend"] = dict.fromkeys(data["staff"], 4)
+    return data
+
+
+def _preferences(data: dict, kind: str, rng: Random) -> None:
+    staff, slots = data["staff"], data["slots"]
+    if kind != "weighted":
+        _workloads(data, rng)
+    if "fair" in data or kind == "weighted":
+        data["points"] = {
+            s: {p: rng.choice([-7, -3, -1, 0, 0, 1, 2, 5, 9]) for p in staff}
+            for s in slots
+        }
+    if "fair" in data:
+        data["objectives"] = ["coverage", data["fair"], "signed points"]
+
+
+def _workloads(data: dict, rng: Random) -> None:
+    staff, slots, days = data["staff"], data["slots"], data["days"]
+    mean = len(slots) // len(staff)
+    data["capacity"] = {p: mean + rng.randint(2, 4) for p in staff}
+    if data["kind"] == "tight":
+        data["capacity"] = dict.fromkeys(staff, mean)
+    if data["kind"] == "shortage":
+        data["eligible"]["N"] = rng.sample(staff, 3)
+    if "fair" in data:
+        data["minimum"] = dict.fromkeys(staff, max(1, mean - 4))
+        data["contracts"] = {p: mean + rng.randint(-2, 2) for p in staff}
+    data["unavailable"] = {}
+    for p in staff:
+        leave = rng.randrange(days - 1)
+        data["unavailable"][p] = [
+            s
+            for s, v in slots.items()
+            if (v["start"] // 24 in (leave, leave + 1) or rng.random() < 0.1)
+            and data["locks"].get(s) != p
+        ]
+
+
+def measures(data: dict, roster: dict) -> dict:
+    """Recount from exported IDs independently of auxiliary integer channels."""
+    loads = {p: list(roster.values()).count(p) for p in data["staff"]}
+    report = {"loads": loads, "vacancies": [s for s, p in roster.items() if p is None]}
+    if "fair" not in data:
+        return report
+    nights = dict.fromkeys(loads, 0)
+    weekends = dict.fromkeys(loads, 0)
+    points = 0
+    for s, p in roster.items():
+        if p is not None:
+            start = data["slots"][s]["start"]
+            nights[p] += int(start % 24 == 12)
+            weekends[p] += int(start // 24 % 7 >= 5)
+            points += data["points"][s][p]
+    deviations = [abs(loads[p] - t) for p, t in data["contracts"].items()]
+    if "categories" in data:
+        for counts, key in [(nights, "night"), (weekends, "weekend")]:
+            deviations.extend(abs(counts[p] - t) for p, t in data[key].items())
+    spread = max(loads.values()) - min(loads.values())
+    fair = spread if data["fair"] == "spread" else max(deviations)
+    return report | {
+        "nights": nights,
+        "weekends": weekends,
+        "points": points,
+        "spread": spread,
+        "worst": max(deviations),
+        "vector": [-sum(loads.values()), fair, -points],
+    }
+
+
+def enumerate_tiny(data: dict) -> list[list[int]]:
+    """Return all attainable vectors including suboptimal assignments."""
+    result = []
+    for values in product([None, *data["staff"]], repeat=len(data["slots"])):
+        roster = dict(zip(data["slots"], values, strict=True))
+        try:
+            cases.check(data, roster, sum(p is not None for p in values))
+        except ValueError:
+            continue
+        result.append(measures(data, roster)["vector"])
+    return result
+
+
+def _aux(data: dict, ids: list) -> str:
+    rows = [" ".join(str(-data["points"][s][p]) for s, p in ids)]
+    for key in ("contracts", "night", "weekend"):
+        for person, t in data.get(key, {}).items():
+            terms = []
+            for i, (s, p) in enumerate(ids, 1):
+                start = data["slots"][s]["start"]
+                if p == person and (
+                    key == "contracts"
+                    or (key == "night" and start % 24)
+                    or (key == "weekend" and start // 24 % 7 >= 5)
+                ):
+                    terms.append(i)
+            rows.append(" ".join(map(str, [t, *terms])))
+    return "\n".join(rows) + "\n"
+
+
+def population() -> dict:
+    """Assign distinct data seeds except for deliberate ordering twins."""
+    entries = {k: ("control", k, 0) for k in CONTROL}
+    for seed in (211, 223):
+        entries[f"legacy-{seed}"] = ("control", "balanced", seed)
+    for split, seeds in SEEDS.items():
+        for base in seeds:
+            for i, kind in enumerate(FAMILIES):
+                seed = base * 100 + (0 if kind == "permuted" else i)
+                entries[f"{kind}-{base}"] = (split, kind, seed)
+    return entries
+
+
+def freeze(root: Path) -> str:
+    """Hash all inputs, including source semantics, in fixed file order."""
+    lines = []
+    for name, (_, kind, seed) in population().items():
+        data = generate(kind, seed)
+        data["championship"] = VERSION
+        cases.make_input(root, name, data)
+        if "fair" in data:
+            ids = json.loads((root / f"{name}.json").read_text())["assignments"]
+            (root / f"{name}.lex").write_text(_aux(data, ids))
+        if kind == "balanced":
+            (root / f"{name}.days").write_text(neighborhoods.groups(data, "days"))
+        lines.append(f"{_digest(root, name)}  {name}")
+    return "\n".join(lines) + "\n"
+
+
+def _digest(root: Path, name: str) -> str:
+    paths = sorted(root.glob(f"{name}.*"))
+    return hashlib.sha256("".join(cases.digest(p) for p in paths).encode()).hexdigest()
+
+
+def verify_lock(root: Path) -> None:
+    """Verify source, ordering, sidecar and grouping identities on replay."""
+    for line in LOCK.read_text().splitlines():
+        expected, name = line.split()
+        require(_digest(root, name) == expected, f"changed championship input {name}")
+
+
+def validate(
+    job: dict, stats: dict, events: list, witness: dict | None, case: dict
+) -> None:
+    """Check the original rules, vector, proof scope and analytic controls."""
+    name = job["name"]
+    status = stats["status"]
+    if name in IMPOSSIBLE:
+        require(status in ("infeasible", "unknown"), name)
+    if name == "tiny" and status != "unknown":
+        require(witness is not None, "tiny must have a solution")
+    if name.endswith("480"):
+        require(status != "infeasible", name)
+    if witness is None:
+        require(not stats.get("proven_goals"), "proof without witness")
+        return
+    report = measures(case, witness["roster"])
+    witness["report"] = report
+    if case["kind"] == "shortage":
+        day = sum(s["role"] == "D" for s in case["slots"].values())
+        cap = sum(case["capacity"][p] for p in case["eligible"]["N"])
+        require(sum(report["loads"].values()) <= day + cap, "night capacity ceiling")
+    if "vector" in report:
+        _ranked_check(job, stats, events, case, report)
+
+
+def _ranked_check(
+    job: dict, stats: dict, events: list, case: dict, report: dict
+) -> None:
+    name, status = job["name"], stats["status"]
+    vector = report["vector"]
+    prefix = stats["proven_goals"]
+    require(0 <= prefix <= 3 and (prefix == 3) == (status == "optimal"), status)
+    require(vector == events[-1]["vector"], (vector, events[-1]))
+    stats.update(vector=vector, active_goal=prefix if prefix < 3 else None)
+    possible = enumerate_tiny(case) if name == "tiny" else []
+    previous = None
+    for e in events:
+        k = e["prefix"]
+        require(0 <= k <= prefix and e["vector"][0] == e["cost"], e)
+        if previous:
+            require(previous["vector"] > e["vector"] and previous["prefix"] <= k, e)
+        if possible:
+            require(e["vector"] in possible and e["vector"][:k] == min(possible)[:k], e)
+        previous = e
+    if possible:
+        require(vector[:prefix] == min(possible)[:prefix], vector)
+        require(job["mode"] == "first" or prefix == 3, "tiny not proved")
+
+
+def plan(root: Path, suite: str) -> list[dict]:
+    """Freeze all populations and alternate order before any adapter call."""
+    require(freeze(root) == LOCK.read_text(), "population changed")
+    jobs = []
+    block = 0
+    for name, (split, kind, seed) in population().items():
+        schedule = blocks(suite, split, kind)
+        if suite == "champ-long" and name in ("weighted-503", "mixed28-503"):
+            schedule = [(10000, 0, 1, "solve", final_arms(kind))]
+        for cap, work, search, mode, arms in schedule:
+            for arm in reversed(arms) if block % 2 else arms:
+                strategy, _, setting = arm.partition("/")
+                config = (
+                    setting if setting in ("portfolio", "off", "days") else "portfolio"
+                )
+                profile = (
+                    setting
+                    if setting and setting != "portfolio" and config == "portfolio"
+                    else "default"
+                )
+                jobs.append(
+                    {
+                        "id": f"{len(jobs):04}",
+                        "name": name,
+                        "family": kind,
+                        "split": split,
+                        "data_seed": seed,
+                        "seed": search,
+                        "block": block,
+                        "mode": mode,
+                        "arm": "cpsat" if strategy in ("matched", "native") else "loki",
+                        "strategy": strategy,
+                        "entry": arm,
+                        "config": config,
+                        "profile": profile,
+                        "trace": suite == "champ-trace",
+                        "cap_ms": cap,
+                        "work_limit": work,
+                        "sha256": cases.digest(root / f"{name}.opb"),
+                        "group": "days" if config == "days" else "",
+                        "group_hash": cases.digest(root / f"{name}.days")
+                        if config == "days"
+                        else "",
+                    }
+                )
+            block += 1
+    require(jobs, "empty plan")
+    return jobs
+
+
+SUITES = (
+    "champ-confirm",
+    "champ-refine",
+    "champ-screen",
+    "champ-base",
+    "champ-trace",
+    "champ-tune",
+    "champ-interactions",
+    "champ-control",
+    "champ-final",
+    "champ-long",
+)
+FINALIST = "guided"
+
+
+def blocks(suite: str, split: str, kind: str) -> list:
+    """Specify each budget independently, including stop-at-first witnesses."""
+    main = (1000, 0, 1, "solve")
+    first = (1000, 0, 1, "first")
+    if suite == "champ-base" and split in ("dev", "control"):
+        return [(*main, ["default", "matched", "native"])]
+    if (
+        suite == "champ-trace"
+        and split in ("dev", "control")
+        and kind
+        in ("balanced", "permuted", "weighted", "review", "easy480", "short480")
+    ):
+        return [
+            (
+                *first,
+                ["default", "lp", "full", "full-lp", "presolve", "no-lp", "matched"],
+            )
+        ]
+    if (
+        suite == "champ-screen"
+        and (split == "dev" or kind in ("easy480", "short480"))
+        and kind != "capacity"
+    ):
+        arms = [
+            "default",
+            "polarity",
+            "activity",
+            "coefficients",
+            "relaxation",
+            "objective",
+        ]
+        return [(*first, arms), (100, 0, 1, "solve", arms)]
+    if (
+        suite == "champ-tune"
+        and split == "tune"
+        and kind
+        in (
+            "balanced",
+            "permuted",
+            "weighted",
+            "review",
+            "tight",
+            "shortage",
+            "mixed28",
+            "targets",
+        )
+    ):
+        arms = ["default", "coefficients", "lp", "relaxation", "objective", "matched"]
+        return [(100, 0, 1, "solve", arms), (*main, arms)]
+    if (
+        suite == "champ-refine"
+        and (split == "tune" or kind in ("easy480", "short480"))
+        and kind not in ("capacity", "spread")
+    ):
+        return [(*main, ["relaxation", "selective", "strong", "reduced"])]
+    if (
+        suite == "champ-confirm"
+        and split == "tune"
+        and kind in ("mixed28", "mixed31", "targets", "weighted", "balanced")
+    ):
+        return [(*main, ["guided", "guided-presolve", "guided-full"])]
+    if suite == "champ-interactions":
+        return _interactions(split, kind)
+    return _final(suite, split, kind)
+
+
+def _interactions(split: str, kind: str) -> list:
+    if split == "control" and kind in ("easy480", "short480"):
+        settings = ["profile", "no-phase", "no-repair", "no-lns"]
+        return [
+            (
+                1000,
+                0,
+                1,
+                "solve",
+                [
+                    f"{arm}/{setting}"
+                    for setting in settings
+                    for arm in ("default", FINALIST)
+                ],
+            )
+        ]
+    if split == "dev" and kind in ("balanced", "weighted"):
+        return [
+            (
+                1000,
+                0,
+                1,
+                "solve",
+                [
+                    f"{arm}/{setting}"
+                    for setting in ("off", "portfolio", "days")
+                    if setting != "days" or kind == "balanced"
+                    for arm in ("default", FINALIST)
+                ],
+            )
+        ]
+    return []
+
+
+def final_arms(kind: str) -> list[str]:
+    """Use the stronger root for ranked goals and a capped root otherwise."""
+    ranked = kind in ("tiny", "mixed28", "mixed31", "spread", "targets")
+    return ["default", "guided-full" if ranked else FINALIST, "matched", "native"]
+
+
+def _final(suite: str, split: str, kind: str) -> list:
+    wall = final_arms(kind)
+    pair = wall[:2]
+    main = (1000, 0, 1, "solve")
+    first = (1000, 0, 1, "first")
+    if suite == "champ-control" and split == "control":
+        if kind == "balanced":
+            return [
+                (1000, 0, s, "solve", [*wall, "default/days", FINALIST + "/days"])
+                for s in (1, 2, 1)
+            ]
+        return [(*main, wall)]
+    if suite == "champ-final" and split == "final":
+        result = [(*main, wall)]
+        if kind in ("weighted", "mixed28", "mixed31"):
+            result.extend(
+                [(*first, wall), (100, 0, 1, "solve", wall), (0, 1, 1, "solve", pair)]
+            )
+        if kind == "balanced":
+            result.extend([(1000, 0, s, "solve", wall) for s in (2, 1)])
+            result.extend(
+                [(*first, wall), (100, 0, 1, "solve", wall), (0, 1, 1, "solve", pair)]
+            )
+        return result
+    if suite == "champ-long" and split == "final" and kind == "balanced":
+        return [(cap, 0, 1, "solve", wall) for cap in (10000, 60000)]
+    return []

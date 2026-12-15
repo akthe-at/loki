@@ -403,16 +403,30 @@ const (
 	// LP, LP-guided decisions and exact repair of one-slot gaps: the CLI's
 	// --opt-profile coverage.
 	ProfileCoverage Profile = C.LOKI_PROFILE_COVERAGE
+	// ProfileFullRoot enables presolve and a full root LP.
+	ProfileFullRoot Profile = C.LOKI_PROFILE_FULL_ROOT
+)
+
+// InitialSearch guides optimization of the first goal. The profile's
+// settings still apply, including persistent LP guidance in ProfileCoverage.
+type InitialSearch int32
+
+const (
+	InitialDefault      InitialSearch = C.LOKI_INITIAL_DEFAULT
+	InitialCoefficients InitialSearch = C.LOKI_INITIAL_COEFFICIENTS // objective phases and Boolean priority
+	InitialRelaxation   InitialSearch = C.LOKI_INITIAL_RELAXATION   // LP phases through the first solution
+	InitialSelective    InitialSearch = C.LOKI_INITIAL_SELECTIVE    // conditional LP phases
 )
 
 // Options are limits and settings for one solve. The zero value means no
 // limits and the default profile. The limits count the whole call.
 type Options struct {
-	TimeLimit    time.Duration // wall clock; 0 for none
-	MaxWork      float64       // deterministic seconds, the same on every run; 0 for none
-	MaxConflicts int64         // 0 for none
-	Seed         uint64        // large neighbourhood search seed (optimization only)
-	Profile      Profile       // optimization only
+	TimeLimit     time.Duration // wall clock; 0 for none
+	MaxWork       float64       // deterministic seconds, the same on every run; 0 for none
+	MaxConflicts  int64         // 0 for none
+	Seed          uint64        // large neighbourhood search seed (optimization only)
+	Profile       Profile       // optimization only
+	InitialSearch InitialSearch // optimization only
 }
 
 // run calls f with opts in C form, and stops it when ctx is done: a goroutine
@@ -434,6 +448,7 @@ func (m *Model) run(ctx context.Context, opts *Options, f func(*C.loki_options) 
 		o.max_conflicts = C.int64_t(opts.MaxConflicts)
 		o.seed = C.uint64_t(opts.Seed)
 		o.profile = C.int32_t(opts.Profile)
+		o.initial_search = C.int32_t(opts.InitialSearch)
 	}
 	if ctx.Done() != nil {
 		stop := C.loki_stop_new()
@@ -466,7 +481,7 @@ func (m *Model) Solve() (Result, error) {
 }
 
 // SolveContext solves the model within the limits of opts (nil for none;
-// Seed and Profile don't apply). A limit, or ctx being done, ends it with
+// optimization settings have no effect). A limit, or ctx being done, ends it with
 // Unknown and a nil error; if ctx is done before it starts, it returns ctx's
 // error. After Sat, Value and IntValue read the solution.
 func (m *Model) SolveContext(ctx context.Context, opts *Options) (Result, error) {
@@ -558,6 +573,52 @@ func (m *Model) ObjectiveBound() (int64, error) {
 		return 0, err
 	}
 	return int64(v), nil
+}
+
+// SearchStats describes the last optimization. If Solutions is zero, the
+// first-solution fields are zero. Work is measured in deterministic seconds.
+type SearchStats struct {
+	FirstSolutionTime time.Duration
+	FirstSolutionWork float64
+	DeterministicTime float64
+	FirstObjective    int64 // first solution's value for goal 0, in the caller's direction
+	Solutions         int64
+	ProvenGoals       int64 // number of consecutive proven goals starting at goal 0
+	Conflicts         int64
+	Decisions         int64
+	Propagations      int64 // main solver only, as are Restarts and LPPhaseChoices
+	Restarts          int64
+	LPPhaseChoices    int64
+	LNSTries          int64
+	LNSImprovements   int64
+}
+
+// SearchStats returns a snapshot after optimization, including Unsat and
+// Unknown. A plain solve or a model change that drops results clears it.
+func (m *Model) SearchStats() (SearchStats, error) {
+	if m.h == nil {
+		return SearchStats{}, ErrClosed
+	}
+	defer runtime.KeepAlive(m)
+	var s C.loki_search_stats
+	if _, err := m.check(C.loki_get_search_stats(m.h, &s, C.sizeof_loki_search_stats)); err != nil {
+		return SearchStats{}, err
+	}
+	return SearchStats{
+		FirstSolutionTime: time.Duration(math.Round(float64(s.first_solution_time) * float64(time.Second))),
+		FirstSolutionWork: float64(s.first_solution_work),
+		DeterministicTime: float64(s.deterministic_time),
+		FirstObjective:    int64(s.first_objective),
+		Solutions:         int64(s.solutions),
+		ProvenGoals:       int64(s.proven_goals),
+		Conflicts:         int64(s.conflicts),
+		Decisions:         int64(s.decisions),
+		Propagations:      int64(s.propagations),
+		Restarts:          int64(s.restarts),
+		LPPhaseChoices:    int64(s.lp_phase_choices),
+		LNSTries:          int64(s.lns_tries),
+		LNSImprovements:   int64(s.lns_improvements),
+	}, nil
 }
 
 // FirstSolutionTime returns how long the last Minimize, Maximize or

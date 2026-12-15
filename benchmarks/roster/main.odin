@@ -5,15 +5,18 @@ import "base:intrinsics"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
+import "core:strings"
 import "core:time"
 
 Event :: struct {
 	ns, cost, fairness, preference, prefix: int,
 }
 Recorder :: struct {
+	trace:          [dynamic]Choice,
 	start:          time.Tick,
 	search:         ^loki.Search,
 	events:         [dynamic]Event,
+	rounds:         [dynamic]loki.Lns_Round,
 	first, stopped: bool,
 }
 
@@ -29,6 +32,32 @@ record :: proc(data: rawptr, costs: []int) {
 	if r.first {
 		intrinsics.atomic_store(&r.stopped, true)
 	}
+}
+
+record_round :: proc(data: rawptr, round: loki.Lns_Round) {
+	append(&(^Recorder)(data).rounds, round)
+}
+
+read_groups :: proc(path: string, n: int) -> [dynamic][]loki.Var {
+	data, err := os.read_entire_file(path, context.allocator)
+	assert(err == nil)
+	defer delete(data)
+	rest := string(data)
+	groups: [dynamic][]loki.Var
+	for line in strings.split_lines_iterator(&rest) {
+		if len(line) == 0 {continue}
+		words := strings.split(line, " ")
+		defer delete(words)
+		group := make([]loki.Var, len(words))
+		for word, i in words {
+			id, ok := strconv.parse_int(word)
+			assert(ok && 0 <= id && id < n)
+			group[i] = loki.Var(id)
+		}
+		append(&groups, group)
+	}
+	assert(len(groups) > 0)
+	return groups
 }
 
 // Private line protocol for runner.py. Keep I/O out of the search callback.
@@ -80,16 +109,95 @@ main :: proc() {
 	defer loki.model_destroy(&m)
 	defer delete(goal.lits)
 	defer delete(goal.weights)
-	if len(os.args) > 7 {
+	defer delete(r.rounds)
+	groups: [dynamic][]loki.Var
+	defer {
+		for group in groups {delete(group)}
+		delete(groups)
+	}
+	champ := len(os.args) == 13
+	defer delete(r.trace)
+	if champ {
+		if os.args[12] == "trace" {s.on_initial_decision = trace}
+		switch os.args[10] {
+		case "default":
+		case "polarity":
+			s.initial_search = .Polarity
+		case "activity":
+			s.initial_search = .Activity
+		case "coefficients":
+			s.initial_search = .Coefficients
+		case "relaxation":
+			s.initial_search = .Relaxation
+		case "guided", "guided-presolve", "guided-full":
+			s.initial_search = .Selective if os.args[11] == "-" else .Relaxation
+			if os.args[10] != "guided" {s.presolve = true}
+			if os.args[10] == "guided-full" {s.lp_root = .Full}
+		case "selective":
+			s.initial_search = .Selective
+		case "strong":
+			s.initial_search = .Selective; s.lp_root = .Full
+		case "reduced":
+			s.initial_search = .Selective; s.presolve = true
+		case "objective":
+			s.initial_search = .Objective
+		case "lp":
+			s.lp_phase = true
+		case "full":
+			s.lp_root = .Full
+		case "full-lp":
+			s.lp_root = .Full_Guided
+		case "presolve":
+			s.presolve = true
+		case "no-lp":
+			s.linearization_level = 0
+		case:
+			panic("unknown strategy")
+		}
+	}
+	if len(os.args) >= 10 {
+		s.on_lns_round = record_round
+		switch os.args[7] {
+		case "portfolio":
+		case "off":
+			s.no_lns = true
+		case "random":
+			s.lns_only = .Random_Variables
+		case "graph":
+			s.lns_only = .Constraint_Graph
+		case "constraints":
+			s.lns_only = .Random_Constraints
+		case "groups":
+			groups = read_groups(os.args[8], n)
+			s.lns_only = .Groups
+			s.lns_groups = groups[:]
+		case:
+			panic("unknown selector")
+		}
+		work, valid_work := strconv.parse_f64(os.args[9])
+		assert(valid_work && work >= 0)
+		if work > 0 {
+			s.max_deterministic_time = work
+			s.time_limit = 0
+		}
+	} else if len(os.args) > 7 {
 		assert(len(os.args[7]) == n)
 		for i in 0 ..< n {loki.add_hint(&m, loki.lit_from_dimacs(i + 1), os.args[7][i] == '1')}
 	}
 	goals: [3]loki.Goal
-	if lex {
+	if champ && os.args[11] != "-" {
+		lex = true
+		goals = ranked(&m, goal, os.args[11], strings.contains(os.args[11], "/spread-"))
+	} else if lex {
 		assert(n == 9 && opt)
 		high, low := fairness_range(&m, variant == "targets")
 		// A prefers the third day off. Break ties only after fairness.
 		goals = {goal, {vars = {high, low}, coefs = {1, -1}}, {lits = {loki.lit_from_dimacs(7)}}}
+	}
+	defer if champ && lex {
+		delete(goals[1].vars)
+		delete(goals[1].coefs)
+		delete(goals[2].weights)
 	}
 	r.start = time.tick_now()
 	result: loki.Result
@@ -107,6 +215,38 @@ main :: proc() {
 	}
 	done := time.tick_now()
 	defer delete(bits)
+	if champ {
+		lp := s.lp_stats
+		fmt.println(
+			"meter",
+			s.restarts,
+			s.propagated,
+			int(s.presolve_report.wall),
+			s.presolve_report.work,
+			s.presolve_report.fixed,
+			int(lp.setup_time),
+			lp.setup_work,
+			int(lp.root_time),
+			lp.root_work,
+		)
+		for c in r.trace {
+			id := int(loki.lit_var(c.literal)) + 1
+			fmt.println("choice", -id if loki.lit_is_neg(c.literal) else id, c.saved, c.lp)
+		}
+	}
+	if len(os.args) >= 10 {
+		fmt.println(
+			"stats",
+			s.decisions,
+			int(s.lns_build_time),
+			int(s.repair_report.wall),
+			s.repair_report.work,
+			s.first_incumbent_work,
+		)
+		for a in r.rounds {
+			fmt.println("round", a.kind, a.result, a.local, a.released, a.work, int(a.setup))
+		}
+	}
 	for e in r.events {
 		if lex {
 			fmt.println("event", e.ns, e.cost, e.fairness, e.preference, e.prefix)

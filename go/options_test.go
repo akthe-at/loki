@@ -50,6 +50,8 @@ func TestOptionsAreChecked(t *testing.T) {
 		{MaxWork: math.NaN()},
 		{MaxConflicts: -1},
 		{Profile: 9},
+		{InitialSearch: -1},
+		{InitialSearch: 4},
 	} {
 		_, err := m.SolveContext(ctx, &o)
 		var e *Error
@@ -71,7 +73,7 @@ func TestOptimalAndBound(t *testing.T) {
 	x, y := must(m.NewInt(0, 5)), must(m.NewInt(0, 5))
 	noErr(t, m.AddIntLinear([]IntVar{x, y}, nil, Ge, 4))
 	g := Goal{Vars: []IntVar{x, y}, Coefs: []int64{3, 2}}
-	for _, p := range []Profile{ProfileDefault, ProfileCoverage} {
+	for _, p := range []Profile{ProfileDefault, ProfileCoverage, ProfileFullRoot} {
 		r := must(m.MinimizeContext(context.Background(), g, &Options{Profile: p, Seed: 3}))
 		if r != Sat || must(m.ObjectiveValue()) != 8 || !must(m.Optimal()) || must(m.ObjectiveBound()) != 8 {
 			t.Fatalf("profile %d: got %v, cost %d, bound %d; want Sat, proven 8", p, r,
@@ -196,5 +198,61 @@ func TestDoneContextSkipsTheSolve(t *testing.T) {
 	cancel()
 	if r := must(m.Solve()); r != Sat {
 		t.Fatalf("got %v, want Sat", r)
+	}
+}
+
+func TestInitialSearch(t *testing.T) {
+	for _, mode := range []InitialSearch{InitialDefault, InitialCoefficients, InitialRelaxation, InitialSelective} {
+		m := NewModel()
+		defer m.Close()
+		a, b := must(m.NewBool()), must(m.NewBool())
+		noErr(t, m.AddExactlyOne([]Lit{a, b}))
+		g := Goal{Lits: []Lit{b}, Weights: []int64{7}}
+		r := must(m.MaximizeContext(context.Background(), g, &Options{InitialSearch: mode}))
+		if r != Sat || must(m.ObjectiveValue()) != 7 || !must(m.Optimal()) {
+			t.Fatalf("mode %d: expected proven 7", mode)
+		}
+		stats := must(m.SearchStats())
+		want := int64(7)
+		if mode == InitialDefault {
+			want = 0
+		}
+		if stats.FirstObjective != want || stats.ProvenGoals != 1 ||
+			stats.Solutions != must(m.SolutionCount()) || stats.FirstSolutionTime != must(m.FirstSolutionTime()) ||
+			stats.FirstSolutionWork <= 0 || stats.FirstSolutionWork > stats.DeterministicTime ||
+			(stats.LPPhaseChoices > 0) != (mode == InitialRelaxation || mode == InitialSelective) {
+			t.Fatalf("mode %d: unexpected stats %+v", mode, stats)
+		}
+	}
+}
+
+func TestStatsLifetime(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	a, b := must(m.NewBool()), must(m.NewBool())
+	if _, err := m.SearchStats(); err == nil {
+		t.Fatal("stats before optimization")
+	}
+	goals := []Goal{{Lits: []Lit{a}}, {Lits: []Lit{-b}}}
+	opts := Options{InitialSearch: InitialRelaxation, Profile: ProfileFullRoot}
+	ctx := context.Background()
+	if must(m.MinimizeLex(ctx, goals, &opts)) != Sat || must(m.SearchStats()).ProvenGoals != 2 {
+		t.Fatal("expected two proven priorities")
+	}
+	opts.MaxWork = 1e-12
+	if must(m.MinimizeContext(ctx, goals[0], &opts)) != Unknown {
+		t.Fatal("expected work limit before first solution")
+	}
+	stats := must(m.SearchStats())
+	if stats.Solutions != 0 || stats.ProvenGoals != 0 || stats.FirstSolutionWork != 0 || stats.FirstSolutionTime != 0 {
+		t.Fatalf("stale report after interruption: %+v", stats)
+	}
+	must(m.NewBool())
+	if _, err := m.SearchStats(); err == nil {
+		t.Fatal("stale stats after a model change")
+	}
+	m.Close()
+	if _, err := m.SearchStats(); err != ErrClosed {
+		t.Fatalf("after Close: %v", err)
 	}
 }

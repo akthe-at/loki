@@ -133,6 +133,9 @@ Victim_Candidate :: struct {
 // On .Unsat from solve_with_assumptions, failed_assumptions holds the assumptions to blame.
 // All other fields are internal.
 Solver :: struct {
+	check_rounding:         bool,
+	initial_trace:          ^Search,
+	propagated:             int,
 	// Internal
 	formula:                ^Formula,
 	allocator:              runtime.Allocator, // for the solver's own state
@@ -544,6 +547,7 @@ propagate :: proc(s: ^Solver) -> Cref {
 		}
 		p := s.trail[s.qhead]
 		s.qhead += 1
+		s.propagated += 1
 		when LOKI_PROFILE {s.profile_propagated += 1}
 		false_lit := lit_not(p)
 		s.search_work += 1 + len(s.watches[false_lit])
@@ -828,7 +832,10 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 		return .Unknown // stopped before it began: don't build the LP
 	}
 	if !s.lp_ready {
-		lp_init(s) // here, not in solver_make: linearization_level is a setting
+		setup, before := time.tick_now(), deterministic_time(s)
+		lp_init(s) // linearization_level is a setting
+		s.lp_stats.setup_time = time.tick_since(setup)
+		s.lp_stats.setup_work = deterministic_time(s) - before
 		s.lp_ready = true
 	}
 
@@ -911,6 +918,7 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 				when LOKI_PROFILE {t1 := time.tick_now()}
 				v, ok := pick_unassigned(s)
 				when LOKI_PROFILE {s.pick_time += time.tick_since(t1)}
+				prior := s.lp_stats.phase_choices
 				if ok {
 					decision = lp_decision(s, v)
 				} else {
@@ -919,6 +927,14 @@ solve_with_assumptions :: proc(s: ^Solver, assumptions: []Literal) -> Result {
 					if !ok {
 						return .Sat
 					}
+				}
+				if t := s.initial_trace; t != nil && t.on_initial_decision != nil {
+					t.on_initial_decision(
+						t.data,
+						decision,
+						s.polarity[lit_var(decision)],
+						s.lp_stats.phase_choices != prior,
+					)
 				}
 				s.decisions += 1
 			}

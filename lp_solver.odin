@@ -375,7 +375,15 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 		return NO_REASON // over budget: let the search catch up
 	}
 	t0 := time.tick_now()
-	defer s.lp_time += time.tick_since(t0)
+	before_work := deterministic_time(s)
+	defer {
+		elapsed := time.tick_since(t0)
+		s.lp_time += elapsed
+		if decision_level(s) == 0 {
+			s.lp_stats.root_time += elapsed
+			s.lp_stats.root_work += deterministic_time(s) - before_work
+		}
+	}
 	lp := &s.lp
 	full_root := s.lp_root != .Capped && decision_level(s) == 0
 	if full_root && !s.lp_root_loaded {
@@ -445,6 +453,7 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 		s.lp_root_spent += lp.work - root_work
 	}
 	s.lp_has_solution = status == .Optimal // its values guide the next integer decision
+	if s.check_rounding && s.lp_has_solution {initial_rounding(s)}
 	switch status {
 	case .Iteration_Limit:
 		return NO_REASON

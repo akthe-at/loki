@@ -1,5 +1,6 @@
 """CP-SAT reference for the three-day ordered objectives."""
 
+from pathlib import Path
 from time import perf_counter_ns as now
 
 from ortools.sat.python import cp_model
@@ -24,6 +25,28 @@ def _fairness(
     return fairness
 
 
+def _ranked(model: cp_model.CpModel, variables: list, path: Path) -> tuple:
+    weights, *groups = path.read_text().splitlines()
+    last = sum(int(w) * v for w, v in zip(weights.split(), variables, strict=True))
+    counts = []
+    spread = path.name.startswith("spread-")
+    for line in groups:
+        target, *ids = map(int, line.split())
+        count = sum(variables[i - 1] for i in ids)
+        if not spread:
+            miss = model.new_int_var(0, len(variables), "error")
+            model.add_abs_equality(miss, count - target)
+            count = miss
+        counts.append(count)
+    high = model.new_int_var(0, len(variables), "high")
+    model.add_max_equality(high, counts)
+    if spread:
+        low = model.new_int_var(0, len(variables), "low")
+        model.add_min_equality(low, counts)
+        return high - low, last
+    return high, last
+
+
 def solve(
     model: cp_model.CpModel,
     variables: list,
@@ -34,7 +57,9 @@ def solve(
     begin: int,
 ) -> None:
     """Share one deadline and pin only proven values between passes."""
-    goals = (coverage, _fairness(model, variables, variant), variables[6])
+    goals = _goals(coverage, model, variables, variant)
+    branches = restarts = binary = integer = 0
+    status = cp_model.UNKNOWN
     events = []
     prefix = conflicts = work = 0
     limit = solver.parameters.max_time_in_seconds
@@ -65,9 +90,14 @@ def solve(
         solver.parameters.max_time_in_seconds = remaining
         status = solver.solve(model, callback)
         conflicts += solver.num_conflicts
+        branches += solver.num_branches
+        restarts += solver.response_proto.num_restarts
+        binary += solver.response_proto.num_binary_propagations
+        integer += solver.response_proto.num_integer_propagations
         work += solver.response_proto.deterministic_time
         if not prefix:
             bound = round(solver.best_objective_bound)
+        _check_pass(status, prefix, solver)
         if status != cp_model.OPTIMAL:
             break
         model.add(goal == solver.value(goal))
@@ -76,7 +106,9 @@ def solve(
     for e in events:
         print("event", *e)
     print("prefix", prefix)
-    label = "unknown"
+    print("branches", branches)
+    print("counts", restarts, binary, integer)
+    label = "infeasible" if status == cp_model.INFEASIBLE else "unknown"
     if bits is not None:
         print("bits", *bits)
         label = "optimal" if prefix == len(goals) else "feasible"
@@ -96,3 +128,21 @@ def solve(
         "-",
         "-",
     )
+
+
+def _goals(
+    coverage: cp_model.LinearExpr,
+    model: cp_model.CpModel,
+    variables: list,
+    variant: str,
+) -> tuple:
+    return (
+        (coverage, *_ranked(model, variables, Path(variant)))
+        if variant.endswith(".lex")
+        else (coverage, _fairness(model, variables, variant), variables[6])
+    )
+
+
+def _check_pass(status: int, prefix: int, solver: cp_model.CpSolver) -> None:
+    if status == cp_model.MODEL_INVALID or (prefix and status == cp_model.INFEASIBLE):
+        raise ValueError(solver.response_stats())

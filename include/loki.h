@@ -173,6 +173,16 @@ void loki_stop_free(loki_stop *s);
 /* presolve, level-2 linearization, a full root LP, LP-guided decisions and
  * exact repair of one-slot gaps: the CLI's --opt-profile coverage. */
 #define LOKI_PROFILE_COVERAGE 1
+/* Presolve and a full root LP. Pair with LOKI_INITIAL_RELAXATION for
+ * the ranked scheduling configuration. */
+#define LOKI_PROFILE_FULL_ROOT 2
+
+/* Initial guidance for the first objective. Profiles remain in effect,
+ * including the coverage profile's persistent LP guidance. */
+#define LOKI_INITIAL_DEFAULT 0
+#define LOKI_INITIAL_COEFFICIENTS 1 /* objective phases and Boolean priority */
+#define LOKI_INITIAL_RELAXATION 2   /* LP phases through the first solution */
+#define LOKI_INITIAL_SELECTIVE 3    /* conditional LP phases */
 
 /* Limits and settings for one solve. Start from LOKI_OPTIONS_INIT, which
  * sets size and zeroes the rest: every zero field means no limit or the
@@ -185,8 +195,7 @@ void loki_stop_free(loki_stop *s);
  * one, and a size it doesn't know is LOKI_ERR_ARGUMENT. */
 typedef struct loki_options {
   int32_t size;          /* sizeof(loki_options) */
-  int32_t profile;       /* LOKI_PROFILE_DEFAULT or LOKI_PROFILE_COVERAGE
-                          * (optimization) */
+  int32_t profile;       /* LOKI_PROFILE_* (optimization) */
   double time_limit;     /* seconds of wall clock; 0 for none */
   double max_work;       /* seconds of deterministic work, the same on every
                           * run (about a second each on a typical machine);
@@ -194,6 +203,7 @@ typedef struct loki_options {
   int64_t max_conflicts; /* 0 for none */
   uint64_t seed;         /* large neighbourhood search seed (optimization) */
   loki_stop *stop;       /* NULL for none */
+  int32_t initial_search; /* LOKI_INITIAL_* (optimization) */
 } loki_options;
 
 #define LOKI_OPTIONS_INIT {.size = (int32_t)sizeof(loki_options)}
@@ -203,8 +213,8 @@ typedef struct loki_options {
 int32_t loki_solve(loki_model *m);
 
 /* loki_solve within the limits of opts (NULL for none): a limit or a stop
- * ends it with LOKI_UNKNOWN. seed and profile don't apply. Errors:
- * LOKI_ERR_NULL, LOKI_ERR_ARGUMENT (an unknown size or profile, a negative
+ * ends it with LOKI_UNKNOWN. Optimization settings have no effect. Errors:
+ * LOKI_ERR_NULL, LOKI_ERR_ARGUMENT (an unknown size, profile or initial_search, a negative
  * limit, a time_limit or max_work that is NaN or 1e9 or more; nothing
  * changes). */
 int32_t loki_solve_opts(loki_model *m, const loki_options *opts);
@@ -342,6 +352,32 @@ int32_t loki_optimal(loki_model *m);
  * (m or bound), LOKI_ERR_NO_SOLUTION unless the last solve was
  * loki_minimize or loki_maximize and said LOKI_SAT or LOKI_UNKNOWN. */
 int32_t loki_objective_bound(loki_model *m, int64_t *bound);
+
+/* Snapshot of one optimization. First-solution fields are zero if
+ * solutions == 0. first_objective is the value of goal 0 in the first
+ * solution, in the caller's direction. proven_goals counts consecutive
+ * proven priorities starting with goal 0. */
+typedef struct loki_search_stats {
+  double first_solution_time; /* wall seconds, including presolve */
+  double first_solution_work; /* deterministic seconds */
+  double deterministic_time;  /* total deterministic seconds */
+  int64_t first_objective;
+  int64_t solutions;
+  int64_t proven_goals;
+  int64_t conflicts;
+  int64_t decisions;
+  int64_t propagations; /* main solver only, as are restarts and LP choices */
+  int64_t restarts;
+  int64_t lp_phase_choices;
+  int64_t lns_tries;
+  int64_t lns_improvements;
+} loki_search_stats;
+
+/* Pass sizeof(loki_search_stats) for size. Copies the last optimization's
+ * statistics after SAT, UNSAT or UNKNOWN. Returns LOKI_OK, LOKI_ERR_NULL,
+ * LOKI_ERR_ARGUMENT for an unknown size, or LOKI_ERR_NO_SOLUTION before an
+ * optimization, after a plain solve or after a model change drops results. */
+int32_t loki_get_search_stats(loki_model *m, loki_search_stats *stats, int32_t size);
 
 /* Writes to *seconds how long the last optimization took to find its first
  * solution, counted from when the solver started on it (presolve included,

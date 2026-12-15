@@ -111,3 +111,44 @@ lns_keeps_rules :: proc(t: ^testing.T) {
 	testing.expect_value(t, cost, 0)
 	testing.expect_value(t, search.lns_tries, 0)
 }
+
+// Releasing one node leaves almost the whole set frozen. Releasing all
+// nodes instead consumes the short search budget. Neither proves the goal.
+@(test)
+group_rounds_are_scoped :: proc(t: ^testing.T) {
+	for width in ([2]int{1, 300}) {
+		m: loki.Model
+		defer loki.model_destroy(&m)
+		x := independent_set(&m, 300, 900)
+		defer delete(x)
+		ids: [300]loki.Var
+		for l, i in x {ids[i] = loki.lit_var(l)}
+		rounds: [dynamic]loki.Lns_Round
+		defer delete(rounds)
+		search := loki.Search {
+			lns_only = .Groups,
+			lns_groups = {ids[:width]},
+			max_deterministic_time = 0.35,
+			data = &rounds,
+			on_lns_round = proc(data: rawptr, round: loki.Lns_Round) {
+				append((^[dynamic]loki.Lns_Round)(data), round)
+			},
+		}
+		result, value, solution := loki.model_maximize(&m, {lits = x}, search = &search)
+		defer delete(solution)
+		testing.expect_value(t, result, loki.Result.Sat)
+		testing.expect(t, !search.optimal && search.proven_goals == 0 && search.bound >= value)
+		testing.expect_value(t, len(rounds), search.lns_tries)
+		observed := false
+		for a in rounds {
+			testing.expect(t, a.kind == .Groups && a.released <= width)
+			if width == 1 {
+				observed ||= a.local && a.result == .Unsat
+			} else {
+				observed ||= a.result == .Unknown && !a.local
+			}
+		}
+		testing.expect(t, observed)
+		testing.expect(t, search.lns_deterministic_time < search.deterministic_time)
+	}
+}
