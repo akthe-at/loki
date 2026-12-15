@@ -594,29 +594,24 @@ lns_success_feedback :: proc(t: ^testing.T) {
 		for repeat in ([2]bool{false, true}) {
 			lns := lns_make(&c.m, c.bounds[:], 1, 3)
 			defer lns_destroy(&lns)
-			search := Search {
-				lns_keep_size = keep,
-				lns_repeat    = repeat,
-			}
 			first := lns_choose(&lns)
-			lns_feedback(&lns, &search, first, .Sat)
+			lns_feedback(&lns, first, .Sat, keep, repeat)
 			testing.expect_value(t, lns.size[first], 0.5 if keep else 0.75)
 			if repeat {
 				testing.expect_value(t, lns_choose(&lns), first)
-				lns_feedback(&lns, &search, first, .Sat)
+				lns_feedback(&lns, first, .Sat, keep, repeat)
 			}
 			// Even a second improvement must hand back the turn.
 			graph := lns_choose(&lns)
 			testing.expect_value(t, graph, Neighbourhood.Constraint_Graph)
-			lns_feedback(&lns, &search, graph, .Unknown)
+			lns_feedback(&lns, graph, .Unknown, keep, repeat)
 			testing.expect_value(t, lns.size[graph], 0.25)
 			cons := lns_choose(&lns)
 			testing.expect_value(t, cons, Neighbourhood.Random_Constraints)
-			lns_feedback(&lns, &search, cons, .Unsat)
+			lns_feedback(&lns, cons, .Unsat, keep, repeat)
 			testing.expect_value(t, lns.size[cons], 0.75)
 			testing.expect_value(t, lns_choose(&lns), first)
-			search.lns_only = .Groups
-			lns_feedback(&lns, &search, .Groups, .Sat)
+			lns_feedback(&lns, .Groups, .Sat, keep, false)
 			testing.expect_value(t, lns.size[.Groups], 0.5)
 			testing.expect(t, lns.retry == nil)
 		}

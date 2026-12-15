@@ -424,6 +424,7 @@ Search :: struct {
 	lp_root:                        LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
 	on_solution:                    proc(data: rawptr, costs: []int), // called with each better solution's costs
 	data:                           rawptr, // passed to on_solution
+	lns_final_only:                 bool, // restrict keep_size and repeat to the last priority
 	lns_keep_size:                  bool, // keep the selector's size after an improvement
 	lns_repeat:                     bool, // give a successful portfolio selector one extra draw
 	lns_only:                       Maybe(Neighbourhood), // nil rotates the three built-in selectors
@@ -655,6 +656,11 @@ minimize_lex :: proc(
 	repair_attempted := false
 	goals_loop: for gb, k in bounds {
 		lns.retry = nil // success on one priority says little about the next
+		// Entering the final goal means all earlier optima have been
+		// proved and pinned. Preserve ordinary sizing and work until then.
+		feedback := !search.lns_final_only || k == len(bounds) - 1
+		keep_size := feedback && search.lns_keep_size
+		repeat := feedback && search.lns_repeat && search.lns_only == nil
 		s.lp_objective = i32(gb.slack) // the LP bounds the goal being lowered
 		main_time, lns_time: f64
 		main_budget := MAIN_BUDGET
@@ -764,7 +770,7 @@ minimize_lex :: proc(
 					search.lns_improvements += 1
 					// Charge the extra feedback only once it applies. Charging
 					// setup could shift a cutoff before the first improvement.
-					if search.lns_keep_size || search.lns_repeat {s.search_work += 1}
+					if keep_size || repeat {s.search_work += 1}
 				}
 				// Before the phases go back: that takes the solution off the trail.
 				snapshot_save(&s, &snap)
@@ -785,7 +791,7 @@ minimize_lex :: proc(
 				lns_time += spent
 				search.lns_deterministic_time += spent
 				search.lns_tries += 1
-				lns_feedback(&lns, search, round.kind, r)
+				lns_feedback(&lns, round.kind, r, keep_size, repeat)
 				round.result, round.work = r, spent
 				round.local = r == .Unsat && lns_blamed(&lns, &s)
 				if search.on_lns_round != nil {search.on_lns_round(search.data, round)}

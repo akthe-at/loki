@@ -159,7 +159,8 @@ main :: proc() {
 		s.on_lns_round = record_round
 		switch os.args[7] {
 		case "portfolio":
-		case "keep", "repeat", "keep-repeat":
+		case "keep", "repeat", "keep-repeat", "last":
+			s.lns_final_only = os.args[7] == "last"
 			s.lns_keep_size = os.args[7] != "repeat"
 			s.lns_repeat = os.args[7] != "keep"
 		case "off":

@@ -45,6 +45,8 @@ def check_claims(rows: list[dict]) -> dict:
     for group in groups.values():
         bound = _reference(group)
         bounds.update({r["name"]: bound for r in group})
+    if any(r.get("config") == "last" for r in rows):
+        _check_priority_scope(rows)
     return bounds
 
 
@@ -91,24 +93,59 @@ def _cell(value: object) -> str:
     )
 
 
-def _before_feedback(row: dict) -> list:
+def _before_feedback(row: dict, first_goal: int = 0) -> list:
     """Exclude clocks and the successful round's own feedback charge."""
     prefix = []
     for a in row.get("rounds", []):
         record = a.copy()
         del record["setup_ns"]
         prefix.append(record)
-        if a["result"] == "Sat":
+        if a["result"] == "Sat" and a.get("goal", 0) >= first_goal:
             del record["work"]
             break
     return prefix
+
+
+def _check_priority_scope(rows: list[dict]) -> None:
+    """Check that work-limited runs preserve search on earlier goals."""
+    by_arm = {(r["block"], r["config"]): r for r in rows}
+    for row in rows:
+        if row["config"] != "last" or not row["work_limit"]:
+            continue
+        base = by_arm[row["block"], "portfolio"]
+        last = len(_vector(row)) - 1
+        require(last >= 0, "missing scoped witness")
+        require(
+            _before_feedback(row, last) == _before_feedback(base, last),
+            ("premature feedback", row["name"], row["seed"]),
+        )
+        require(
+            _vector(row)[:last] == _vector(base)[:last]
+            and min(last, row.get("proven_goals", 0))
+            == min(last, base.get("proven_goals", 0)),
+            "earlier priorities changed",
+        )
+        # A single objective must match unrestricted feedback throughout.
+        # Without an eligible improvement, the portfolio must match throughout.
+        if last == 0:
+            base = by_arm[row["block"], "keep-repeat"]
+        elif any(
+            a["goal"] == last and a["result"] == "Sat" for a in row.get("rounds", [])
+        ):
+            continue
+        keys = ("work", "decisions", "conflicts", "status", "score", "vector", "upper")
+        require(
+            all(base.get(k) == row.get(k) for k in keys)
+            and _before_feedback(base, last + 1) == _before_feedback(row, last + 1),
+            "unexpected change in equivalent searches",
+        )
 
 
 def _adaptation(rows: list[dict]) -> list[str]:
     """Pair each arm with the same guided start and separate priority units."""
     if not any(r["config"] in ("keep", "repeat", "keep-repeat") for r in rows):
         return []
-    ref = {(r["block"], "portfolio"): r for r in rows if r["config"] == "portfolio"}
+    ref = {(r["block"], r["config"]): r for r in rows}
     families = defaultdict(list)
     goals = defaultdict(list)
     mismatches = 0
@@ -136,11 +173,14 @@ def _adaptation(rows: list[dict]) -> list[str]:
         "Pairs compare final vectors then proof against the guided portfolio.",
         f"Work-limited pairs with differing traces before feedback: {mismatches}.",
         "",
-        "|Family|Policy|Wins/ties/losses|",
-        "|---|---|---|",
+        "|Family|Policy|W/T/L vs portfolio|W/T/L vs keep-repeat|",
+        "|---|---|---|---|",
     ]
     for (family, policy), runs in families.items():
-        lines.append(f"|{family}|{policy}|{_paired(runs, ref, 'portfolio')}|")
+        lines.append(
+            f"|{family}|{policy}|{_paired(runs, ref, 'portfolio')}|"
+            f"{_paired(runs, ref, 'keep-repeat')}|"
+        )
     lines.extend(
         [
             "",

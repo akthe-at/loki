@@ -448,11 +448,11 @@ lns_blamed :: proc(lns: ^Lns, s: ^Solver) -> bool {
 // exhausted. Optionally retain its size, or sample the successful selector
 // once more. A bonus draw cannot earn another bonus.
 @(private)
-lns_feedback :: proc(lns: ^Lns, search: ^Search, kind: Neighbourhood, result: Result) {
-	if result != .Sat || (kind != .Groups && !search.lns_keep_size) {
+lns_feedback :: proc(lns: ^Lns, kind: Neighbourhood, result: Result, keep_size, repeat: bool) {
+	if result != .Sat || (kind != .Groups && !keep_size) {
 		lns_learn(lns, kind, result != .Unknown)
 	}
-	if search.lns_repeat && search.lns_only == nil && result == .Sat && lns.retry == nil {
+	if repeat && result == .Sat && lns.retry == nil {
 		lns.retry = kind
 	} else {
 		lns.retry = nil

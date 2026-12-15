@@ -188,3 +188,60 @@ lns_feedback_preserves_incumbent_and_budget :: proc(t: ^testing.T) {
 		testing.expect(t, search.first_objective + gain <= value)
 	}
 }
+
+// Put the same hard objective first, last or alone. If the first goal is
+// still open at the work limit, no part of the extra feedback may apply.
+@(test)
+lns_final_priority_scope :: proc(t: ^testing.T) {
+	for placement in 0 ..< 3 {
+		expected: [dynamic]loki.Lns_Round
+		defer delete(expected)
+		work: f64
+		for scoped in ([2]bool{false, true}) {
+			m: loki.Model
+			defer loki.model_destroy(&m)
+			x := independent_set(&m, 300, 900)
+			defer delete(x)
+			weights := make([]int, len(x))
+			defer delete(weights)
+			for &w in weights {w = -1}
+			hard := loki.Goal {
+				lits    = x,
+				weights = weights,
+			}
+			goals := [2]loki.Goal{hard, {}}
+			if placement == 1 {goals[0], goals[1] = goals[1], goals[0]}
+			n := 1 if placement == 2 else 2
+			rounds: [dynamic]loki.Lns_Round
+			defer delete(rounds)
+			enabled := scoped || placement != 0
+			search := loki.Search {
+				lns_final_only = scoped,
+				lns_keep_size = enabled,
+				lns_repeat = enabled,
+				max_deterministic_time = 0.5,
+				seed = 1,
+				data = &rounds,
+				on_lns_round = proc(data: rawptr, round: loki.Lns_Round) {
+					append((^[dynamic]loki.Lns_Round)(data), round)
+				},
+			}
+			result, costs, bits := loki.model_minimize_lex(&m, goals[:n], search = &search)
+			defer delete(costs)
+			defer delete(bits)
+			testing.expect(t, result == .Sat && !search.optimal && search.lns_improvements > 0)
+			testing.expect_value(t, search.proven_goals, 1 if placement == 1 else 0)
+			for &a in rounds {a.setup = 0}
+			if !scoped {
+				append(&expected, ..rounds[:])
+				work = search.deterministic_time
+				continue
+			}
+			testing.expect_value(t, search.deterministic_time, work)
+			testing.expect_value(t, len(rounds), len(expected))
+			for a, i in rounds[:min(len(expected), len(rounds))] {
+				testing.expect_value(t, a, expected[i])
+			}
+		}
+	}
+}

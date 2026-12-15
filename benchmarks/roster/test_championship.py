@@ -53,6 +53,43 @@ class ChampionshipTest(unittest.TestCase):
         same["rounds"][0]["work"] += 0.000000007
         self.assertNotEqual(baseline, scorecard._before_feedback(same))
 
+    def test_last_priority(self) -> None:
+        """Reject differences after a successful round on an earlier goal."""
+        a = {"goal": 0, "result": "Sat", "setup_ns": 17, "work": 0.05}
+        b = {"goal": 2, "result": "Sat", "setup_ns": 9, "work": 0.01}
+        base = {
+            "config": "portfolio",
+            "name": "example",
+            "seed": 1,
+            "block": 0,
+            "work_limit": 1,
+            "score": 42,
+            "vector": [-42, 1, -200],
+            "proven_goals": 2,
+            "rounds": [a, b],
+        }
+        last = dict(base, config="last", rounds=[a, b, b], vector=[-42, 1, -202])
+        scorecard._check_priority_scope([base, last])
+        with self.assertRaisesRegex(ValueError, "premature"):
+            changed = dict(last, rounds=[dict(a, work=0.050000007), b])
+            scorecard._check_priority_scope([base, changed])
+        with self.assertRaisesRegex(ValueError, "earlier priorities"):
+            scorecard._check_priority_scope([base, dict(last, vector=[-41, 1, -202])])
+
+    def test_last_plan(self) -> None:
+        """Keep paired budgets, guidance, input order and search seeds aligned."""
+        with tempfile.TemporaryDirectory() as directory:
+            jobs = championship.plan(Path(directory), "champ-adapt-last-wall")
+        self.assertEqual(len(jobs), 96)
+        for i in range(0, len(jobs), 6):
+            runs = jobs[i : i + 6]
+            self.assertEqual(len({r["sha256"] for r in runs}), 1)
+            self.assertEqual(len({r["strategy"] for r in runs}), 1)
+            self.assertEqual([r["seed"] for r in runs], [1, 1, 1, 2, 2, 2])
+            configs = [r["config"] for r in runs]
+            self.assertEqual(set(configs[:3]), {"portfolio", "keep-repeat", "last"})
+            self.assertEqual(configs[:3], configs[:2:-1])
+
     def test_round_gains(self) -> None:
         """A reported gain must match a transition on the active priority."""
         events = [

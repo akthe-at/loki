@@ -327,6 +327,10 @@ def plan(root: Path, suite: str) -> list[dict]:
         if suite == "champ-long" and name in ("weighted-503", "mixed28-503"):
             schedule = [(10000, 0, 1, "solve", final_arms(kind))]
         for cap, work, search, mode, arms in schedule:
+            if suite.startswith("champ-adapt-last"):
+                # Rotate the middle slot as well as reversing order across seeds.
+                offset = (block // 2) % len(arms)
+                arms = arms[offset:] + arms[:offset]
             for arm in reversed(arms) if block % 2 else arms:
                 strategy, _, setting = arm.partition("/")
                 config = setting if setting in SELECTORS else "portfolio"
@@ -365,8 +369,11 @@ def plan(root: Path, suite: str) -> list[dict]:
     return jobs
 
 
-SELECTORS = ("portfolio", "off", "days", "keep", "repeat", "keep-repeat")
+SELECTORS = ("portfolio", "off", "days", "keep", "repeat", "keep-repeat", "last")
 SUITES = (
+    "champ-adapt-last",
+    "champ-adapt-last-wall",
+    "champ-adapt-last-check",
     "champ-adapt-wall",
     "champ-adapt-base",
     "champ-adapt",
@@ -455,6 +462,21 @@ def blocks(suite: str, split: str, kind: str) -> list:
 def _adaptation(suite: str, split: str, kind: str) -> list:
     """Compare LNS only, at equal work with the same initial guidance."""
     if kind not in ("weighted", "targets", "mixed28", "mixed31"):
+        return []
+    if suite.startswith("champ-adapt-last"):
+        arms = [
+            f"{final_arms(kind)[1]}/{s}" for s in ("portfolio", "keep-repeat", "last")
+        ]
+        if suite == "champ-adapt-last" and split in ("dev", "tune"):
+            return [(0, 0.65, seed, "solve", arms) for seed in (1, 2)]
+        if suite == "champ-adapt-last-wall" and split == "final":
+            return [(1000, 0, seed, "solve", arms) for seed in (1, 2)]
+        if (
+            suite == "champ-adapt-last-check"
+            and split == "final"
+            and kind in ("mixed28", "mixed31")
+        ):
+            return [(0, 1.6, 1, "solve", arms)]
         return []
     if suite == "champ-adapt-wall":
         if split != "final":
