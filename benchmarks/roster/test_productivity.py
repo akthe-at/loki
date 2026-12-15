@@ -68,9 +68,30 @@ class ProductivityTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "premature"):
             scorecard.check_interventions([base, premature], events)
+        earlier = {"id": "a", "cost": -31, "prefix": 1, "vector": [-31, 2, 7]}
+        with self.assertRaisesRegex(ValueError, "earlier incumbent history"):
+            scorecard.check_interventions([base, candidate], [*events, earlier])
         events[1]["vector"][2] = 8
         with self.assertRaisesRegex(ValueError, "initial vector"):
             scorecard.check_interventions([base, candidate], events)
+
+    def test_main_gains(self) -> None:
+        """Discard incidental changes to rewards while improving coverage."""
+        log = [
+            {"cost": -1, "vector": [-1, 2, -10], "prefix": 0},
+            {"cost": -2, "vector": [-2, 3, -3], "prefix": 0},
+            {"cost": -2, "vector": [-2, 1, -4], "prefix": 1},
+            {"cost": -2, "vector": [-2, 1, -7], "prefix": 2},
+        ]
+        row = {
+            "id": "a",
+            "score": 2,
+            "vector": log[-1]["vector"],
+            "rounds": [{"goal": 1, "result": "Sat", "gain": 2}],
+        }
+        scorecard._main_gains(row, log)
+        self.assertEqual(row["main_improvements"], [1, 0, 1])
+        self.assertEqual(row["main_gain"], [1, 0, 3])
 
     def test_telemetry(self) -> None:
         """Release and post-propagation counts cannot exceed their parent sets."""

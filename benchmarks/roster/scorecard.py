@@ -2,6 +2,7 @@
 
 import json
 from collections import defaultdict
+from itertools import pairwise
 from pathlib import Path
 
 import championship
@@ -73,10 +74,14 @@ def annotate(rows: list[dict], events: list[dict]) -> None:
                 ),
                 None,
             )
+        log = history[r["id"]]
+        if len(log) > 1:
+            r["first_gain_ms"] = log[1]["ms"]
         if r.get("lp_work") is not None:
             _effort(r)
+            if log and not r["repair_attempts"]:
+                _main_gains(r, log)
         bound = bounds[r["name"]]
-        log = history[r["id"]]
         if bound is None or not log:
             continue
         r["reference_upper"] = bound
@@ -86,6 +91,25 @@ def annotate(rows: list[dict], events: list[dict]) -> None:
             r[f"within_{tol}_ms"] = next(
                 (e["ms"] for e in log if -e["cost"] >= bound - tol), None
             )
+
+
+def _main_gains(r: dict, log: list[dict]) -> None:
+    """Subtract local gains from changes at the same active priority."""
+    count = [0] * len(_vector(r))
+    gain = count.copy()
+    for before, after in pairwise(log):
+        k = after.get("prefix", 0)
+        old = before.get("vector", [before["cost"]])
+        new = after.get("vector", [after["cost"]])
+        count[k] += 1
+        gain[k] += old[k] - new[k]
+    for a in r.get("rounds", []):
+        if a["result"] == "Sat":
+            count[a["goal"]] -= 1
+            gain[a["goal"]] -= a["gain"]
+    require(min(count + gain) >= 0, ("negative main gains", r["id"]))
+    r["main_improvements"] = count
+    r["main_gain"] = gain
 
 
 def _effort(r: dict) -> None:
@@ -232,12 +256,21 @@ def check_interventions(rows: list[dict], events: list[dict]) -> None:
             == min(goal, ref.get("proven_goals", 0)),
             "changed prefix",
         )
+        require(
+            [e for e in history[r["id"]] if (e[2] or 0) < goal]
+            == [e for e in history[ref["id"]] if (e[2] or 0) < goal],
+            "earlier incumbent history",
+        )
         halve = r["config"] == "halve"
         require(
             _prefix(r, goal, halve=halve) == _prefix(ref, goal, halve=halve),
             ("premature intervention", r["id"]),
         )
-        if not any(a["goal"] == goal for a in ref.get("rounds", [])):
+        if not any(
+            a["goal"] == goal and (not halve or a["result"] == "Unknown")
+            for a in ref.get("rounds", [])
+        ):
+            require(history[r["id"]] == history[ref["id"]], "inactive history")
             for key in ("work", "decisions", "conflicts", "status", "score", "vector"):
                 require(r.get(key) == ref.get(key), ("inactive policy", key))
 
@@ -361,11 +394,12 @@ def render(root: Path, rows: list[dict]) -> str:
         "id name seed entry cap_ms work_limit mode status initial_vector initial_gap "
         "score vector upper gap proven_goals reference_upper first_checked_ms "
         "build_ms presolve_ns setup_ns root_ns first_work first_reported_ms "
-        "gain_ms within_1_ms within_0_ms best_ms proof_ms solve_ms process_ms "
-        "peak_kib conflicts decisions restarts work phase_choices "
+        "first_gain_ms gain_ms within_1_ms within_0_ms best_ms proof_ms solve_ms "
+        "process_ms peak_kib conflicts decisions restarts work phase_choices "
         "lns_tries lns_gains repair_ns propagated lp_work lp_ns main_work lns_work "
         "initial_fraction end_fraction streak before_work after_work first_lns_ms "
-        "first_lns_work after_ms at_last_ms reused main_reused"
+        "first_lns_work after_ms at_last_ms reused main_reused "
+        "main_improvements main_gain"
     ).split()
     lines.extend(
         [
