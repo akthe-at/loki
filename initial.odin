@@ -90,3 +90,25 @@ initial_rounding :: proc(s: ^Solver) {
 	}
 	s.lp_phase = true
 }
+
+// Borrow only the order. hints_apply already resolved duplicate phases and
+// integer channels. A reused solver keeps its saved phases between calls.
+@(private)
+priority_order :: proc(m: ^Model, search: ^Search) -> []Literal {
+	if search == nil || !search.prioritize_hints {return nil}
+	return m.hints[:]
+}
+
+// Skip propagated and repeated variables without removing them from the
+// heap. Its normal lazy removal still works if a decision is undone.
+@(private)
+pick_hint :: proc(s: ^Solver, order: []Literal, next: ^int) -> (Var, bool) {
+	for next^ < len(order) {
+		v := lit_var(order[next^])
+		next^ += 1
+		s.search_work += 1
+		if s.values[v] == .Undef {return v, true}
+		if next^ % PROPAGATE_CHECK == 0 && limit_reached(s) {break}
+	}
+	return 0, false
+}

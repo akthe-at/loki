@@ -274,6 +274,8 @@ result, total, solution := loki.model_minimize(&m, {lits = toppings[:], weights 
 // and search.bound is the lowest cost that could still exist
 ```
 
+In Odin, `loki.add_hint(&m, x, true)` suggests a value. Set `search.prioritize_hints = true` to also try hinted Booleans in caller order after propagation and assumptions. The first mention sets the position and the last sets the initial phase. Saved phases, integer channels and explicit LP guidance still apply. Priority ends at the first conflict or solution and stays off for later objectives and LNS. Each `model_solver_solve` call starts a new pass with the solver’s current phases.
+
 LNS is on by default (`no_lns = true` turns it off, and `seed` picks its random choices). It takes most of the time, which finds good answers much sooner but makes proving the very best slower; for a small model that's quick either way.
 
 And if a model turns out Unsat, name your rules so loki can tell you why:

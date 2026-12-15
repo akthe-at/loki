@@ -415,6 +415,10 @@ LP_Stats :: struct {
 // Repair is available for a single coverage objective (minimize the negative
 // sum of positive Booleans), with no user integers, rules or conflict limit.
 Search :: struct {
+	// Try hinted Booleans in first-occurrence order until the first conflict
+	// or solution. Only the variable order changes. Saved and LP phases still
+	// apply. Each model_solver_solve call gets a fresh pass.
+	prioritize_hints:               bool,
 	initial_search:                 Initial_Search,
 	// Optional trace of free decisions through the first solution only.
 	on_initial_decision:            proc(data: rawptr, choice: Literal, saved, from_lp: bool),
@@ -651,7 +655,7 @@ minimize_lex :: proc(
 	}
 
 	s.initial_trace = search
-	result = search_round(&s, search, start, fixed[:], 0)
+	result = search_round(&s, search, start, fixed[:], 0, priority_order(m, search))
 	s.check_rounding = false
 	s.initial_trace = nil
 	s.lp_phase = search.lp_phase
@@ -985,6 +989,7 @@ search_round :: proc(
 	start: time.Tick,
 	assumptions: []Literal,
 	budget: f64,
+	order: []Literal = nil,
 ) -> Result {
 	if search.time_limit > 0 {
 		left := search.time_limit - time.tick_since(start)
@@ -1013,7 +1018,7 @@ search_round :: proc(
 		work = min(left, budget) if budget > 0 else left
 	}
 	s.max_deterministic_time = work
-	return solve_with_assumptions(s, assumptions)
+	return solve_ordered(s, assumptions, order)
 }
 
 @(private)
@@ -1194,7 +1199,7 @@ model_solver_make :: proc(m: ^Model, allocator := context.allocator) -> Solver {
 // delete. Reading an integer's value can add a literal to m, and then s no
 // longer fits m. On .Unsat, s.failed_assumptions holds the rule labels and
 // assumptions to blame (see model_rule_name); it is empty when m is Unsat
-// with none of them. search, if given, sets the limits for this solve
+// with none of them. search, if given, sets hint priority and the limits for this solve
 // (time_limit, max_conflicts, max_deterministic_time, stop; the optimization
 // settings don't apply) and gets its conflicts and deterministic_time. A
 // limit ends the call with .Unknown.
@@ -1229,7 +1234,7 @@ model_solver_solve :: proc(
 	}
 	copy(all[len(m.rules):], assumptions)
 
-	result = solve_with_assumptions(s, all)
+	result = solve_ordered(s, all, priority_order(m, search))
 	if result == .Sat {
 		solution = solve_solution(m, s, allocator)
 	}

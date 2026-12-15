@@ -1,6 +1,7 @@
 """Validate the six-month inputs and the independent application checker."""
 
 import json
+import re
 import tempfile
 import unittest
 from collections import Counter
@@ -133,7 +134,7 @@ class EmergencyTest(unittest.TestCase):
         data = {"case": dict(case, optimize=True)}
         for status, bound in [("infeasible", None), ("feasible", points - 1)]:
             with self.assertRaisesRegex(ValueError, "contradicts"):
-                ed.validate(data, {"status": status}, None, None, bound, hinted=False)
+                ed.validate(data, {"status": status}, None, None, bound)
         trial = {
             "id": "0",
             "name": "ed-points-1002",
@@ -153,19 +154,23 @@ class EmergencyTest(unittest.TestCase):
         """Change suggestions independently from variable order on each calendar."""
         for seed in ed.SEEDS:
             trials = [
-                (name, mode)
+                (name, mode, arm)
                 for name, (_, kind, draw) in ed.population().items()
                 if draw == seed
-                for _, _, _, mode, _ in ed.blocks("champ-ed-starts", name, kind, draw)
+                for _, _, _, mode, arms in ed.blocks(
+                    "champ-ed-starts", name, kind, draw
+                )
+                for arm in arms
             ]
             original = f"ed-hours-{seed}"
             self.assertEqual(
                 trials,
                 [
-                    (original, "cold"),
-                    (original, "hints"),
-                    (original + "-twin", "ordered"),
-                    (original + "-twin", "warm"),
+                    (original, "cold", "default"),
+                    (original, "hints", "default"),
+                    (original, "hints", "priority"),
+                    (original + "-twin", "ordered", "default"),
+                    (original + "-twin", "warm", "default"),
                 ],
             )
 
@@ -191,3 +196,83 @@ class EmergencyTest(unittest.TestCase):
             (root / "ed-hours-1001.hints").write_text("1")
             with self.assertRaisesRegex(ValueError, "changed"):
                 championship.verify_lock(root, split="ed")
+
+    def test_priority_inputs(self) -> None:
+        """Compare every sparse row and cost after undoing the ID permutation."""
+        self.assertTrue(set(ed.SEEDS).isdisjoint(ed.HOLDOUT))
+        for split, suite, seeds in (
+            ("ed-priority", "champ-ed-priority", ed.SEEDS),
+            ("ed-holdout", "champ-ed-holdout", ed.HOLDOUT),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                jobs = championship.plan(root, suite)
+                championship.verify_lock(root, split=split)
+                self.assertEqual({j["data_seed"] for j in jobs}, set(seeds))
+                for seed in seeds:
+                    points = f"ed-points-{seed}"
+                    hours = f"ed-hours-{seed}"
+                    self._same_encoding(root, points + "-ordinary", points)
+                    self._same_encoding(root, hours, hours + "-twin")
+                    if split == "ed-priority":
+                        self._same_encoding(root, hours, hours + "-shuffled")
+                        self._prefixes(root, hours)
+
+    def _same_encoding(self, root: Path, original: str, other: str) -> None:
+        def read(name: str) -> tuple:
+            data = json.loads((root / f"{name}.json").read_text())
+            hints = list(map(int, (root / f"{name}.hints").read_text().split()))
+            return data["case"], list(map(tuple, data["assignments"])), hints
+
+        case, assignments, hints = read(original)
+        twin, permuted, suggestions = read(other)
+        self.assertEqual(case, twin)
+        self.assertNotEqual(assignments, permuted)
+        ids = {key: i for i, key in enumerate(assignments, 1)}
+        self.assertEqual(len(ids), len(assignments))
+        self.assertEqual(len(ids), len(permuted))
+        self.assertEqual(set(ids), set(permuted))
+        lookup = [0, *(ids[key] for key in permuted)]
+        self.assertEqual([lookup[x] for x in suggestions], hints)
+        self.assertEqual(
+            [assignments[x - 1] for x in hints],
+            list(enumerate(case["greedy"][: ed.PREFIX])),
+        )
+        pattern = re.compile(r"x([0-9]+)")
+        with (
+            (root / f"{original}.opb").open() as a,
+            (root / f"{other}.opb").open() as b,
+        ):
+            for expected, row in zip(a, b, strict=True):
+                self.assertEqual(
+                    pattern.sub(lambda m: f"x{lookup[int(m[1])]}", row), expected
+                )
+
+    def _prefixes(self, root: Path, name: str) -> None:
+        def hints(suffix: str) -> list[int]:
+            return list(map(int, (root / f"{name}{suffix}.hints").read_text().split()))
+
+        full = hints("")
+        for suffix in ("-4w", "-12w", "-noisy"):
+            for ext in ("opb", "json"):
+                self.assertEqual(
+                    (root / f"{name}{suffix}.{ext}").read_bytes(),
+                    (root / f"{name}.{ext}").read_bytes(),
+                )
+        for weeks in (4, 12):
+            self.assertEqual(hints(f"-{weeks}w"), full[: weeks * ed.WEEK_SLOTS])
+        noisy = hints("-noisy")
+        self.assertEqual(
+            sum(a != b for a, b in zip(noisy, full, strict=True)), ed.PREFIX // 10
+        )
+        data = json.loads((root / f"{name}.json").read_text())
+        self.assertEqual(
+            [data["assignments"][x - 1][0] for x in noisy], list(range(ed.PREFIX))
+        )
+        roster = data["case"]["greedy"]
+        true_ids = [
+            x for x, (i, p) in enumerate(data["assignments"], 1) if roster[i] == p
+        ]
+        stats = {"status": "feasible", "solve_ms": 1}
+        ed.validate(data, stats, {"true_ids": true_ids}, None, None, hints=noisy)
+        self.assertEqual(stats["retained"], ed.PREFIX - ed.PREFIX // 10)
