@@ -279,20 +279,28 @@ Goal :: struct {
 // rounds; the solver makes that literal when it's asked for.
 @(private)
 Goal_Bound :: struct {
-	slack: Int_Var,
-	low:   int, // the smallest cost there could be
-	span:  int, // the largest cost there could be, minus low
+	slack:         Int_Var,
+	low:           int, // the smallest cost there could be
+	span:          int, // the largest cost there could be, minus low
+	weighted_bool: bool, // Boolean goal with unequal nonzero weight magnitudes
 }
 
 // goal_range returns the smallest cost g could have and how far above it the
 // costs reach, in i128: goal_fits uses it to check that they fit an int.
 @(private)
-goal_range :: proc(m: ^Model, g: Goal) -> (low, span: i128) {
+goal_range :: proc(m: ^Model, g: Goal) -> (low, span: i128, weighted_bool: bool) {
+	// Classify weights in the existing pass so an inactive policy costs no extra scan.
+	magnitude: i128
 	for i in 0 ..< len(g.lits) {
 		w := i128(g.weights[i] if g.weights != nil else 1)
 		low += min(w, 0)
 		span += abs(w)
+		if w != 0 {
+			weighted_bool ||= magnitude != 0 && magnitude != abs(w)
+			magnitude = abs(w)
+		}
 	}
+	weighted_bool &&= len(g.vars) == 0
 	for x, i in g.vars {
 		a := i128(g.coefs[i] if g.coefs != nil else 1)
 		d := m.formula.int_domains[x]
@@ -300,7 +308,7 @@ goal_range :: proc(m: ^Model, g: Goal) -> (low, span: i128) {
 		low += min(a * lo, a * hi)
 		span += abs(a) * (hi - lo)
 	}
-	return low, span
+	return low, span, weighted_bool
 }
 
 // goal_fits reports whether g's costs span at most SUM_LIMIT / 4 and its
@@ -317,7 +325,7 @@ goal_fits :: proc(m: ^Model, g: Goal) -> bool {
 			return false
 		}
 	}
-	_, span := goal_range(m, g)
+	_, span, _ := goal_range(m, g)
 	return span <= limit / 4
 }
 
@@ -325,7 +333,8 @@ goal_fits :: proc(m: ^Model, g: Goal) -> bool {
 // weights of the true lits plus the integer terms, minus slack, at most low.
 @(private)
 goal_bound_make :: proc(m: ^Model, g: Goal) -> (gb: Goal_Bound) {
-	low, span := goal_range(m, g)
+	low, span, weighted := goal_range(m, g)
+	gb.weighted_bool = weighted
 	gb.low, gb.span = int(low), int(span)
 	domain := make([]Interval, 1, clause_allocator(&m.formula))
 	domain[0] = {0, gb.span}
@@ -420,6 +429,7 @@ Search :: struct {
 	repair_budget:                  f64, // deterministic work for one attempt at a one-slot gap; 0 disables
 	repair_require_tightened_bound: bool, // repair only after propagation improves the objective bound
 	repair_trivial_bound_budget:    f64, // optional cap on repair work at the trivial bound; 0 keeps the full budget
+	lp_bounds:                      LP_Bounds, // optional objective relaxation policy
 	lp_phase:                       bool, // Booleans tried first at the LP's values (see Solver.lp_phase)
 	lp_root:                        LP_Root_Policy, // how the LP runs at level 0 (see LP_Root_Policy)
 	on_solution:                    proc(data: rawptr, costs: []int), // called with each better solution's costs
@@ -467,6 +477,23 @@ search_coverage_profile :: proc(search: ^Search) {
 	search.lp_root = .Full
 	search.lp_phase = true
 	search.repair_budget = 2
+}
+
+// search_adaptive_profile configures initial guidance and final-priority LNS.
+search_adaptive_profile :: proc(search: ^Search, goal_count: int) {
+	if goal_count <= 0 {return}
+	search.initial_search = .Selective
+	search.lns_final_only, search.lns_keep_size, search.lns_repeat = true, true, true
+	search.lns_tuning.short = true
+	if goal_count > 1 {
+		search.initial_search = .Relaxation
+		search.presolve = true
+		search.lp_root = .Full
+		search.lns_tuning.start_fraction = 0.5
+		search.lns_tuning.free_integers = true
+		search.lns_tuning.alternatives = true
+		search.lns_tuning.relaxation = true
+	}
 }
 
 // model_minimize_lex minimizes several goals in priority order: goals[0]
@@ -574,9 +601,7 @@ minimize_lex :: proc(
 	defer solver_destroy(&s)
 	initial_lp := len(goals) > 0 && initial_search(&s, m, goals[0], search.initial_search)
 	hints_apply(m, &s)
-	if level, ok := search.linearization_level.?; ok {
-		s.linearization_level = level
-	}
+	lp_configure_bounds(&s, search, bounds)
 	s.lp_phase = search.lp_phase || initial_lp
 	s.lp_root = search.lp_root
 	s.stop = search.stop
@@ -677,6 +702,7 @@ minimize_lex :: proc(
 		keep_size := feedback && search.lns_keep_size
 		repeat := feedback && search.lns_repeat && search.lns_only == nil
 		s.lp_objective = i32(gb.slack) // the LP bounds the goal being lowered
+		s.lp_refresh = search.lp_bounds == .Adaptive && k > 0 && s.lp_extra_rows
 		main_time, lns_time: f64
 		main_budget := MAIN_BUDGET
 		groups_exhausted := false

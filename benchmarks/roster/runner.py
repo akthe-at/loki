@@ -641,7 +641,8 @@ def evaluate(root: Path, jobs: list[dict], *, replay: bool = False) -> list[dict
     """Account for every trial and verify the saved summaries on replay."""
     rows, events, errors = [], [], []
     if "strategy" in jobs[0]:
-        championship.verify_lock(root, blind=jobs[0]["split"] == "blind")
+        split = jobs[0]["split"]
+        championship.verify_lock(root, blind=split == "blind", bounds=split == "bounds")
     for job in jobs:
         uid = job["id"]
         try:
@@ -742,7 +743,9 @@ def main() -> None:
             .splitlines()[0],
             "python": sys.version,
             "ortools": ortools.__version__,
-            "championship": 2
+            "championship": 3
+            if jobs[0]["split"] == "bounds"
+            else 2
             if jobs[0]["split"] == "blind"
             else championship.VERSION
             if args.suite in championship.SUITES

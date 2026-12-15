@@ -252,7 +252,9 @@ def bounds_population() -> dict:
     entries = _holdout((701, 709, 719), "bounds")
     for base in (727, 733, 739, 743):
         entries[f"weighted-{base}"] = (
-            "bounds", "weighted", base * 100 + FAMILIES.index("weighted")
+            "bounds",
+            "weighted",
+            base * 100 + FAMILIES.index("weighted"),
         )
     return entries
 
@@ -274,8 +276,10 @@ def _holdout(bases: tuple[int, ...], split: str) -> dict:
 
 def freeze(root: Path, *, blind: bool = False) -> str:
     """Hash all inputs, including source semantics, in fixed file order."""
-    return _freeze(root, blind_population(), 2) if blind else _freeze(
-        root, population(), VERSION
+    return (
+        _freeze(root, blind_population(), 2)
+        if blind
+        else _freeze(root, population(), VERSION)
     )
 
 
@@ -306,9 +310,9 @@ def _digest(root: Path, name: str) -> str:
     return hashlib.sha256("".join(cases.digest(p) for p in paths).encode()).hexdigest()
 
 
-def verify_lock(root: Path, *, blind: bool = False) -> None:
+def verify_lock(root: Path, *, blind: bool = False, bounds: bool = False) -> None:
     """Verify source, ordering, sidecar and grouping identities on replay."""
-    lock = BLIND_LOCK if blind else LOCK
+    lock = BOUNDS_LOCK if bounds else BLIND_LOCK if blind else LOCK
     for line in lock.read_text().splitlines():
         expected, name = line.split()
         require(_digest(root, name) == expected, f"changed championship input {name}")
@@ -365,10 +369,18 @@ def _ranked_check(
 
 def plan(root: Path, suite: str) -> list[dict]:
     """Freeze all populations and alternate order before any adapter call."""
-    blind = suite == "champ-productivity-blind"
-    lock = BLIND_LOCK if blind else LOCK
-    require(freeze(root, blind=blind) == lock.read_text(), "population changed")
-    entries = blind_population() if blind else population()
+    blind = suite in (
+        "champ-productivity-blind",
+        "champ-bounds-cross",
+        "champ-bounds-repeat",
+    )
+    if suite in ("champ-bounds-blind", "champ-bounds-work"):
+        require(freeze_bounds(root) == BOUNDS_LOCK.read_text(), "population changed")
+        entries = bounds_population()
+    else:
+        lock = BLIND_LOCK if blind else LOCK
+        require(freeze(root, blind=blind) == lock.read_text(), "population changed")
+        entries = blind_population() if blind else population()
     jobs = []
     block = 0
     for name, (split, kind, seed) in entries.items():
@@ -395,7 +407,9 @@ def plan(root: Path, suite: str) -> list[dict]:
                 _comparison(kind, 1000, wide=True),
             ]
         for cap, work, search, mode, arms in schedule:
-            if suite.startswith(("champ-adapt-last", "champ-productivity")):
+            if suite.startswith(
+                ("champ-adapt-last", "champ-productivity", "champ-bounds")
+            ):
                 # Rotate the middle slot as well as reversing order across seeds.
                 offset = (block // 2) % len(arms)
                 arms = arms[offset:] + arms[:offset]
@@ -471,6 +485,15 @@ SELECTORS = (
 SUITES = (
     "champ-bounds",
     "champ-bounds-wall",
+    "champ-bounds-isolate",
+    "champ-bounds-confirm",
+    "champ-bounds-repeat",
+    "champ-bounds-control",
+    "champ-bounds-blind",
+    "champ-bounds-work",
+    "champ-bounds-ranked",
+    "champ-bounds-cross",
+    "champ-bounds-check",
     "champ-productivity-screen",
     "champ-productivity-combine",
     "champ-productivity-selection",
@@ -505,7 +528,7 @@ FINALIST = "guided"
 def blocks(suite: str, split: str, kind: str) -> list:
     """Specify each budget independently, including stop-at-first witnesses."""
     if suite.startswith("champ-bounds"):
-        return _bounds(suite, kind)
+        return _bounds(suite, split, kind)
     if suite.startswith("champ-productivity"):
         return _productivity(suite, split, kind)
     if suite.startswith("champ-adapt"):
@@ -513,7 +536,65 @@ def blocks(suite: str, split: str, kind: str) -> list:
     return _initial(suite, split, kind)
 
 
-def _bounds(suite: str, kind: str) -> list:
+def _bounds(suite: str, split: str, kind: str) -> list:
+    pair = [f"{final_arms(kind)[1]}/adaptive", "bounds/adaptive"]
+    if suite == "champ-bounds-blind":
+        return [(1000, 0, 1, "solve", [*pair, "matched", "native"])]
+    if suite == "champ-bounds-control":
+        if split == "control" or (split == "tune" and kind in ("weighted", "targets")):
+            return [
+                (cap, 0, seed, "solve", pair)
+                for cap, seed in ((100, 1), (1000, 1), (1000, 2), (1000, 1))
+            ]
+        return []
+    if suite in ("champ-bounds-confirm", "champ-bounds-repeat", "champ-bounds-work"):
+        if suite == "champ-bounds-repeat":
+            if kind != "targets":
+                return []
+            seeds = (1, 2)
+        elif split in ("final", "bounds") and kind in (
+            "weighted",
+            "balanced",
+            "permuted",
+            "review",
+            "targets",
+            "mixed28",
+            "mixed31",
+        ):
+            seeds = (1,)
+        else:
+            return []
+        work = 1.6 if kind.startswith("mixed") else 0.8
+        return [
+            (0, work, seed, mode, pair) for seed in seeds for mode in ("first", "solve")
+        ]
+    return _bounds_screen(suite, split, kind)
+
+
+def _bounds_screen(suite: str, split: str, kind: str) -> list:
+    if suite == "champ-bounds-cross":
+        ranked = kind in ("targets", "mixed28", "mixed31")
+        arms = (
+            ["guided-full/adaptive", "ranked-clauses/adaptive", "ranked-two/adaptive"]
+            if ranked
+            else ["guided/adaptive", "lp-clauses/adaptive", "level-two/adaptive"]
+        )
+        work = 1.6 if kind.startswith("mixed") else 0.8
+        return [(0, work, 1, mode, arms) for mode in ("first", "solve")]
+    if suite == "champ-bounds-isolate":
+        if kind not in ("weighted", "balanced", "permuted", "review"):
+            return []
+        strategies = ["guided", "lp-clauses", "lp-clauses-full", "level-two"]
+        arms = [f"{s}/adaptive" for s in strategies]
+        return [(0, 0.8, 1, mode, arms) for mode in ("first", "solve")]
+    if suite in ("champ-bounds-ranked", "champ-bounds-check"):
+        group = "tune" if suite == "champ-bounds-ranked" else "final"
+        if split != group or kind not in ("targets", "mixed28", "mixed31"):
+            return []
+        strategies = ["guided-full", "ranked-clauses", "ranked-two"]
+        arms = [f"{s}/adaptive" for s in strategies]
+        work = 0.8 if kind == "targets" else 1.6
+        return [(0, work, 1, mode, arms) for mode in ("first", "solve")]
     if kind != "weighted":
         return []
     arms = ["guided/adaptive", "level-two/adaptive", "clause-rows/adaptive"]

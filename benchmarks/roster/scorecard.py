@@ -254,7 +254,14 @@ def check_interventions(rows: list[dict], events: list[dict]) -> None:
     history = defaultdict(list)
     for e in events:
         history[e["id"]].append((e["cost"], e.get("vector"), e.get("prefix")))
+    starts = {}
     for r in rows:
+        if r.get("config") == "adaptive" and r["work_limit"]:
+            key = r["name"], r["entry"], r["seed"], r["work_limit"]
+            first = history[r["id"]][:1]
+            require(
+                starts.setdefault(key, first) == first, ("changed first vector", key)
+            )
         if r.get("config") not in championship.EXPERIMENTS or not r["work_limit"]:
             continue
         ref = base[r["block"]]
@@ -379,6 +386,8 @@ def render(root: Path, rows: list[dict]) -> str:
     for r in rows:
         if r["config"] == "last":
             ref[r["block"], "last"] = r
+        if r["entry"] in ("guided/adaptive", "guided-full/adaptive"):
+            ref[r["block"], "adaptive"] = r
     lines = [
         "# Championship scorecard",
         "",
@@ -388,9 +397,10 @@ def render(root: Path, rows: list[dict]) -> str:
         "Scores maximize the first priority. Vectors minimize all entries.",
         "",
         "|Family|Cap|Mode|Entry|N|Witnesses|Complete|Limits|vs default|vs matched|"
-        "vs native|vs last|Initial|Final|First|Gain delay|Within 1|At bound|Best|Proof|"
+        "vs native|vs last|vs adaptive|Initial|Final|First|Gain delay|Within 1|"
+        "At bound|Best|Proof|"
         "At last vector|First final LNS gain|Process ms|Peak KiB|",
-        "|" + "---|" * 24,
+        "|" + "---|" * 25,
     ]
     for key, runs in groups.items():
         cells = [
@@ -401,7 +411,8 @@ def render(root: Path, rows: list[dict]) -> str:
             sum(r["cause"] == "limit" for r in runs),
         ]
         cells.extend(
-            _paired(runs, ref, e) for e in ("default", "matched", "native", "last")
+            _paired(runs, ref, e)
+            for e in ("default", "matched", "native", "last", "adaptive")
         )
         cells.extend(
             ", ".join(_cell(r[k]) for r in runs) for k in ("first_score", "score")

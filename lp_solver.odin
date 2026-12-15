@@ -62,6 +62,28 @@ LP_Root_Policy :: enum {
 	Full_Guided,
 }
 
+// An explicit linearization level takes precedence over Adaptive.
+LP_Bounds :: enum {
+	Default,
+	Clauses, // add disjunctions as waiting rows at level 1
+	Adaptive, // eager for unequal Boolean weights, lazy with a refresh for ranked goals
+}
+
+@(private)
+lp_configure_bounds :: proc(s: ^Solver, search: ^Search, bounds: []Goal_Bound) {
+	s.lp_clauses = search.lp_bounds == .Clauses
+	if level, ok := search.linearization_level.?; ok {
+		s.linearization_level = level
+	} else if search.lp_bounds == .Adaptive {
+		if len(bounds) == 1 && bounds[0].weighted_bool {
+			s.linearization_level = 2
+			s.lp_clauses = true
+		} else if len(bounds) > 1 {
+			s.lp_clauses = true
+		}
+	}
+}
+
 // LP_ROOT_WORK is the most deterministic time the .Full root policies give
 // the LP at level 0, and LP_ROOT_SHARE the most of the solve's deterministic
 // budget: the LP's whole share, spent up front (see lp_root_allowance).
@@ -80,6 +102,9 @@ LP_TIME_SHARE :: 0.3
 
 @(private)
 LP_GRACE :: 0.02
+
+@(private)
+LP_REFRESH_WORK :: 0.05
 
 // LP_SCALE is roughly how big the smallest multiplier gets once scaled to an
 // integer, before lp_derive scales down to fit: about 20 bits of it kept.
@@ -194,36 +219,10 @@ lp_init :: proc(s: ^Solver) {
 		row.end = len(s.lp_row_cols)
 		append(&s.lp_waiting, row)
 	}
-	// the other clauses, at level 2: sum of the literals >= 1, as
-	// -sum <= -1. A clause with a literal twice counts it once; one with x
-	// and ¬x always holds.
-	if level2 {
-		clause: for c, ci in f.clauses {
-			if cliques.covered[ci] || len(c) < 2 {
-				continue
-			}
-			for l, i in c {
-				for l2 in c[:i] {
-					if l2 == lit_not(l) {
-						continue clause
-					}
-				}
-			}
-			row := LP_Row {
-				start = len(s.lp_row_cols),
-				rhs   = -1,
-			}
-			each: for l, i in c {
-				for l2 in c[:i] {
-					if l2 == l {
-						continue each
-					}
-				}
-				lp_add_bool_term(s, l, -1, &row.rhs)
-			}
-			row.end = len(s.lp_row_cols)
-			append(&s.lp_waiting, row)
-		}
+	if level2 || (s.lp_clauses && cliques.has_long) {
+		before := len(s.lp_waiting)
+		lp_add_clauses(s, cliques.covered, s.lp_clauses)
+		s.lp_extra_rows = !level2 && len(s.lp_waiting) > before
 	}
 
 	// each row's range over the domains, for the bound of a row that's off
@@ -252,6 +251,43 @@ lp_init :: proc(s: ^Solver) {
 	s.lp = lp_make(len(s.lp_rows), len(s.lp_cols), rows[:nnz], cols[:nnz], vals[:nnz], a)
 	s.lp_acc = make([]i128, len(s.lp_cols), a)
 	s.lp_marked = make([]bool, len(s.lp_cols), a)
+}
+
+// A disjunction gives -sum(literals) <= -1. The signed stamp records
+// each variable's polarity so duplicates and tautologies take linear work.
+// Charge the opt-in setup while preserving explicit level 2's work scale.
+@(private)
+lp_add_clauses :: proc(s: ^Solver, covered: []bool, extra: bool) {
+	seen := make([]int, len(s.values))
+	defer delete(seen)
+	if extra {s.search_work += len(seen)}
+	clause: for c, ci in s.formula.clauses {
+		if extra {
+			s.search_work += 1
+			if s.limits_armed && ci % PROPAGATE_CHECK == 0 && limit_reached(s) {return}
+		}
+		if covered[ci] || len(c) < 2 {continue}
+		if extra {s.search_work += len(c)}
+		for l in c {
+			v := lit_var(l)
+			stamp := -(ci + 1) if lit_is_neg(l) else ci + 1
+			if seen[v] == -stamp {continue clause}
+			seen[v] = stamp
+		}
+		row := LP_Row {
+			start = len(s.lp_row_cols),
+			rhs   = -1,
+		}
+		for l in c {
+			v := lit_var(l)
+			if seen[v] == 0 {continue}
+			seen[v] = 0
+			lp_add_bool_term(s, l, -1, &row.rhs)
+		}
+		row.end = len(s.lp_row_cols)
+		if extra {s.search_work += len(c) + row.end - row.start}
+		append(&s.lp_waiting, row)
+	}
 }
 
 // lp_row_range sets row's least and most: the smallest and largest values
@@ -370,8 +406,10 @@ lp_row_active :: proc(s: ^Solver, row: LP_Row) -> bool {
 // at a fixpoint of propagate, so every assigned literal has been processed.
 @(private)
 lp_propagate :: proc(s: ^Solver) -> Cref {
+	refresh := s.lp_refresh
+	s.lp_refresh = false
 	lp_dtime := f64(s.lp.work) * LP_WORK_SECONDS
-	if lp_dtime > LP_GRACE && lp_dtime > LP_TIME_SHARE * deterministic_time(s) {
+	if !refresh && lp_dtime > LP_GRACE && lp_dtime > LP_TIME_SHARE * deterministic_time(s) {
 		return NO_REASON // over budget: let the search catch up
 	}
 	t0 := time.tick_now()
@@ -427,6 +465,12 @@ lp_propagate :: proc(s: ^Solver) -> Cref {
 			left = max(int) // the work allowance stops it instead
 			s.lp_root_end = lp.work + allowance
 		}
+	}
+	// Give a newly pinned objective one bounded solve under its assumptions.
+	// A level-zero call already has its own allowance.
+	if refresh && !root {
+		left = max(int)
+		s.lp_root_end = lp.work + int(math.floor(LP_REFRESH_WORK / LP_WORK_SECONDS))
 	}
 	defer s.lp_root_end = 0
 	lp.interrupt = lp_interrupt if s.limits_armed || s.lp_root_end > 0 else nil
@@ -829,7 +873,7 @@ lp_backtrack :: proc(s: ^Solver, level: int) {
 lp_interrupt :: proc(data: rawptr) -> bool {
 	s := (^Solver)(data)
 	if s.lp_root_end > 0 && s.lp.work >= s.lp_root_end {
-		return true // the root's allowance is spent
+		return true // this call has spent its allowance
 	}
 	return s.limits_armed && limit_reached(s)
 }

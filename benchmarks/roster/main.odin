@@ -129,6 +129,9 @@ main :: proc() {
 			s.initial_search = .Coefficients
 		case "relaxation":
 			s.initial_search = .Relaxation
+		case "bounds":
+			loki.search_adaptive_profile(&s, 1 if os.args[11] == "-" else 3)
+			s.lp_bounds = .Adaptive
 		case "guided", "guided-presolve", "guided-full":
 			s.initial_search = .Selective if os.args[11] == "-" else .Relaxation
 			if os.args[10] != "guided" {s.presolve = true}
@@ -137,6 +140,16 @@ main :: proc() {
 			s.initial_search = .Selective
 		case "strong":
 			s.initial_search = .Selective; s.lp_root = .Full
+		case "lp-clauses", "lp-clauses-full":
+			s.initial_search = .Selective
+			s.lp_bounds = .Clauses
+			if os.args[10] == "lp-clauses-full" {s.lp_root = .Full}
+		case "ranked-clauses", "ranked-two":
+			s.initial_search = .Relaxation
+			s.presolve = true
+			s.lp_root = .Full
+			if os.args[10] == "ranked-clauses" {s.lp_bounds = .Clauses}
+			if os.args[10] == "ranked-two" {s.linearization_level = 2}
 		case "clause-rows":
 			s.initial_search = .Selective
 			// Keep SAT clauses and expose their nonbinary disjunctions to level 1.

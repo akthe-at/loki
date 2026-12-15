@@ -29,9 +29,10 @@ CLIQUE_WORK :: 20_000_000
 // binary clause some clique covers.
 @(private)
 Cliques :: struct {
-	lits:    [dynamic]Literal,
-	start:   [dynamic]int,
-	covered: []bool,
+	lits:     [dynamic]Literal,
+	start:    [dynamic]int,
+	covered:  []bool,
+	has_long: bool, // at least one clause outside the binary graph
 }
 
 @(private)
@@ -59,6 +60,7 @@ find_cliques :: proc(f: ^Formula, allocator := context.allocator) -> (out: Cliqu
 	edge_clause := make([dynamic]int)
 	defer delete(edge_clause)
 	for c, ci in f.clauses {
+		out.has_long ||= len(c) > 2
 		if len(c) != 2 || lit_var(c[0]) == lit_var(c[1]) {
 			continue
 		}

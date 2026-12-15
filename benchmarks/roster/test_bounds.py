@@ -18,6 +18,10 @@ class BoundsTest(unittest.TestCase):
                 championship.freeze_bounds(Path(directory)),
                 championship.BOUNDS_LOCK.read_text(),
             )
+            championship.verify_lock(Path(directory), bounds=True)
+            (Path(directory) / "mixed31-701-twin.lex").write_text("0")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                championship.verify_lock(Path(directory), bounds=True)
         old = championship.population() | championship.blind_population()
         draws = championship.bounds_population()
         self.assertEqual(len(draws), 24)
@@ -42,6 +46,14 @@ class BoundsTest(unittest.TestCase):
         }
         full = dict(first, mode="solve", upper=5, score=4)
         scorecard._check_bound_stops([first, full])
+        with self.assertRaisesRegex(ValueError, "changed first vector"):
+            scorecard.check_interventions(
+                [dict(first, id="a"), dict(full, id="b")],
+                [
+                    {"id": "a", "cost": -3, "vector": [-3, 2]},
+                    {"id": "b", "cost": -3, "vector": [-3, 1]},
+                ],
+            )
         for change in ({"first_work": 0.02}, {"first_score": 2}, {"upper": 7}):
             with self.assertRaises(ValueError):
                 scorecard._check_bound_stops([first, full | change])
