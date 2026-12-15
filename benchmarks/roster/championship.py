@@ -28,6 +28,7 @@ FAMILIES = (
 )
 CONTROL = ("tiny", "locks", "qualification", "rest", "overload", "easy480", "short480")
 IMPOSSIBLE = {"locks", "qualification", "rest", "overload"}
+BOUNDS_LOCK = Path(__file__).with_name("bounds.sha256")
 BLIND_LOCK = Path(__file__).with_name("productivity.sha256")
 LOCK = Path(__file__).with_name("championship.sha256")
 
@@ -243,27 +244,51 @@ def population() -> dict:
 
 def blind_population() -> dict:
     """Productivity v2, separate from every v1 schedule."""
+    return _holdout((607, 613, 619), "blind")
+
+
+def bounds_population() -> dict:
+    """Objective bounds v3, with extra draws of the weighted objective."""
+    entries = _holdout((701, 709, 719), "bounds")
+    for base in (727, 733, 739, 743):
+        entries[f"weighted-{base}"] = (
+            "bounds", "weighted", base * 100 + FAMILIES.index("weighted")
+        )
+    return entries
+
+
+def _holdout(bases: tuple[int, ...], split: str) -> dict:
     entries = {}
-    for base in (607, 613, 619):
+    for base in bases:
         kinds = ["weighted", "targets", "mixed28", "mixed31"]
-        if base != 619:
+        if base != bases[-1]:
             kinds.extend(["balanced", "permuted", "review"])
         for kind in kinds:
             seed = base * 100 + (0 if kind == "permuted" else FAMILIES.index(kind))
             name = f"{kind}-{base}"
-            entries[name] = ("blind", kind, seed)
-            if base == 607 and kind in ("weighted", "mixed31"):
+            entries[name] = (split, kind, seed)
+            if base == bases[0] and kind in ("weighted", "mixed31"):
                 entries[f"{name}-twin"] = entries[name]
     return entries
 
 
 def freeze(root: Path, *, blind: bool = False) -> str:
     """Hash all inputs, including source semantics, in fixed file order."""
+    return _freeze(root, blind_population(), 2) if blind else _freeze(
+        root, population(), VERSION
+    )
+
+
+def freeze_bounds(root: Path) -> str:
+    """Generate v3 inputs without scheduling a solver run."""
+    return _freeze(root, bounds_population(), 3)
+
+
+def _freeze(root: Path, entries: dict, version: int) -> str:
     lines = []
-    entries = blind_population() if blind else population()
     for name, (_, kind, seed) in entries.items():
         data = generate(kind, seed)
-        data["championship"] = 2 if blind else VERSION
+        data["championship"] = version
         if name.endswith("-twin"):
             data["permutation"] = seed
         cases.make_input(root, name, data)
