@@ -31,7 +31,7 @@ CONTROL = ("tiny", "locks", "qualification", "rest", "overload", "easy480", "sho
 IMPOSSIBLE = {"locks", "qualification", "rest", "overload"}
 ED_LOCKS = {
     split: Path(__file__).with_name(f"{split}.sha256")
-    for split in ("ed", "ed-priority", "ed-holdout")
+    for split in ("ed", "ed-priority", "ed-holdout", "ed-exchange", "ed-balanced")
 }
 PREFERENCE_LOCK = Path(__file__).with_name("preference.sha256")
 MONTHLY_LOCK = Path(__file__).with_name("monthly.sha256")
@@ -433,6 +433,9 @@ def _population(root: Path, suite: str) -> dict:
         split = {
             "champ-ed-priority": "ed-priority",
             "champ-ed-compare": "ed-priority",
+            "champ-ed-balanced": "ed-balanced",
+            "champ-ed-exchange-standard": "ed-exchange",
+            "champ-ed-exchange": "ed-exchange",
             "champ-ed-holdout": "ed-holdout",
         }.get(suite, "ed")
         require(
@@ -601,6 +604,9 @@ SUITES = (
     "champ-ed-priority",
     "champ-ed-compare",
     "champ-ed-holdout",
+    "champ-ed-balanced",
+    "champ-ed-exchange",
+    "champ-ed-exchange-standard",
     "champ-ed-direct",
     "champ-pref-screen",
     "champ-pref-repeat",

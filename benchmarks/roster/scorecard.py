@@ -424,6 +424,25 @@ def _adaptation(rows: list[dict]) -> list[str]:
     return [*lines, ""]
 
 
+def _ed_load_changes(root: Path, rows: list[dict]) -> None:
+    """Count people whose total shifts, hours, nights or weekends changed."""
+    baselines = {}
+    for row in rows:
+        if row["split"] not in ("ed-balanced", "ed-exchange") or not row["witness_id"]:
+            continue
+        name = row["name"]
+        if name not in baselines:
+            case = json.loads((root / f"{name}.json").read_text())["case"]
+            baselines[name] = ed.verify(
+                dict(case, optimize=False), case["greedy"], None
+            )["loads"]
+        witness = json.loads((root / f"{row['witness_id']}.json").read_text())
+        loads = witness["report"]["loads"]
+        row["load_changes"] = sum(
+            a != b for a, b in zip(baselines[name], loads, strict=True)
+        )
+
+
 def render(root: Path, rows: list[dict]) -> str:
     """Keep limits and first-witness experiments separate. Show raw quality."""
     from report import distribution
@@ -498,7 +517,17 @@ def render(root: Path, rows: list[dict]) -> str:
         "main_improvements main_gain"
     ).split()
     if rows[0]["split"] in championship.ED_LOCKS:
-        fields.extend(["hour_range", "retained", "greedy_score", "beat_greedy_ms"])
+        _ed_load_changes(root, rows)
+        fields.extend(
+            [
+                "hour_range",
+                "load_changes",
+                "retained",
+                "greedy_score",
+                "start_score",
+                "beat_greedy_ms",
+            ]
+        )
     lines.extend(
         [
             "",
