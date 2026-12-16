@@ -202,6 +202,31 @@ static void first_solution(void) {
     loki_model_free(m);
 }
 
+static void prioritize_hints(void) {
+    _Static_assert(offsetof(loki_options, prioritize_hints) == 56, "preserve legacy padding");
+    _Static_assert(sizeof(loki_options) == 64, "options size");
+    loki_model *m = loki_model_new();
+    int32_t pair[] = {loki_new_bool(m), loki_new_bool(m)};
+    check(loki_add_exactly_one(m, pair, 2) == LOKI_OK, "one choice");
+    check(loki_add_hint(m, pair[1]) == LOKI_OK, "hint second choice");
+    loki_options opts = LOKI_OPTIONS_INIT;
+    opts.size = 56;
+    opts.prioritize_hints = -1;
+    check(loki_solve_opts(m, &opts) == LOKI_SAT && loki_value(m, pair[0]) == 1,
+          "previous options ignore trailing field");
+    opts.size = sizeof opts;
+    check(loki_solve_opts(m, &opts) == LOKI_ERR_ARGUMENT && loki_value(m, pair[0]) == 1,
+          "invalid priority leaves previous solution intact");
+    /* Priority affects order. An unchanged solver keeps its saved phases. */
+    opts.prioritize_hints = 1;
+    check(loki_solve_opts(m, &opts) == LOKI_SAT && loki_value(m, pair[0]) == 1,
+          "retry keeps saved phase");
+    check(loki_add_hint(m, pair[1]) == LOKI_OK, "refresh hint on changed model");
+    check(loki_solve_opts(m, &opts) == LOKI_SAT && loki_value(m, pair[1]) == 1,
+          "prioritize second choice");
+    loki_model_free(m);
+}
+
 static void initial_search(void) {
     _Static_assert(offsetof(loki_options, initial_search) == 48, "original options layout");
     loki_model *m = loki_model_new();
@@ -257,6 +282,7 @@ int main(void) {
     rules_and_assumptions();
     ranked_goals();
     first_solution();
+    prioritize_hints();
     initial_search();
     if (failures > 0) {
         printf("%d checks failed\n", failures);

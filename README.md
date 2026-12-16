@@ -191,6 +191,10 @@ r, err := m.MinimizeContext(ctx, loki.Goal{Lits: missed}, &loki.Options{Profile:
 // how soon a solution turned up and SolutionCount how many did.
 ```
 
+For a schedule retry, pass the old Boolean assignments to `m.AddHint` in the order you want tried. Use `opts := &loki.Options{PrioritizeHints: true}` with `m.SolveContext(ctx, opts)` or an optimization call. To require manual edits for one solve, use `m.SolveAssuming(ctx, edits, opts)`. Permanent edits belong in constraints.
+
+Priority ends at the first conflict or solution. A repeated satisfaction call on an unchanged model keeps saved values from the prior search. Enabling priority alone does not restore the original hint values. Integer hints and default ordering are unchanged when the option is off.
+
 The rest of the C API is there too: `Rule` / `BrokenRules` and `SolveAssuming` / `Failed` to find out why a model is Unsat, `AddHint` and `AddIntHint`, and `MinimizeLex` for goals in priority order.
 
 Use `m.AddMaxEquality(target, xs)`, `m.AddMinEquality(target, xs)`, or `m.AddAbsEquality(target, x)` for integer equalities. `m.AddMixedLinear([]loki.Lit{a, b}, nil, []loki.IntVar{count}, []int64{-1}, loki.Eq, 0)` sets `count` to the number of true literals in `a, b`. Nil weights and coefficients default to 1.

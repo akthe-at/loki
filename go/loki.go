@@ -485,6 +485,12 @@ type Options struct {
 	Seed          uint64        // large neighbourhood search seed (optimization only)
 	Profile       Profile       // optimization only
 	InitialSearch InitialSearch // optimization only
+
+	// PrioritizeHints tries Boolean variables in AddHint order after
+	// propagation and assumptions, until the first conflict or solution.
+	// Repeated satisfaction calls on an unchanged model keep saved phases.
+	// Suggestions are reversible. This does not prioritize AddIntHint.
+	PrioritizeHints bool
 }
 
 // run calls f with opts in C form, and stops it when ctx is done: a goroutine
@@ -507,6 +513,9 @@ func (m *Model) run(ctx context.Context, opts *Options, f func(*C.loki_options) 
 		o.seed = C.uint64_t(opts.Seed)
 		o.profile = C.int32_t(opts.Profile)
 		o.initial_search = C.int32_t(opts.InitialSearch)
+		if opts.PrioritizeHints {
+			o.prioritize_hints = 1
+		}
 	}
 	if ctx.Done() != nil {
 		stop := C.loki_stop_new()
@@ -818,8 +827,8 @@ func (m *Model) BrokenRules() ([]string, error) {
 	return names, nil
 }
 
-// AddHint suggests making l true: solves try it first, but a solution may
-// break any hint. A known good answer (last week's roster) is a cheap start.
+// AddHint suggests making l true. Set Options.PrioritizeHints to also try
+// the hinted variables first. Use a constraint or assumption for a required choice.
 func (m *Model) AddHint(l Lit) error {
 	if m.h == nil {
 		return ErrClosed

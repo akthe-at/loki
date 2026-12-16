@@ -101,6 +101,8 @@ capi_options_are_checked :: proc(t: ^testing.T) {
 		opt({max_work = -0.5}),
 		opt({max_work = math.nan_f64()}),
 		opt({max_conflicts = -1}),
+		opt({prioritize_hints = -1}),
+		opt({prioritize_hints = 2}),
 		opt({initial_search = -1}),
 		opt({initial_search = 4}),
 		opt({profile = 7}),
@@ -184,8 +186,10 @@ capi_adaptive_options :: proc(t: ^testing.T) {
 			branch.lp_branch_budget > 0 && branch.partition_budget == many.partition_budget,
 		)
 		o.initial_search = INITIAL_COEFFICIENTS
+		o.prioritize_hints = 1
 		override: loki.Search
 		testing.expect_value(t, read_options(nil, #procedure, &o, &override, 2), OK)
+		testing.expect_value(t, override.prioritize_hints, size >= 64)
 		testing.expect_value(
 			t,
 			override.initial_search,
