@@ -1,0 +1,249 @@
+"""Anytime comparison starting from the same checked ED workload optimum."""
+
+import argparse
+import json
+import subprocess
+from collections import Counter
+from contextlib import nullcontext
+from pathlib import Path
+from random import Random
+from time import perf_counter as now
+
+import ed
+import runner
+import trades
+import workload
+from checks import require
+from workload_bench import construct, lock
+
+SOLVERS = ("loki", "matched", "native")
+DIRECT = tuple(f"{arm}-direct" for arm in SOLVERS)
+ARMS = ("neutral", "three", "four", "bundle", "random", *SOLVERS)
+
+
+def step(
+    s: workload.Schedule,
+    arm: str,
+    rng: Random,
+    root: Path,
+    size: int,
+    count: int,
+    ms: int,
+    worker: subprocess.Popen | None,
+) -> tuple:
+    """Return proposed changes plus local solve status and possible gain."""
+    if arm == "neutral":
+        old = s.roster.copy()
+        s.flexible(1, neutral=True)
+        return [(i, p) for i, p in enumerate(s.roster) if p != old[i]], "pass", None
+    if arm in ("three", "four"):
+        jobs = rng.sample(range(len(s.roster)), 45)
+        return trades.cycles(s, jobs, 3 if arm == "three" else 4), "pass", None
+    team, released = trades.select(s, rng, size, count, targeted=arm != "random")
+    if arm == "bundle":
+        return trades.bundle(s, *team[:2]), "pass", None
+    return trades.repair(
+        s, team, released, "loki" if arm == "random" else arm, root, ms, worker
+    )
+
+
+def whole(case: dict, start: list, bands: list, root: Path, end: float) -> tuple:
+    """Run the original locked model with generic priority-direct LNS."""
+    name = "whole-full-ordinary"
+    ed.write(root, name, dict(case, greedy=start), "ed-points")
+    pairs = json.loads((root / f"{name}.json").read_text())["assignments"]
+    lock(root / f"{name}.opb", case, pairs, bands)
+    # Leave time for process startup, OPB parsing, export and integration.
+    ms = int((end - now()) * 1000) - 350
+    if ms <= 0:
+        return [], "unknown", 0, None
+    job = {
+        "name": name,
+        "id": "whole",
+        "arm": "loki",
+        "strategy": "priority-direct",
+        "split": "ed-balanced",
+        "mode": "hints",
+        "cap_ms": ms,
+        "seed": 1,
+        "profile": "default",
+        "config": "portfolio",
+        "group": "",
+        "trace": False,
+        "work_limit": 0,
+    }
+    runner.run(root, job, len(pairs))
+    stats, _, bits, cost, bound = runner.decode((root / "whole.txt").read_text())
+    if bits is None:
+        require(stats["status"] == "unknown", "lost full start")
+        return [], "unknown", 0, None
+    chosen = [pairs[x - 1] for x in bits]
+    require(len(chosen) == len(start) == len(dict(chosen)), "whole coverage")
+    points = workload.measure(case, start, bands)["points"]
+    return (
+        [(i, p) for i, p in chosen if start[i] != p],
+        stats["status"],
+        -cost - points,
+        -bound - points,
+    )
+
+
+def trial(
+    case: dict,
+    start: list,
+    bands: list,
+    setup: float,
+    arm: str,
+    args: argparse.Namespace,
+) -> list:
+    """Charge selection, indexing, model builds, solves and integration."""
+    begin = now()
+    if arm == "whole":
+        changes, status, gain, ub = whole(
+            case, start, bands, args.root, begin + args.seconds - setup
+        )
+        return [
+            {
+                "t": now() - begin + setup,
+                "status": status,
+                "gain": gain,
+                "ub": ub,
+                "changes": changes,
+            }
+        ]
+    s = workload.Schedule(case, start, bands)
+    rng = Random(1)  # noqa: S311 - repeatable sampling
+    events = []
+    end = begin + args.seconds - setup
+    use_batch = args.batch and (arm.startswith("loki") or arm == "random")
+    with (
+        trades.batch(args.root, args.ms, direct=arm.endswith("-direct"))
+        if use_batch
+        else nullcontext() as worker
+    ):
+        while now() < end:
+            changes, status, ub = step(
+                s, arm, rng, args.root, args.size, args.count, args.ms, worker
+            )
+            if arm == "neutral":
+                gain = sum(s.points[i][p] - s.points[i][start[i]] for i, p in changes)
+                start = s.roster.copy()
+            else:
+                gain = sum(
+                    s.points[i][p] - s.points[i][s.roster[i]] for i, p in changes
+                )
+                if gain > 0:
+                    for i, p in changes:
+                        s.move(i, p)
+            events.append(
+                {
+                    "t": now() - begin + setup,
+                    "status": status,
+                    "gain": gain,
+                    "ub": ub,
+                    "changes": changes,
+                }
+            )
+    return events
+
+
+def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> dict:
+    """Independently replay even rejected and late proposals before crediting gains."""
+    bands = workload.targets(case)
+    score = workload.measure(case, start, bands)
+    require(score["penalty"] == 0, "unproven fairness")
+    points = score["points"]
+    roster = start.copy()
+    stats = Counter()
+    previous = 0.0
+    for e in events:
+        require(previous <= e["t"] and previous <= seconds, "invalid event clock")
+        previous = e["t"]
+        if e["status"] == "optimal":
+            require(e["gain"] == e["ub"], "invalid local optimum")
+        if e["status"] == "feasible":
+            require(e["gain"] <= e["ub"], "invalid local bound")
+        changed = e["changes"]
+        proposal = roster.copy()
+        for i, p in changed:
+            proposal[i] = p
+        if changed:
+            check = workload.measure(case, proposal, bands)
+            require(
+                check["penalty"] == 0 and check["points"] == points + e["gain"], "drift"
+            )
+        else:
+            require(e["gain"] == 0, "phantom gain")
+        if e["t"] > seconds:
+            continue
+        stats[e["status"]] += 1
+        if e["gain"] > 0 or arm == "neutral":
+            roster = proposal
+            points += e["gain"]
+        if e["gain"] > 0:
+            stats["wins"] += 1
+            stats["multi"] += len(changed) > 2
+    return {
+        "final": points,
+        "stats": dict(stats),
+        "overrun": max(0, events[-1]["t"] - seconds) if events else 0,
+    }
+
+
+def run(args: argparse.Namespace) -> None:
+    """Rotate serial order and charge the same measured construction to every arm."""
+    from ortools.sat.python import cp_model  # noqa: F401 - warm all arms before timing
+
+    args.root.mkdir(parents=True)
+    for index, seed in enumerate(args.seeds):
+        begin = now()
+        case = ed.generate(seed)
+        stages = construct(case, "fair", begin)
+        start = stages[-1]["roster"]
+        bands = workload.targets(case)
+        score = workload.measure(case, start, bands)
+        setup = now() - begin
+        require(
+            score["penalty"] == 0 and setup < args.seconds,
+            "start must be fair and within deadline",
+        )
+        data = {
+            "seed": seed,
+            "start": score["points"],
+            "setup": setup,
+            "seconds": args.seconds,
+            "size": args.size,
+            "count": args.count,
+            "ms": args.ms,
+            "batch": args.batch,
+        }
+        (args.root / f"{seed}.json").write_text(json.dumps(dict(data, stages=stages)))
+        offset = index % len(args.arms)
+        for arm in args.arms[offset:] + args.arms[:offset]:
+            events = trial(case, start, bands, setup, arm, args)
+            (args.root / f"{seed}-{arm}.json").write_text(json.dumps(events))
+            result = verify(case, start, arm, events, args.seconds)
+            row = dict(data, arm=arm, **result)
+            with (args.root / "results.jsonl").open("a") as out:
+                print(json.dumps(row), file=out)
+            print(seed, arm, score["points"], result, flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("seeds", type=int, nargs="+")
+    parser.add_argument(
+        "--arms", choices=ARMS + DIRECT + ("whole",), nargs="+", default=list(ARMS)
+    )
+    parser.add_argument("--seconds", type=float, default=6)
+    parser.add_argument("--size", type=int, default=4)
+    parser.add_argument("--count", type=int, default=8)
+    parser.add_argument("--ms", type=int, default=12)
+    parser.add_argument("--batch", action="store_true")
+    args = parser.parse_args()
+    if len(set(args.seeds)) != len(args.seeds) or len(set(args.arms)) != len(args.arms):
+        parser.error("duplicate arm or seed")
+    if not 2 <= args.size <= 70 or not 1 <= args.count <= 40 or args.ms < 1:
+        parser.error("use 2-70 physicians, 1-40 shifts and a positive search cap")
+    run(args)

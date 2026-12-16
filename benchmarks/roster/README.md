@@ -33,6 +33,30 @@ Warm runs suggest the first 24 weeks of a greedy roster and number those choices
 - `champ-ed-compare` gives Loki and matched and native CP-SAT the same ordinary-order preference model and hints for ten seconds. A separate direct comparison disables presolve and LP.
 - `champ-ed-holdout` uses seeds 8101–8103, one second for hours and equal Loki work for preferences. These seeds are now regression fixtures.
 
+### Workload and repair benchmarks
+
+The fair start minimizes squared deviations outside individual target ranges for hours, shifts, nights and weekends. Targets account for leave and eligible shift lengths. Zero cost proves optimal fairness. Otherwise the preference model limits each deviation to its achieved value and reports fairness as unproved.
+
+The repair benchmark starts from a checked zero-cost roster. Each targeted repair reopens up to eight shifts each for four physicians and fixes the rest. The six-second deadline includes roster construction. Replay checks proposed changes against the original roster rules. An optimal repair proves only that the selected jobs cannot do better with the other assignments fixed.
+
+Keep generated results in `build/` and local notes in `bench/`. Build the adapter with `scripts/roster-bench.sh tiny` before running these commands.
+
+```sh
+py=$(uv run --no-project -p 3.13 --with ortools==9.15.6755 python -c 'import sys; print(sys.executable)')
+"$py" benchmarks/roster/workload_bench.py build/workload 9301 --modes fair
+"$py" benchmarks/roster/workload_report.py build/workload > build/workload.csv
+"$py" benchmarks/roster/trade_bench.py build/repairs 9301 --batch --arms whole loki matched native
+"$py" benchmarks/roster/trade_report.py build/repairs > build/repairs.csv
+```
+
+### Preference exchanges
+
+`champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.
+
+`champ-ed-exchange-standard` compares the exchanged starts with standard Loki priority and matched and native CP-SAT. Both suites compute suggestions offline. Compare `start_score` against `greedy_score` for construction gains and against the returned score for subsequent search gains. Solver times exclude constructing the suggestions.
+
+`champ-ed-balanced` repeats the direct comparison on seeds 9301–9303 with exchanges restricted to shifts of equal duration, overnight status and weekend status. This preserves each physician’s original hours, nights, weekends and weekly counts in the suggestions. Subsequent optimization can change those totals within the original limits. In the exchange and balanced reports, `load_changes` counts physicians whose returned total shifts, hours, nights or weekends differ from the greedy roster.
+
 ## What runs
 
 - Tiny enumerates five two-person cases, tests seven corruptions and an alternate optimum, then checks both adapters. Full cover requires A on day and B on night. Losing B makes full cover impossible and leaves one slot achievable with vacancies.

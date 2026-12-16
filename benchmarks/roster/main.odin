@@ -62,12 +62,36 @@ read_groups :: proc(path: string, n: int) -> [dynamic][]loki.Var {
 
 // Private line protocol for runner.py. Keep I/O out of the search callback.
 main :: proc() {
+	if os.args[5] == "batch" {
+		// The caller replaces the OPB and hints between requests. Only the
+		// process is reused. Every request creates a fresh model and search.
+		for {
+			buf: [4]byte
+			for offset := 0; offset < len(buf); {
+				count, err := os.read(os.stdin, buf[offset:])
+				if count == 0 {
+					assert(offset == 0)
+					return
+				}
+				assert(err == nil)
+				offset += count
+			}
+			n := int(buf[0]) | int(buf[1]) << 8 | int(buf[2]) << 16 | int(buf[3]) << 24
+			assert(n > 0)
+			run_trial(n)
+			free_all(context.temp_allocator)
+		}
+	}
+	n, parsed := strconv.parse_int(os.args[5])
+	assert(parsed && n > 0)
+	run_trial(n)
+}
+
+run_trial :: proc(n: int) {
 	limit, ok := strconv.parse_int(os.args[2])
 	assert(ok && limit > 0)
 	seed, valid := strconv.parse_int(os.args[3])
 	assert(valid)
-	n, parsed := strconv.parse_int(os.args[5])
-	assert(parsed && n > 0)
 	r := Recorder {
 		first = os.args[4] == "first",
 	}

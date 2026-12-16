@@ -197,6 +197,95 @@ class EmergencyTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 championship.verify_lock(root, split="ed")
 
+    def test_exchange(self) -> None:
+        """Only suggestions may differ across the three starts."""
+        self.assertTrue(set(ed.EXCHANGE).isdisjoint(ed.SEEDS + ed.HOLDOUT))
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            jobs = championship.plan(root, "champ-ed-exchange")
+            self.assertEqual(len(jobs), 36)
+            for seed in ed.EXCHANGE:
+                names = [
+                    f"ed-points-{seed}-{mode}-ordinary"
+                    for mode in ("prefix", "full", "exchange")
+                ]
+                for ext in ("opb", "json"):
+                    self.assertEqual(
+                        len({(root / f"{n}.{ext}").read_bytes() for n in names}), 1
+                    )
+                prefix, full, improved = [
+                    list(map(int, (root / f"{n}.hints").read_text().split()))
+                    for n in names
+                ]
+                data = json.loads((root / f"{names[0]}.json").read_text())
+                case = data["case"]
+                self.assertEqual(prefix, full[: ed.PREFIX])
+                self.assertEqual(
+                    [data["assignments"][x - 1][1] for x in full], case["greedy"]
+                )
+                self.assertEqual(len(improved), len(case["slots"]))
+                stats = {"status": "unknown"}
+                ed.validate(data, stats, None, None, None, hints=improved)
+                self.assertGreater(stats["start_score"], stats["greedy_score"] * 1.2)
+                actual = [data["assignments"][x - 1][1] for x in improved]
+                for i in range(0, len(full), ed.WEEK_SLOTS):
+                    week = slice(i, i + ed.WEEK_SLOTS)
+                    self.assertCountEqual(actual[week], case["greedy"][week])
+                with self.assertRaisesRegex(ValueError, "contradicts bound"):
+                    ed.validate(
+                        data,
+                        stats,
+                        None,
+                        None,
+                        stats["start_score"] - 1,
+                        hints=improved,
+                    )
+                improved[1] = improved[0]
+                with self.assertRaisesRegex(ValueError, "duplicate shift"):
+                    ed.validate(data, stats, None, None, None, hints=improved)
+
+    def test_balanced_starts(self) -> None:
+        """Keep each physician's weekly counts, hours, weekends and nights."""
+        self.assertTrue(
+            set(ed.BALANCED).isdisjoint(ed.SEEDS + ed.HOLDOUT + ed.EXCHANGE)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            jobs = championship.plan(root, "champ-ed-balanced")
+            self.assertEqual(len(jobs), 12)
+            for name in ed.population("ed-balanced"):
+                data = json.loads((root / f"{name}.json").read_text())
+                case = dict(data["case"], optimize=False)
+                ids = map(int, (root / f"{name}.hints").read_text().split())
+                roster = [data["assignments"][x - 1][1] for x in ids]
+                before = ed.verify(case, case["greedy"], None)
+                after = ed.verify(case, roster, None)
+                self.assertEqual(after["loads"], before["loads"])
+                self.assertGreater(after["points"], before["points"] * 1.2)
+                for i in range(0, len(roster), ed.WEEK_SLOTS):
+                    week = slice(i, i + ed.WEEK_SLOTS)
+                    self.assertCountEqual(roster[week], case["greedy"][week])
+
+    def test_exchange_rest(self) -> None:
+        """A swap must respect assignments on both sides of a week boundary."""
+        case = {
+            "sites": [["a"], ["a"]],
+            "slots": [[156, 162, "a"], [168, 174, "a"], [184, 190, "a"]],
+            "preferred": [["a", 0], ["a", 2]],
+            "away": [[], []],
+            "weekly": 1,
+            "capacity": 2,
+            "nights": 0,
+            "weekend": 1,
+            "hours": [6, 12],
+            "greedy": [0, 1, 0],
+            "rest": 12,
+        }
+        self.assertEqual(ed.exchange(case), [0, 1, 0])
+        case["rest"] = 6
+        self.assertEqual(ed.exchange(case), [0, 0, 1])
+        self.assertEqual(case["greedy"], [0, 1, 0])
+
     def test_priority_inputs(self) -> None:
         """Compare every sparse row and cost after undoing the ID permutation."""
         self.assertTrue(set(ed.SEEDS).isdisjoint(ed.HOLDOUT))
