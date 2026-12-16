@@ -118,23 +118,25 @@ Stop :: struct {
 // older caller's smaller struct from its own and treat the missing fields as
 // zero. Every other zero field means no limit, seed 0 or the default profile.
 Options :: struct {
-	size:           i32, // size_of(Options) as the caller knows it
-	profile:        i32, // optimization only
-	time_limit:     f64, // seconds for the whole call; 0 for none
-	max_work:       f64, // deterministic seconds (see loki.deterministic_time); 0 for none
-	max_conflicts:  i64, // for the whole call; 0 for none
-	seed:           u64, // for LNS's random choices (optimization only)
-	stop:           ^Stop, // nil for none
-	initial_search: i32, // only present after the original 48-byte layout
+	size:             i32, // size_of(Options) as the caller knows it
+	profile:          i32, // optimization only
+	time_limit:       f64, // seconds for the whole call; 0 for none
+	max_work:         f64, // deterministic seconds (see loki.deterministic_time); 0 for none
+	max_conflicts:    i64, // for the whole call; 0 for none
+	seed:             u64, // for LNS's random choices (optimization only)
+	stop:             ^Stop, // nil for none
+	initial_search:   i32, // only present after the original 48-byte layout
+	prioritize_hints: i64, // skip the previous layout’s tail padding
 }
-#assert(size_of(Options) == 56)
+#assert(size_of(Options) == 64)
+#assert(offset_of(Options, prioritize_hints) == 56)
 #assert(offset_of(Options, initial_search) == 48)
 #assert(offset_of(Options, time_limit) == 8)
 #assert(offset_of(Options, stop) == 40)
 
 // OPTIONS_SIZES are the sizes loki_options has had; read_options takes any.
 @(private)
-OPTIONS_SIZES :: [?]i32{48, 56}
+OPTIONS_SIZES :: [?]i32{48, 56, 64}
 
 // Search_Stats mirrors loki_search_stats in loki.h.
 Search_Stats :: struct {
@@ -617,6 +619,12 @@ read_options :: proc(
 		}
 	}
 
+	if opts.size >= 64 {
+		if opts.prioritize_hints != 0 && opts.prioritize_hints != 1 {
+			return fail(h, ERR_ARGUMENT, caller, "prioritize_hints must be 0 or 1")
+		}
+		search.prioritize_hints = opts.prioritize_hints == 1
+	}
 	search.time_limit = time.Duration(opts.time_limit * f64(time.Second))
 	search.max_deterministic_time = opts.max_work
 	search.max_conflicts = int(opts.max_conflicts)

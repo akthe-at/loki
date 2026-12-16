@@ -238,6 +238,10 @@ typedef struct loki_options {
   uint64_t seed;         /* large neighbourhood search seed (optimization) */
   loki_stop *stop;       /* NULL for none */
   int32_t initial_search; /* LOKI_INITIAL_* (optimization) */
+  /* Use an aligned field beyond the 56-byte layout, including its padding.
+   * 1 tries hinted Booleans in caller order after assumptions and propagation
+   * until the first conflict or solution. 0 keeps ordinary ordering. */
+  int64_t prioritize_hints;
 } loki_options;
 
 #define LOKI_OPTIONS_INIT {.size = (int32_t)sizeof(loki_options)}
@@ -248,7 +252,7 @@ int32_t loki_solve(loki_model *m);
 
 /* loki_solve within the limits of opts (NULL for none): a limit or a stop
  * ends it with LOKI_UNKNOWN. Optimization settings have no effect. Errors:
- * LOKI_ERR_NULL, LOKI_ERR_ARGUMENT (an unknown size, profile or initial_search, a negative
+ * LOKI_ERR_NULL, LOKI_ERR_ARGUMENT (an unknown size, profile, initial_search or prioritize_hints, a negative
  * limit, a time_limit or max_work that is NaN or 1e9 or more; nothing
  * changes). */
 int32_t loki_solve_opts(loki_model *m, const loki_options *opts);

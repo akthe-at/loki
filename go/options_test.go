@@ -317,3 +317,49 @@ func TestStatsLifetime(t *testing.T) {
 		t.Fatalf("after Close: %v", err)
 	}
 }
+
+func TestPrioritizeHintsRetry(t *testing.T) {
+	ctx := context.Background()
+	for _, enabled := range []bool{false, true} {
+		m := NewModel()
+		defer m.Close()
+		// Two shifts with a previous assignment for each. A manual edit
+		// overrides the first hint and leaves the second shift free.
+		a, b := must(m.NewBool()), must(m.NewBool())
+		c, d := must(m.NewBool()), must(m.NewBool())
+		noErr(t, m.AddExactlyOne([]Lit{a, b}))
+		noErr(t, m.AddExactlyOne([]Lit{c, d}))
+		noErr(t, m.AddHint(b))
+		noErr(t, m.AddHint(d))
+		opts := &Options{PrioritizeHints: enabled}
+		if must(m.SolveAssuming(ctx, []Lit{a}, opts)) != Sat ||
+			!must(m.Value(a)) || must(m.Value(b)) || must(m.Value(d)) != enabled {
+			t.Fatalf("unexpected assignment with PrioritizeHints=%t", enabled)
+		}
+		if must(m.SolveAssuming(ctx, []Lit{b, c}, opts)) != Sat ||
+			!must(m.Value(b)) || !must(m.Value(c)) {
+			t.Fatal("retry failed to release the previous edit or override the hint")
+		}
+	}
+}
+
+func TestPrioritizeHintsOptimization(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		m := NewModel()
+		defer m.Close()
+		a, b := must(m.NewBool()), must(m.NewBool())
+		noErr(t, m.AddExactlyOne([]Lit{a, b}))
+		noErr(t, m.AddHint(b))
+		// The previous choice is feasible but loses to the new preference.
+		g := Goal{Lits: []Lit{a}, Weights: []int64{7}}
+		r := must(m.MaximizeContext(context.Background(), g, &Options{PrioritizeHints: enabled}))
+		stats := must(m.SearchStats())
+		want := int64(7)
+		if enabled {
+			want = 0
+		}
+		if r != Sat || stats.FirstObjective != want || !must(m.Optimal()) || must(m.ObjectiveValue()) != 7 {
+			t.Fatalf("PrioritizeHints=%t: unexpected result %v, stats %+v", enabled, r, stats)
+		}
+	}
+}
