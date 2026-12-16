@@ -38,10 +38,10 @@ def expression(terms: opb.Expression) -> cp_model.LinearExpr | int:
     )
 
 
-if options[:1] == ["native-direct"]:
+if options[:1] in (["native-direct"], ["matched-direct"]):
     solver.parameters.cp_model_presolve = False
     solver.parameters.linearization_level = 0
-    options[0] = "native"
+    options[0] = options[0].removesuffix("-direct")
 native = options[:1] == ["native"]
 for terms, rhs in rows:
     if native and rhs == -1 and all(w == -1 and not neg for w, _, neg in terms):
