@@ -1,4 +1,9 @@
 bench/
+# Keep benchmark outputs and experiment notes local.
+/benchmarks/**/*.csv
+/benchmarks/roster/*.md
+!/benchmarks/roster/README.md
+!/benchmarks/roster/coverage.md
 /loki
 *.exe
 *.pdb
