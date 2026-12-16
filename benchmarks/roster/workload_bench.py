@@ -73,6 +73,37 @@ def construct(case: dict, mode: str, begin: float) -> list:
     return stages
 
 
+def achieved(case: dict, stages: list, bands: list) -> list:
+    """Derive per-physician limits from the independently checked phase boundary."""
+    roster = next(s["roster"] for s in stages if s["stage"] == "fair")
+    report = ed.verify(dict(case, optimize=False), roster, None)
+    loads = [[load[k] for k in workload.DIMENSIONS] for load in report["loads"]]
+    return workload.envelope(loads, bands)
+
+
+def check_witness(
+    case: dict,
+    assignments: list,
+    bits: list,
+    cost: int,
+    bands: list,
+    allowed: list | None,
+) -> dict:
+    """Check the schedule and individual deviations independently of OPB."""
+    roster = [None] * len(case["slots"])
+    for x in bits:
+        i, p = assignments[x - 1]
+        require(roster[i] is None, "multiple physicians for a shift")
+        roster[i] = p
+    score = workload.measure(case, roster, bands)
+    require(score["points"] == -cost, "preference mismatch")
+    if allowed is not None:
+        require(
+            workload.measure(case, roster, allowed)["penalty"] == 0, "fairness lost"
+        )
+    return score
+
+
 def trial(root: Path, seed: int, mode: str, arms: list, cap: int) -> None:
     """Run one paired block and check all starts and solver witnesses."""
     name = f"{seed}-{mode}-full-ordinary"
@@ -85,10 +116,9 @@ def trial(root: Path, seed: int, mode: str, arms: list, cap: int) -> None:
     path = root / f"{name}.opb"
     ed.write(root, name, dict(case, greedy=start), "ed-points")
     assignments = json.loads((root / f"{name}.json").read_text())["assignments"]
-    if mode in ("fair", "repair"):
-        report = ed.verify(dict(case, optimize=False), stages[2]["roster"], None)
-        loads = [[load[k] for k in workload.DIMENSIONS] for load in report["loads"]]
-        lock(path, case, assignments, workload.envelope(loads, bands))
+    allowed = achieved(case, stages, bands) if mode in ("fair", "repair") else None
+    if allowed is not None:
+        lock(path, case, assignments, allowed)
     setup = 1000 * (perf_counter() - begin)
     for stage in stages:
         stage.update(workload.measure(case, stage["roster"], bands))
@@ -99,6 +129,7 @@ def trial(root: Path, seed: int, mode: str, arms: list, cap: int) -> None:
         list(map(int, (root / f"{name}.hints").read_text().split())),
         -base["points"],
     )
+    model_hash = digest(path)
     for arm in arms:
         job = {
             "id": f"{seed}-{mode}-{arm}",
@@ -125,24 +156,14 @@ def trial(root: Path, seed: int, mode: str, arms: list, cap: int) -> None:
         final = None
         if bits is not None:
             opb.verify(problem, bits, cost)
-            roster = [None] * len(start)
-            for x in bits:
-                i, p = assignments[x - 1]
-                roster[i] = p
-            final = workload.measure(case, roster, bands)
-            require(final["points"] == -cost, "preference mismatch")
-            require(
-                mode not in ("fair", "repair")
-                or final["penalty"] <= stages[2]["penalty"],
-                "fairness lost",
-            )
+            final = check_witness(case, assignments, bits, cost, bands, allowed)
             require(-bound >= max(-cost, base["points"]), "invalid bound")
         row = dict(
             seed=seed,
             mode=mode,
             arm=arm,
             cap=cap,
-            sha256=digest(path),
+            sha256=model_hash,
             start=base,
             final=final,
             setup_ms=setup,

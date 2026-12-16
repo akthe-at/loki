@@ -9,10 +9,20 @@ import ed
 import opb
 import workload
 import workload_bench
+import workload_report
 
 
 class WorkloadTest(unittest.TestCase):
     """Check the model against the independent interval checker."""
+
+    def test_bound(self) -> None:
+        """Each preferred match needs both demand and available shift capacity."""
+        case = {
+            "slots": [[7, 16, "A"], [9, 18, "B"], [9, 18, "B"]],
+            "preferred": [["B", 1], ["C", 0]],
+        }
+        self.assertEqual(workload_report.ceiling(case, [1, 2]), 5)
+        self.assertEqual(workload_report.ceiling(case, [2, 1]), 8)
 
     def test_targets(self) -> None:
         """Handle exclusive sites, missing weekends and consecutive days off."""
@@ -76,6 +86,18 @@ class WorkloadTest(unittest.TestCase):
             path.write_text(f"* #variable= {len(index)} #constraint= 0\nmin: -1 x1 ;\n")
             workload_bench.lock(path, case, list(index), bands)
             problem = opb.read(path)
+            allowed = workload_bench.achieved(case, stages, bands)
+            self.assertEqual(allowed, bands)
+            assignments = list(index)
+            with self.assertRaisesRegex(ValueError, "fairness lost"):
+                workload_bench.check_witness(
+                    case,
+                    assignments,
+                    [index[i, p] for i, p in enumerate(case["greedy"])],
+                    -scores[0]["points"],
+                    bands,
+                    allowed,
+                )
             for stage in stages[2:]:
                 bits = [index[i, p] for i, p in enumerate(stage["roster"])]
                 opb.verify(problem, bits, -int(1 in bits))
