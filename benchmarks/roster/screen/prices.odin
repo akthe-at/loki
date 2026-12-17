@@ -1,0 +1,189 @@
+// Private ED benchmark helper. A release has at most 32 shifts and 4 doctors.
+// Each column moves one shift from its incumbent to an alternative. Keeping
+// every shift is feasible, so all rows A*x <= b start with nonnegative slack.
+package screen
+
+import "base:runtime"
+import "core:math"
+
+Job :: struct {
+	start, end, owner: i32,
+	load:              [4]i32,
+	points:            [4]i32, // -1 excludes unavailable or fixed-conflicting work
+	week_slack:        [4]i32,
+}
+
+Transfer :: struct {
+	job, from, to, gain: int,
+}
+
+#assert(size_of(Job) == 15 * size_of(i32))
+
+MAX_ROWS :: 128
+MAX_MOVES :: 96
+Row :: struct {
+	a: [MAX_MOVES]int,
+	b: int,
+}
+Problem :: struct {
+	rows:  [MAX_ROWS]Row,
+	moves: [MAX_MOVES]Transfer,
+	m, n:  int,
+}
+
+// Dropping a redundant row or running out of space only relaxes the bound.
+add :: proc(p: ^Problem, row: Row) {
+	if p.m == MAX_ROWS {return}
+	assert(row.b >= 0)
+	possible := 0
+	for k in 0 ..< p.n {possible += max(row.a[k], 0)}
+	if possible > row.b {
+		p.rows[p.m] = row
+		p.m += 1
+	}
+}
+
+change :: proc(move: Transfer, doctor: int) -> int {
+	return int(move.to == doctor) - int(move.from == doctor)
+}
+
+calendar :: proc(p: ^Problem, jobs: []Job, doctor, rest: int) {
+	for &j, i in jobs {
+		week := j.start / 168
+		if i == 0 || jobs[i - 1].start / 168 != week {
+			row := Row {
+				b = int(j.week_slack[doctor]),
+			}
+			for move, k in p.moves[:p.n] {
+				if jobs[move.job].start / 168 == week {
+					row.a[k] = change(move, doctor)
+				}
+			}
+			add(p, row)
+		}
+		if j.points[doctor] < 0 {continue}
+		for h in i + 1 ..< len(jobs) {
+			if int(jobs[h].start) >= int(j.end) + rest {break}
+			if jobs[h].points[doctor] < 0 {continue}
+			// At most one end of a conflicting pair can belong to this doctor.
+			row := Row {
+				b = 1 - int(j.owner == i32(doctor)) - int(jobs[h].owner == i32(doctor)),
+			}
+			for move, k in p.moves[:p.n] {
+				if move.job == i || move.job == h {row.a[k] = change(move, doctor)}
+			}
+			add(p, row)
+		}
+	}
+}
+
+// A bounded number of dictionary pivots suggests nonnegative row prices.
+// The dictionary holds the gain row and m basic variables as functions
+// of n nonbasic variables. A slack's negative reduced cost is its price.
+// No floating-point value or termination status can authorize a skip.
+prices :: proc(p: ^Problem) -> (y: [MAX_ROWS]int) {
+	d: [MAX_ROWS + 1][MAX_MOVES + 1]f64
+	basic: [MAX_ROWS]int
+	free: [MAX_MOVES]int
+	for move, k in p.moves[:p.n] {
+		free[k] = k
+		d[p.m][k] = -f64(move.gain)
+	}
+	for &row, i in p.rows[:p.m] {
+		basic[i] = p.n + i
+		for a, k in row.a[:p.n] {d[i][k] = f64(a)}
+		d[i][p.n] = f64(row.b)
+	}
+	for step in 0 ..< 100 {
+		col := -1
+		best := -1e-8
+		for cost, k in d[p.m][:p.n] {
+			if cost < best {best, col = cost, k}
+		}
+		if col < 0 {break}
+		r := -1
+		ratio := f64(1e30)
+		for i in 0 ..< p.m {
+			if d[i][col] <= 1e-8 {continue}
+			t := d[i][p.n] / d[i][col]
+			if t < ratio {ratio, r = t, i}
+		}
+		if r < 0 {break}
+		free[col], basic[r] = basic[r], free[col]
+		scale := 1 / d[r][col]
+		d[r][col] = 1
+		for &v in d[r][:p.n + 1] {v *= scale}
+		for i in 0 ..= p.m {
+			if i == r || d[i][col] == 0 {continue}
+			a := d[i][col]
+			d[i][col] = 0
+			for k in 0 ..= p.n {d[i][k] -= a * d[r][k]}
+		}
+	}
+	for id, k in free[:p.n] {
+		v := d[p.m][k]
+		if id >= p.n && v > 0 && v < 1e4 {
+			y[id - p.n] = int(math.round(v * SCALE))
+		}
+	}
+	return
+}
+
+SCALE :: 65536
+
+// For any y >= 0, SCALE * gain <= b'y + (SCALE*g - A'y)'x.
+// At most one transfer per shift is chosen. Maximize the residual separately
+// for each shift, including staying put. With i32 inputs and capped prices,
+// even 128 rows times 97 terms times 2^32 times 10^4 * SCALE fits i128.
+certify :: proc(p: ^Problem, y: [MAX_ROWS]int) -> int {
+	residual: [MAX_MOVES]i128
+	for move, k in p.moves[:p.n] {residual[k] = i128(move.gain) * SCALE}
+	total: i128
+	for &row, i in p.rows[:p.m] {
+		if y[i] == 0 {continue}
+		total += i128(y[i]) * i128(row.b)
+		for a, k in row.a[:p.n] {residual[k] -= i128(y[i]) * i128(a)}
+	}
+	best: [32]i128
+	for move, k in p.moves[:p.n] {
+		best[move.job] = max(best[move.job], residual[k])
+	}
+	for v in best {total += v}
+	// ED scores are 0..3 per job, so the independent trivial cap also fits i32.
+	return int(min(total / SCALE, 3 * 32))
+}
+
+@(export)
+ed_bound :: proc "c" (data: [^]Job, n, size: i32, slack: [^][4][2]i32, rest: i32) -> i32 {
+	context = runtime.default_context()
+	assert(0 <= n && n <= 32 && 2 <= size && size <= 4)
+	jobs := data[:n]
+	p: Problem
+	for &j, i in jobs {
+		row := Row {
+			b = 1,
+		}
+		for score, q in j.points[:size] {
+			assert(-1 <= score && score <= 3)
+			if score < 0 || q == int(j.owner) {continue}
+			row.a[p.n] = 1
+			p.moves[p.n] = {i, int(j.owner), q, int(score) - int(j.points[j.owner])}
+			p.n += 1
+		}
+		add(&p, row)
+	}
+	for q in 0 ..< int(size) {
+		for band, dim in slack[q] {
+			lower, upper: Row
+			lower.b, upper.b = int(band[0]), int(band[1])
+			for move, k in p.moves[:p.n] {
+				delta := change(move, q) * int(jobs[move.job].load[dim])
+				lower.a[k], upper.a[k] = -delta, delta
+			}
+			add(&p, lower)
+			add(&p, upper)
+		}
+		if rest >= 0 {calendar(&p, jobs, q, int(rest))}
+	}
+	return i32(certify(&p, prices(&p)))
+}

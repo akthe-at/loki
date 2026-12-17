@@ -127,3 +127,89 @@ class TradeTest(unittest.TestCase):
         event = {"t": 7, "status": "pass", "gain": 0, "changes": [(0, 999)]}
         with self.assertRaisesRegex(ValueError, "invalid physician"):
             verify(case, start, "neutral", [event], 6)
+
+    def test_skip(self) -> None:
+        """Only a zero certificate bypasses model construction on every backend."""
+        from random import Random
+        from unittest.mock import patch
+
+        from trade_bench import SCREENED, check_bounds, step
+
+        s = workload.Schedule(
+            tiny(), list(range(4)), [[(9, 9), (1, 1), (0, 0), (0, 0)]] * 4
+        )
+        rng = Random(1)  # noqa: S311 - fixed selection
+        for arm in SCREENED:
+            with (
+                patch("trades.select", return_value=([0, 1], {1})),
+                patch("screening.priced", return_value=0) as bound,
+                patch("trades.repair", return_value=([], "unknown", None)) as solve,
+            ):
+                event = {}
+                args = (s, arm, rng, Path(), 2, 1, 12, None, event)
+                self.assertEqual(step(*args), ([], "screened", 0))
+                solve.assert_not_called()
+                event.update(status="screened", gain=0, ub=0, changes=[])
+                check_bounds(arm, event)
+                with self.assertRaisesRegex(ValueError, "unsafe skip"):
+                    check_bounds(arm, dict(event, screen_ub=1))
+                bound.return_value = 1
+                self.assertEqual(step(*args), ([], "unknown", None))
+                solve.assert_called_once_with(
+                    s, [0, 1], {1}, arm.split("-", 1)[0], Path(), 12, None
+                )
+
+    def test_cached_ranking(self) -> None:
+        """Release membership and the random stream survive ownership changes."""
+        from random import Random
+
+        case = ed.generate(9301)
+        s = workload.Schedule(case, case["greedy"], workload.targets(case))
+        scores = trades.available_points(s)
+        for i, row in enumerate(scores):
+            self.assertEqual(
+                {p for p, value in enumerate(row) if value >= 0}, s.eligible[i]
+            )
+        baseline = Random(1)  # noqa: S311 - deterministic reference
+        ranked = Random(1)  # noqa: S311 - identical stream
+        changed = ed.exchange(case)
+        self.assertNotEqual(changed, s.roster)
+        for roster in (case["greedy"], changed):
+            for i, p in enumerate(roster):
+                if p != s.roster[i]:
+                    s.move(i, p)
+            for count in range(1, 9):
+                for _ in range(12):
+                    self.assertEqual(
+                        trades.select(s, baseline, 4, count, targeted=True),
+                        trades.select(
+                            s, ranked, 4, count, targeted=True, scores=scores
+                        ),
+                    )
+                self.assertEqual(baseline.getstate(), ranked.getstate())
+
+    def test_partial_sampling(self) -> None:
+        """A cutoff tie can select either job. All unselected jobs remain eligible."""
+        from random import Random
+
+        # Owner 2 scores zero except on job 5. The only eligible alternative
+        # for job 5 scores three, so its gain is zero.
+        team = [0, 1, 2, 3]
+        scores = [[v, -1, 0, 0] for v in (3, 2, 2, 1, 0)] + [[3, -1, 3, -1]]
+        jobs = list(range(len(scores)))
+        rng = Random(5)  # noqa: S311 - fixed sample of both tie outcomes
+        outcomes = set()
+        for _ in range(200):
+            selected = trades._ranked(
+                jobs.copy(), 2, team, scores, rng, 4, partial=True
+            )
+            self.assertEqual(len(set(selected)), 4)
+            self.assertEqual(selected[0], 0)
+            self.assertIn(selected[1], (1, 2))
+            outcomes.add(frozenset(selected))
+        self.assertEqual(len(outcomes), 9)
+        for count in (1, 3, 6, 8):
+            selected = trades._ranked(
+                jobs.copy(), 2, team, scores, rng, count, partial=True
+            )
+            self.assertEqual(len(set(selected)), min(count, len(jobs)))

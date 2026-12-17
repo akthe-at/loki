@@ -11,6 +11,7 @@ from time import perf_counter as now
 
 import ed
 import runner
+import screening
 import trades
 import workload
 from checks import require
@@ -18,6 +19,10 @@ from workload_bench import construct, lock
 
 SOLVERS = ("loki", "matched", "native")
 DIRECT = tuple(f"{arm}-direct" for arm in SOLVERS)
+RANKED = tuple(f"{arm}-ranked" for arm in SOLVERS)
+PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS)
+INDEXED = RANKED + PARTIAL
+SCREENED = tuple(f"{arm}-bound" for arm in SOLVERS) + INDEXED
 ARMS = ("neutral", "three", "four", "bundle", "random", *SOLVERS)
 
 
@@ -30,6 +35,8 @@ def step(
     count: int,
     ms: int,
     worker: subprocess.Popen | None,
+    event: dict,
+    scores: list[list[int]] | None = None,
 ) -> tuple:
     """Return proposed changes plus local solve status and possible gain."""
     if arm == "neutral":
@@ -39,9 +46,28 @@ def step(
     if arm in ("three", "four"):
         jobs = rng.sample(range(len(s.roster)), 45)
         return trades.cycles(s, jobs, 3 if arm == "three" else 4), "pass", None
-    team, released = trades.select(s, rng, size, count, targeted=arm != "random")
+    before = now()
+    team, released = trades.select(
+        s,
+        rng,
+        size,
+        count,
+        targeted=arm != "random",
+        scores=scores,
+        partial=arm in PARTIAL,
+    )
+    if arm in SCREENED:
+        event["select_s"] = now() - before
     if arm == "bundle":
         return trades.bundle(s, *team[:2]), "pass", None
+    if arm in SCREENED:
+        before = now()
+        bound = screening.priced(s, team, released, calendar=True)
+        event["screen_s"] = now() - before
+        event["screen_ub"] = bound
+        if bound == 0:
+            return [], "screened", 0
+        arm = arm.split("-", 1)[0]
     return trades.repair(
         s, team, released, "loki" if arm == "random" else arm, root, ms, worker
     )
@@ -112,6 +138,9 @@ def trial(
             }
         ]
     s = workload.Schedule(case, start, bands)
+    before = now()
+    scores = trades.available_points(s) if arm in INDEXED else None
+    index_s = now() - before
     rng = Random(1)  # noqa: S311 - repeatable sampling
     events = []
     end = begin + args.seconds - setup
@@ -122,8 +151,18 @@ def trial(
         else nullcontext() as worker
     ):
         while now() < end:
+            event = {"index_s": index_s} if scores is not None and not events else {}
             changes, status, ub = step(
-                s, arm, rng, args.root, args.size, args.count, args.ms, worker
+                s,
+                arm,
+                rng,
+                args.root,
+                args.size,
+                args.count,
+                args.ms,
+                worker,
+                event,
+                scores,
             )
             if arm == "neutral":
                 gain = sum(s.points[i][p] - s.points[i][start[i]] for i, p in changes)
@@ -137,6 +176,7 @@ def trial(
                         s.move(i, p)
             events.append(
                 {
+                    **event,
                     "t": now() - begin + setup,
                     "status": status,
                     "gain": gain,
@@ -145,6 +185,19 @@ def trial(
                 }
             )
     return events
+
+
+def check_bounds(arm: str, e: dict) -> None:
+    """Keep skip certificates separate from local solver proofs."""
+    if arm in SCREENED:
+        require(e["screen_ub"] >= max(0, e["gain"]), "invalid screen bound")
+        require((e["status"] == "screened") == (e["screen_ub"] == 0), "unsafe skip")
+    if e["status"] == "screened":
+        require(arm in SCREENED and not e["changes"] and e["ub"] == 0, "invalid skip")
+    if e["status"] == "optimal":
+        require(e["gain"] == e["ub"], "invalid local optimum")
+    if e["status"] == "feasible":
+        require(e["gain"] <= e["ub"], "invalid local bound")
 
 
 def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> dict:
@@ -159,10 +212,7 @@ def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> d
     for e in events:
         require(previous <= e["t"] and previous <= seconds, "invalid event clock")
         previous = e["t"]
-        if e["status"] == "optimal":
-            require(e["gain"] == e["ub"], "invalid local optimum")
-        if e["status"] == "feasible":
-            require(e["gain"] <= e["ub"], "invalid local bound")
+        check_bounds(arm, e)
         changed = e["changes"]
         proposal = roster.copy()
         for i, p in changed:
@@ -220,10 +270,12 @@ def run(args: argparse.Namespace) -> None:
         (args.root / f"{seed}.json").write_text(json.dumps(dict(data, stages=stages)))
         offset = index % len(args.arms)
         for arm in args.arms[offset:] + args.arms[:offset]:
+            before = now()
             events = trial(case, start, bands, setup, arm, args)
+            elapsed = now() - before + setup
             (args.root / f"{seed}-{arm}.json").write_text(json.dumps(events))
             result = verify(case, start, arm, events, args.seconds)
-            row = dict(data, arm=arm, **result)
+            row = dict(data, arm=arm, elapsed=elapsed, **result)
             with (args.root / "results.jsonl").open("a") as out:
                 print(json.dumps(row), file=out)
             print(seed, arm, score["points"], result, flush=True)
@@ -234,7 +286,10 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("seeds", type=int, nargs="+")
     parser.add_argument(
-        "--arms", choices=ARMS + DIRECT + ("whole",), nargs="+", default=list(ARMS)
+        "--arms",
+        choices=ARMS + DIRECT + SCREENED + ("whole",),
+        nargs="+",
+        default=list(ARMS),
     )
     parser.add_argument("--seconds", type=float, default=6)
     parser.add_argument("--size", type=int, default=4)
@@ -246,4 +301,10 @@ if __name__ == "__main__":
         parser.error("duplicate arm or seed")
     if not 2 <= args.size <= 70 or not 1 <= args.count <= 40 or args.ms < 1:
         parser.error("use 2-70 physicians, 1-40 shifts and a positive search cap")
+    if set(args.arms) & set(SCREENED) and (
+        args.size > 4 or args.size * args.count > 32
+    ):
+        parser.error("screening supports up to 4 physicians and 32 shifts")
+    if set(args.arms) & set(INDEXED) and args.size != 4:
+        parser.error("ranked and partial selection require four physicians")
     run(args)

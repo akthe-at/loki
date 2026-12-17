@@ -10,8 +10,62 @@ import workload
 from checks import require
 
 
+def available_points(s: workload.Schedule) -> list[list[int]]:
+    """Cache only static preferences and eligibility, never ownership or rest."""
+    return [
+        [score if p in allowed else -1 for p, score in enumerate(row)]
+        for row, allowed in zip(s.points, s.eligible, strict=True)
+    ]
+
+
+def _ranked(
+    jobs: list[int],
+    owner: int,
+    team: list[int],
+    scores: list[list[int]],
+    rng: Random,
+    count: int,
+    *,
+    partial: bool,
+) -> list[int]:
+    """Choose the top half by gain and sample the remaining jobs uniformly."""
+    a, b, c, d = team
+    prefix = count // 2
+    if not partial:
+        # Preserve the baseline's stable sort, tie breaks and every random draw.
+        def gain(i: int) -> int:
+            row = scores[i]
+            return max(row[a], row[b], row[c], row[d]) - row[owner]
+
+        rng.shuffle(jobs)
+        jobs.sort(key=gain, reverse=True)
+        tail = jobs[prefix:]
+        return jobs[:prefix] + rng.sample(tail, len(tail))[: count - prefix]
+
+    # The incumbent is eligible and on the team, so ED gains are always 0..3.
+    buckets: list[list[int]] = [[], [], [], []]
+    for i in jobs:
+        row = scores[i]
+        buckets[max(row[a], row[b], row[c], row[d]) - row[owner]].append(i)
+    ordered = []
+    for bucket in reversed(buckets):
+        # Only a tie across the cutoff can change membership of the prefix.
+        if len(ordered) < prefix < len(ordered) + len(bucket):
+            rng.shuffle(bucket)
+        ordered.extend(bucket)
+    tail = ordered[prefix:]
+    return ordered[:prefix] + rng.sample(tail, min(count - prefix, len(tail)))
+
+
 def select(
-    s: workload.Schedule, rng: Random, size: int, count: int, *, targeted: bool
+    s: workload.Schedule,
+    rng: Random,
+    size: int,
+    count: int,
+    *,
+    targeted: bool,
+    scores: list[list[int]] | None = None,
+    partial: bool = False,
 ) -> tuple:
     """Sample physicians and release up to count starts each."""
     people = range(len(s.work))
@@ -30,6 +84,9 @@ def select(
     released = set()
     for p in team:
         jobs = sorted(s.work[p])
+        if scores is not None:
+            released.update(_ranked(jobs, p, team, scores, rng, count, partial=partial))
+            continue
         rng.shuffle(jobs)
         if targeted:
             jobs.sort(
