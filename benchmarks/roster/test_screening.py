@@ -5,6 +5,7 @@ from itertools import combinations, product
 from random import Random
 
 import screening
+import trades
 import workload
 from test_trades import tiny
 
@@ -57,6 +58,11 @@ class ScreeningTest(unittest.TestCase):
                 if not score["penalty"]:
                     best = max(best, score["points"] - before)
             results.add(best > 0)
+            index = screening.Index(s, trades.available_points(s))
+            self.assertEqual(
+                index.priced(team, set(release)),
+                screening.priced(s, team, set(release), calendar=True),
+            )
             for flag in (False, True):
                 for bound in (
                     screening.independent(s, team, set(release), rest=flag),
@@ -64,6 +70,19 @@ class ScreeningTest(unittest.TestCase):
                 ):
                     self.assertGreaterEqual(bound, best, release)
         self.assertEqual(results, {False, True})
+
+    def test_index_after_rotation(self) -> None:
+        """A single index follows changed owners, fixed work and weekly loads."""
+        case = tiny()
+        bands = [[(9, 9), (1, 1), (0, 0), (0, 0)]] * 4
+        s = workload.Schedule(case, list(range(4)), bands)
+        index = screening.Index(s, trades.available_points(s))
+        team = [2, 1, 3, 0]
+        self.assertEqual(index.priced(team, set(team)), 4)
+        for i in team:
+            s.move(i, (i - 1) % 4)
+        self.assertEqual(index.priced(team, set(team)), 0)
+        self.assertEqual(index.priced([1, 0], {1}), 0)
 
     def test_tight(self) -> None:
         """A profitable transfer may require a compensating job to be released."""

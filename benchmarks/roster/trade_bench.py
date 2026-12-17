@@ -21,7 +21,8 @@ SOLVERS = ("loki", "matched", "native")
 DIRECT = tuple(f"{arm}-direct" for arm in SOLVERS)
 RANKED = tuple(f"{arm}-ranked" for arm in SOLVERS)
 PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS)
-INDEXED = RANKED + PARTIAL
+FAST = tuple(f"{arm}-fast" for arm in SOLVERS)
+INDEXED = RANKED + PARTIAL + FAST
 SCREENED = tuple(f"{arm}-bound" for arm in SOLVERS) + INDEXED
 ARMS = ("neutral", "three", "four", "bundle", "random", *SOLVERS)
 
@@ -37,6 +38,7 @@ def step(
     worker: subprocess.Popen | None,
     event: dict,
     scores: list[list[int]] | None = None,
+    index: screening.Index | None = None,
 ) -> tuple:
     """Return proposed changes plus local solve status and possible gain."""
     if arm == "neutral":
@@ -54,7 +56,7 @@ def step(
         count,
         targeted=arm != "random",
         scores=scores,
-        partial=arm in PARTIAL,
+        partial=arm in PARTIAL + FAST,
     )
     if arm in SCREENED:
         event["select_s"] = now() - before
@@ -62,7 +64,11 @@ def step(
         return trades.bundle(s, *team[:2]), "pass", None
     if arm in SCREENED:
         before = now()
-        bound = screening.priced(s, team, released, calendar=True)
+        bound = (
+            index.priced(team, released)
+            if index
+            else screening.priced(s, team, released, calendar=True)
+        )
         event["screen_s"] = now() - before
         event["screen_ub"] = bound
         if bound == 0:
@@ -140,8 +146,9 @@ def trial(
     s = workload.Schedule(case, start, bands)
     before = now()
     scores = trades.available_points(s) if arm in INDEXED else None
+    index = screening.Index(s, scores) if arm in FAST else None
     index_s = now() - before
-    rng = Random(1)  # noqa: S311 - repeatable sampling
+    rng = Random(args.sample_seed)  # noqa: S311 - repeatable sampling
     events = []
     end = begin + args.seconds - setup
     use_batch = args.batch and (arm.startswith("loki") or arm == "random")
@@ -163,6 +170,7 @@ def trial(
                 worker,
                 event,
                 scores,
+                index,
             )
             if arm == "neutral":
                 gain = sum(s.points[i][p] - s.points[i][start[i]] for i, p in changes)
@@ -259,6 +267,7 @@ def run(args: argparse.Namespace) -> None:
         )
         data = {
             "seed": seed,
+            "sample_seed": args.sample_seed,
             "start": score["points"],
             "setup": setup,
             "seconds": args.seconds,
@@ -291,6 +300,7 @@ if __name__ == "__main__":
         nargs="+",
         default=list(ARMS),
     )
+    parser.add_argument("--sample-seed", type=int, default=1)
     parser.add_argument("--seconds", type=float, default=6)
     parser.add_argument("--size", type=int, default=4)
     parser.add_argument("--count", type=int, default=8)

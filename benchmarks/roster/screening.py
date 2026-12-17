@@ -1,8 +1,9 @@
 """Preference gain bounds for targeted releases from a checked fair ED roster."""
 
 import ctypes
+from array import array
 from functools import cache
-from struct import Struct
+from struct import Struct, pack
 
 import runner
 import workload
@@ -84,3 +85,58 @@ def priced(s: workload.Schedule, team: list, released: set, *, calendar: bool) -
         b"".join(bands),
         s.case["rest"] if calendar else -1,
     )
+
+
+class Index:
+    """Pack static slot data once. Send fresh work lists for every certificate."""
+
+    def __init__(self, s: workload.Schedule, scores: list[list[int]]) -> None:
+        """Snapshot immutable eligibility and slot data for this schedule."""
+        self.schedule = s
+        slot = Struct("=6i")
+        self.slots = b"".join(
+            slot.pack(a, b, *attrs)
+            for (a, b, _), attrs in zip(s.case["slots"], s.attrs, strict=True)
+        )
+        self.points = b"".join(array("b", row).tobytes() for row in scores)
+        self.bound = _library().ed_indexed_bound
+        ptr, integer = ctypes.c_char_p, ctypes.c_int32
+        self.bound.argtypes = [
+            ptr,
+            ptr,
+            integer,
+            ptr,
+            integer,
+            ptr,
+            integer,
+            ptr,
+            ptr,
+            integer,
+            integer,
+        ]
+        self.bound.restype = integer
+
+    def priced(self, team: list[int], released: set[int]) -> int:
+        """Use the same calendar certificate as priced with a compact input."""
+        s = self.schedule
+        require(2 <= len(team) <= 4 and len(released) <= 32, "unsupported release size")
+        work = []
+        bands = []
+        for p in team:
+            work.append(len(s.work[p]))
+            work.extend(s.work[p])
+            for v, (lo, hi) in zip(s.loads[p], s.bands[p], strict=True):
+                bands.extend((v - lo, hi - v))
+        return self.bound(
+            self.slots,
+            self.points,
+            len(s.work),
+            pack(f"={len(team)}i", *team),
+            len(team),
+            pack(f"={len(released)}i", *sorted(released)),
+            len(released),
+            pack(f"={len(work)}i", *work),
+            pack(f"={len(bands)}i", *bands),
+            s.case["weekly"],
+            s.case["rest"],
+        )

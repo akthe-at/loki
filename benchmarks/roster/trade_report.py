@@ -15,7 +15,7 @@ import screening
 import trades
 import workload
 from checks import require
-from trade_bench import INDEXED, PARTIAL, RANKED, SCREENED, SOLVERS, verify
+from trade_bench import FAST, INDEXED, PARTIAL, RANKED, SCREENED, SOLVERS, verify
 
 
 def replay(root: Path, row: dict) -> dict:
@@ -52,6 +52,7 @@ def replay(root: Path, row: dict) -> dict:
     return {
         "run": root.name,
         "seed": seed,
+        "sample_seed": row.get("sample_seed", 1),
         "arm": arm,
         "deadline_s": row["seconds"],
         "first_ms": round(stages[0]["ms"]),
@@ -95,14 +96,20 @@ def releases(
 ) -> Iterator[tuple]:
     """Regenerate the targeted sequence against the evolving verified incumbent."""
     s = workload.Schedule(case, start, bands)
-    rng = Random(1)  # noqa: S311 - selection replay
+    rng = Random(row.get("sample_seed", 1))  # noqa: S311 - selection replay
     arm = row["arm"]
     scores = trades.available_points(s) if arm in INDEXED else None
-    reference = Random(1) if arm in RANKED else None  # noqa: S311 - exact baseline
+    reference = Random(row.get("sample_seed", 1)) if arm in RANKED else None  # noqa: S311 - exact baseline
     size, count = row["size"], row["count"]
     for e in events:
         team, released = trades.select(
-            s, rng, size, count, targeted=True, scores=scores, partial=arm in PARTIAL
+            s,
+            rng,
+            size,
+            count,
+            targeted=True,
+            scores=scores,
+            partial=arm in PARTIAL + FAST,
         )
         if reference is not None:
             expected = trades.select(s, reference, size, count, targeted=True)
@@ -155,6 +162,7 @@ def audit(root: Path, row: dict) -> list:
         {
             "run": root.name,
             "seed": seed,
+            "sample_seed": row.get("sample_seed", 1),
             "arm": arm,
             "level": level,
             "ms": round(v["ms"], 3),
@@ -196,7 +204,7 @@ def _frozen_seed(root: Path, data: dict, n: int, *, audit_bounds: bool) -> list:
     score = workload.measure(case, start, bands)
     require(score["penalty"] == 0 and score["points"] == data["start"], "invalid start")
     s = workload.Schedule(case, start, bands)
-    rng = Random(1)  # noqa: S311 - same sample for every solver
+    rng = Random(data.get("sample_seed", 1))  # noqa: S311 - same sample for every solver
     stats = {arm: Counter() for arm in SOLVERS}
     with trades.batch(root, data["ms"], direct=False) as worker:
         for j in range(n):
