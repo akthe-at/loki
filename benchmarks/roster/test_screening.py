@@ -76,3 +76,21 @@ class ScreeningTest(unittest.TestCase):
         self.assertEqual(
             screening.priced(s, [0, 1, 2, 3], set(range(4)), calendar=True), 4
         )
+
+    def test_compatibility(self) -> None:
+        """A welcome extra job can be incompatible with a released incumbent."""
+        case = tiny()
+        case["hours"] = [0, 36]
+        case["capacity"] = 4
+        case["preferred"][0] = ["S1", 0]
+        bands = [[(0, 36), (0, 4), (0, 1), (0, 1)]] * 4
+        for weekly, rest in ((1, 12), (3, 16)):
+            case.update(weekly=weekly, rest=rest)
+            case["sites"][1] = ["S1"]
+            s = workload.Schedule(case, list(range(4)), bands)
+            self.assertEqual(screening.priced(s, [0, 1], {0, 1}, calendar=False), 1)
+            self.assertEqual(screening.priced(s, [0, 1], {0, 1}, calendar=True), 0)
+            # Now both jobs can move together and restore compatibility.
+            case["sites"][1].append("S0")
+            s = workload.Schedule(case, list(range(4)), bands)
+            self.assertEqual(screening.priced(s, [0, 1], {0, 1}, calendar=True), 1)

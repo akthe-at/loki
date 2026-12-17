@@ -127,3 +127,34 @@ class TradeTest(unittest.TestCase):
         event = {"t": 7, "status": "pass", "gain": 0, "changes": [(0, 999)]}
         with self.assertRaisesRegex(ValueError, "invalid physician"):
             verify(case, start, "neutral", [event], 6)
+
+    def test_skip(self) -> None:
+        """Only a zero certificate bypasses model construction on every backend."""
+        from random import Random
+        from unittest.mock import patch
+
+        from trade_bench import SCREENED, check_bounds, step
+
+        s = workload.Schedule(
+            tiny(), list(range(4)), [[(9, 9), (1, 1), (0, 0), (0, 0)]] * 4
+        )
+        rng = Random(1)  # noqa: S311 - fixed selection
+        for arm in SCREENED:
+            with (
+                patch("trades.select", return_value=([0, 1], {1})),
+                patch("screening.priced", return_value=0) as bound,
+                patch("trades.repair", return_value=([], "unknown", None)) as solve,
+            ):
+                event = {}
+                args = (s, arm, rng, Path(), 2, 1, 12, None, event)
+                self.assertEqual(step(*args), ([], "screened", 0))
+                solve.assert_not_called()
+                event.update(status="screened", gain=0, ub=0, changes=[])
+                check_bounds(arm, event)
+                with self.assertRaisesRegex(ValueError, "unsafe skip"):
+                    check_bounds(arm, dict(event, screen_ub=1))
+                bound.return_value = 1
+                self.assertEqual(step(*args), ([], "unknown", None))
+                solve.assert_called_once_with(
+                    s, [0, 1], {1}, arm.removesuffix("-bound"), Path(), 12, None
+                )
