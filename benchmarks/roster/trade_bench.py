@@ -19,7 +19,10 @@ from workload_bench import construct, lock
 
 SOLVERS = ("loki", "matched", "native")
 DIRECT = tuple(f"{arm}-direct" for arm in SOLVERS)
-SCREENED = tuple(f"{arm}-bound" for arm in SOLVERS)
+RANKED = tuple(f"{arm}-ranked" for arm in SOLVERS)
+PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS)
+INDEXED = RANKED + PARTIAL
+SCREENED = tuple(f"{arm}-bound" for arm in SOLVERS) + INDEXED
 ARMS = ("neutral", "three", "four", "bundle", "random", *SOLVERS)
 
 
@@ -33,6 +36,7 @@ def step(
     ms: int,
     worker: subprocess.Popen | None,
     event: dict,
+    scores: list[list[int]] | None = None,
 ) -> tuple:
     """Return proposed changes plus local solve status and possible gain."""
     if arm == "neutral":
@@ -42,7 +46,18 @@ def step(
     if arm in ("three", "four"):
         jobs = rng.sample(range(len(s.roster)), 45)
         return trades.cycles(s, jobs, 3 if arm == "three" else 4), "pass", None
-    team, released = trades.select(s, rng, size, count, targeted=arm != "random")
+    before = now()
+    team, released = trades.select(
+        s,
+        rng,
+        size,
+        count,
+        targeted=arm != "random",
+        scores=scores,
+        partial=arm in PARTIAL,
+    )
+    if arm in SCREENED:
+        event["select_s"] = now() - before
     if arm == "bundle":
         return trades.bundle(s, *team[:2]), "pass", None
     if arm in SCREENED:
@@ -52,7 +67,7 @@ def step(
         event["screen_ub"] = bound
         if bound == 0:
             return [], "screened", 0
-        arm = arm.removesuffix("-bound")
+        arm = arm.split("-", 1)[0]
     return trades.repair(
         s, team, released, "loki" if arm == "random" else arm, root, ms, worker
     )
@@ -123,6 +138,9 @@ def trial(
             }
         ]
     s = workload.Schedule(case, start, bands)
+    before = now()
+    scores = trades.available_points(s) if arm in INDEXED else None
+    index_s = now() - before
     rng = Random(1)  # noqa: S311 - repeatable sampling
     events = []
     end = begin + args.seconds - setup
@@ -133,9 +151,18 @@ def trial(
         else nullcontext() as worker
     ):
         while now() < end:
-            event = {}
+            event = {"index_s": index_s} if scores is not None and not events else {}
             changes, status, ub = step(
-                s, arm, rng, args.root, args.size, args.count, args.ms, worker, event
+                s,
+                arm,
+                rng,
+                args.root,
+                args.size,
+                args.count,
+                args.ms,
+                worker,
+                event,
+                scores,
             )
             if arm == "neutral":
                 gain = sum(s.points[i][p] - s.points[i][start[i]] for i, p in changes)
@@ -278,4 +305,6 @@ if __name__ == "__main__":
         args.size > 4 or args.size * args.count > 32
     ):
         parser.error("screening supports up to 4 physicians and 32 shifts")
+    if set(args.arms) & set(INDEXED) and args.size != 4:
+        parser.error("ranked and partial selection require four physicians")
     run(args)

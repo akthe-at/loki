@@ -89,6 +89,31 @@ Replay regenerates screened releases and checks their bounds. It independently c
 - `--audit` replays unscreened targeted arms and times four bounds on the same on-time releases. These use eligibility and leave, then fixed rest, then workload prices, then weekly and pair compatibility. `caught / no_gain` measures recall among solver-proven zero gains. `tight / proofs` measures exact bounds among proven optima. Any bound below a returned gain fails verification.
 - `--audit --frozen N` holds the starting roster fixed and solves all N releases per seed with all three backends, including would-be skips. Compare `avoided_ms` (observed model and solve time on skipped releases) with `screen_ms` (all checks). `confirmed` counts would-be skips independently proved optimal by that backend. Overlapping frozen gains cannot be added to a single roster.
 
+### Faster targeted selection
+
+Three opt-in selectors use the same zero-gain certificate, original workload constraints and fixed repair cap. Each backend accepts all three suffixes.
+
+| Suffix | Ranking and sampling |
+|---|---|
+| `-bound` | Original targeted selection with screening. |
+| `-ranked` | Cache preference scores for eligible, available physicians. Take a four-way maximum and subtract the current owner's score. Keep both original permutations and the stable sort. |
+| `-partial` | Use the same cached scores. Group jobs by gain from zero to three. Shuffle only the group that straddles the cutoff, then sample just the compensating jobs from the remainder. |
+
+The two new selectors require four physicians with at most eight released jobs each. The cache stores −1 for ineligible or unavailable choices. The incumbent is eligible, so the maximum always includes its score. Ownership, rest and workload slack can change after a move and stay out of the cache.
+
+The original prefix consists of the best half of the requested jobs with ties broken uniformly. Ordering within a fully selected or fully excluded group cannot affect prefix membership. Partial sampling preserves the distribution over sets for a given team and roster, but consumes different random draws. Its subsequent teams and incumbents can diverge. Ranking scores never authorize skipping a solve.
+
+After building the screening helper, run from the repository root with the `roster_python` function above and a fresh output directory.
+
+```sh
+roster_python benchmarks/roster/trade_bench.py build/selection 9301 9302 9303 \
+  --seconds 9 --batch --arms loki-bound matched-partial native-ranked \
+  loki-partial matched-ranked native-bound loki-ranked matched-bound native-partial
+roster_python benchmarks/roster/trade_report.py build/selection > build/selection.csv
+```
+
+All arms pay for their own indexing and selection under the deadline. `index_ms` measures the extra score table. `select_ms` totals selection time including any late check. The six-second columns count only events returned by that checkpoint or an earlier deadline. Compare those gains with the final `gain`. For every `-ranked` trial, replay also runs the original selector against the same evolving incumbent, checks each team and release, and compares the final random-generator states. This equivalence applies to selection on identical inputs. Solver timeouts can still change subsequent trials.
+
 ### Preference exchanges
 
 `champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.

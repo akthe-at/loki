@@ -15,7 +15,7 @@ import screening
 import trades
 import workload
 from checks import require
-from trade_bench import SCREENED, SOLVERS, verify
+from trade_bench import INDEXED, PARTIAL, RANKED, SCREENED, SOLVERS, verify
 
 
 def replay(root: Path, row: dict) -> dict:
@@ -48,6 +48,7 @@ def replay(root: Path, row: dict) -> dict:
             max(e["gain"], 0) for e in events if e["t"] <= min(t, row["seconds"])
         )
 
+    at_six = [e for e in events if e["t"] <= min(6, row["seconds"])]
     return {
         "run": root.name,
         "seed": seed,
@@ -60,6 +61,10 @@ def replay(root: Path, row: dict) -> dict:
         "gain_3s": gain(3),
         "gain_4s": gain(4),
         "gain_5s": gain(5),
+        "gain_6s": gain(6),
+        "wins_6s": sum(e["gain"] > 0 for e in at_six),
+        "screened_6s": sum(e["status"] == "screened" for e in at_six),
+        "releases_6s": len(at_six),
         "gain": gain(row["seconds"]),
         "final": row["final"],
         "fair_cost": 0,
@@ -72,6 +77,12 @@ def replay(root: Path, row: dict) -> dict:
         },
         "screened": stats.get("screened", 0),
         "screen_ms": round(sum(e.get("screen_s", 0) for e in events) * 1000, 3),
+        "index_ms": round(sum(e.get("index_s", 0) for e in events) * 1000, 3),
+        "select_ms": (
+            round(sum(e["select_s"] for e in events) * 1000, 3)
+            if events and "select_s" in events[0]
+            else None
+        ),
         "wins_per_s": round(stats.get("wins", 0) / row["seconds"], 3),
         "elapsed_ms": round(row["elapsed"] * 1000, 3) if "elapsed" in row else None,
         "last_return_ms": round(events[-1]["t"] * 1000) if events else None,
@@ -85,8 +96,17 @@ def releases(
     """Regenerate the targeted sequence against the evolving verified incumbent."""
     s = workload.Schedule(case, start, bands)
     rng = Random(1)  # noqa: S311 - selection replay
+    arm = row["arm"]
+    scores = trades.available_points(s) if arm in INDEXED else None
+    reference = Random(1) if arm in RANKED else None  # noqa: S311 - exact baseline
+    size, count = row["size"], row["count"]
     for e in events:
-        team, released = trades.select(s, rng, row["size"], row["count"], targeted=True)
+        team, released = trades.select(
+            s, rng, size, count, targeted=True, scores=scores, partial=arm in PARTIAL
+        )
+        if reference is not None:
+            expected = trades.select(s, reference, size, count, targeted=True)
+            require((team, released) == expected, "ranking changed release")
         require(
             all(i in released and p in team for i, p in e["changes"]), "wrong release"
         )
@@ -94,6 +114,8 @@ def releases(
         if e["gain"] > 0 and e["t"] <= row["seconds"]:
             for i, p in e["changes"]:
                 s.move(i, p)
+    if reference is not None:
+        require(rng.getstate() == reference.getstate(), "ranking changed random draws")
 
 
 def audit(root: Path, row: dict) -> list:
