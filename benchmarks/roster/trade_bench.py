@@ -21,7 +21,8 @@ SOLVERS = ("loki", "matched", "native")
 DIRECT = tuple(f"{arm}-direct" for arm in SOLVERS)
 RANKED = tuple(f"{arm}-ranked" for arm in SOLVERS)
 FAST = tuple(f"{arm}-fast" for arm in SOLVERS)
-SPLIT = tuple(f"{arm}-split" for arm in SOLVERS)
+RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS)
+SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
 COMPACT = FAST + SPLIT
 PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS) + COMPACT
 INDEXED = RANKED + PARTIAL
@@ -66,15 +67,21 @@ def step(
         return trades.bundle(s, *team[:2]), "pass", None
     if arm in SCREENED:
         before = now()
-        bound = (
-            index.priced(team, released, split=arm in SPLIT)
-            if index
-            else screening.priced(s, team, released, calendar=True)
-        )
+        source = None
+        if arm in RECOVER:
+            require(index is not None, "missing recovery index")
+            bound, changes, source = index.recover(team, released)
+        elif index is not None:
+            bound = index.priced(team, released, split=arm in SPLIT)
+        else:
+            bound = screening.priced(s, team, released, calendar=True)
         event["screen_s"] = now() - before
         event["screen_ub"] = bound
         if bound == 0:
             return [], "screened", 0
+        if source is not None:
+            event["source"] = source
+            return changes, "recovered", bound
         arm = arm.split("-", 1)[0]
     return trades.repair(
         s, team, released, "loki" if arm == "random" else arm, root, ms, worker
@@ -204,6 +211,14 @@ def check_bounds(arm: str, e: dict) -> None:
         require((e["status"] == "screened") == (e["screen_ub"] == 0), "unsafe skip")
     if e["status"] == "screened":
         require(arm in SCREENED and not e["changes"] and e["ub"] == 0, "invalid skip")
+    if e["status"] == "recovered":
+        require(
+            arm in RECOVER
+            and e["changes"]
+            and e.get("source")
+            and e["gain"] == e["ub"] == e["screen_ub"] > 0,
+            "invalid recovered optimum",
+        )
     if e["status"] == "optimal":
         require(e["gain"] == e["ub"], "invalid local optimum")
     if e["status"] == "feasible":

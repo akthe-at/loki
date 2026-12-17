@@ -139,6 +139,29 @@ roster_python "$report" --audit --split --frozen 100 build/ns2-{a,b} > build/ns2
 
 The evolving audit evaluates the split bound as a fifth level using the reference projection. Frozen audits with `--split` time the indexed implementation and check it against that reference outside the timer. They retain the original targeted sampler so all solvers face identical releases. Subtract both `index_ms` and `screen_ms` from `avoided_ms` to estimate net savings for that sample.
 
+### Recovering a locally optimal assignment
+
+The opt-in `loki-recover`, `matched-recover` and `native-recover` arms use the same partial sampler, split certificate and 12 ms solver fallback as `-split`. Rebuild the private helper after updating. Use the build commands and `roster_python` function above.
+
+Each pricing dictionary proposes transfers with value greater than one half. Other jobs keep their current owner. Try the original dictionary, then the two split dictionaries if available. These are suggestions. A rounded assignment can violate constraints even when the LP solution is integral because the relaxation can omit rows.
+
+For a positive bound, recompute the proposed change in original preference points without split bonuses. Accept only if it equals the certified upper bound and all constraints pass. Each released shift retains one owner by replacement. Starting from a checked roster, only physicians giving up or receiving shifts can change feasibility. The timed check rebuilds their complete schedules from the roster, including fixed work, calls the original ED checker and checks both ends of all workload bands. Every other physician retains a checked schedule. A match proves optimality for that release. On failure, solve the unchanged repair model. Zero bounds retain the ordinary screen.
+
+```sh
+bench=benchmarks/roster/trade_bench.py
+report=benchmarks/roster/trade_report.py
+roster_python "$bench" build/rec-a 137501 137502 137503 --batch --sample-seed 1 \
+  --arms loki-split matched-recover native-split loki-recover matched-split native-recover
+roster_python "$bench" build/rec-b 137503 137502 137501 --batch --sample-seed 17 \
+  --arms native-recover matched-split loki-recover native-split matched-recover loki-split
+roster_python "$report" build/rec-{a,b} > build/rec-live.csv
+roster_python "$report" --audit --split --recover --frozen 100 build/rec-{a,b} > build/rec-frozen.csv
+```
+
+Live `screen_ms` includes candidate extraction and checking. `recovered` counts on-time positive certificates separately from zero skips (`screened`) and backend calls (`trials`). `wins` and `gain` include recoveries. Replay checks full rosters, including late results, regenerates the certificate with the reference projection and checks the recovered assignment and source.
+
+The frozen recovery audit uses the partial sampler on a fixed starting roster. It alternates timing order for both screens and solves every release with every backend. `screen_ms` times split alone and `recovery_ms` times the full recovery path. Estimate incremental savings with `saved_ms - (recovery_ms - screen_ms)`. Both paths share indexing and zero skips. `proved_recovered` counts recovered optima also proved by the backend. `same_assignment` counts exact matches in changed ownership. Equal scores can lead to different subsequent releases.
+
 ### Preference exchanges
 
 `champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.
