@@ -20,7 +20,7 @@ ed_indexed_bound :: proc "c" (
 	n: i32,
 	work: [^]i32,
 	slack: [^][4][2]i32,
-	weekly, rest: i32,
+	weekly, rest, refine: i32,
 ) -> i32 {
 	context = runtime.default_context()
 	assert(0 <= n && n <= 32 && 2 <= size && size <= 4)
@@ -59,5 +59,5 @@ ed_indexed_bound :: proc "c" (
 		cursor += count
 	}
 	for &j in jobs[:n] {assert(j.owner >= 0 && j.points[j.owner] >= 0)}
-	return ed_bound(raw_data(jobs[:]), n, size, slack, rest)
+	return ed_priced(raw_data(jobs[:]), n, size, slack, rest, refine)
 }

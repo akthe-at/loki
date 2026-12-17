@@ -81,7 +81,7 @@ calendar :: proc(p: ^Problem, jobs: []Job, doctor, rest: int) {
 // The dictionary holds the gain row and m basic variables as functions
 // of n nonbasic variables. A slack's negative reduced cost is its price.
 // No floating-point value or termination status can authorize a skip.
-prices :: proc(p: ^Problem) -> (y: [MAX_ROWS]int) {
+prices :: proc(p: ^Problem, split: ^int = nil) -> (y: [MAX_ROWS]int) {
 	d: [MAX_ROWS + 1][MAX_MOVES + 1]f64
 	basic: [MAX_ROWS]int
 	free: [MAX_MOVES]int
@@ -120,6 +120,16 @@ prices :: proc(p: ^Problem) -> (y: [MAX_ROWS]int) {
 			for k in 0 ..= p.n {d[i][k] -= a * d[r][k]}
 		}
 	}
+	if split != nil {
+		best := 0.000001
+		for id, i in basic[:p.m] {
+			x := d[i][p.n]
+			if id < p.n && min(x, 1 - x) > best {
+				split^ = id
+				best = min(x, 1 - x)
+			}
+		}
+	}
 	for id, k in free[:p.n] {
 		v := d[p.m][k]
 		if id >= p.n && v > 0 && v < 1e4 {
@@ -130,6 +140,7 @@ prices :: proc(p: ^Problem) -> (y: [MAX_ROWS]int) {
 }
 
 SCALE :: 65536
+MAX_GAIN :: 3 * 32
 
 // For any y >= 0, SCALE * gain <= b'y + (SCALE*g - A'y)'x.
 // At most one transfer per shift is chosen. Maximize the residual separately
@@ -149,12 +160,12 @@ certify :: proc(p: ^Problem, y: [MAX_ROWS]int) -> int {
 		best[move.job] = max(best[move.job], residual[k])
 	}
 	for v in best {total += v}
-	// ED scores are 0..3 per job, so the independent trivial cap also fits i32.
-	return int(min(total / SCALE, 3 * 32))
+	// At most one bonus can be earned, in addition to the ED point cap.
+	return int(min(total / SCALE, 2 * MAX_GAIN))
 }
 
 @(export)
-ed_bound :: proc "c" (data: [^]Job, n, size: i32, slack: [^][4][2]i32, rest: i32) -> i32 {
+ed_priced :: proc "c" (data: [^]Job, n, size: i32, slack: [^][4][2]i32, rest, refine: i32) -> i32 {
 	context = runtime.default_context()
 	assert(0 <= n && n <= 32 && 2 <= size && size <= 4)
 	jobs := data[:n]
@@ -185,5 +196,19 @@ ed_bound :: proc "c" (data: [^]Job, n, size: i32, slack: [^][4][2]i32, rest: i32
 		}
 		if rest >= 0 {calendar(&p, jobs, q, int(rest))}
 	}
-	return i32(certify(&p, prices(&p)))
+	split := -1
+	if refine == 0 {return i32(min(certify(&p, prices(&p)), MAX_GAIN))}
+	bound := certify(&p, prices(&p, &split))
+	// For binary transfer x, certify gain - M*x and gain + M*x.
+	// The first bounds gain when x=0, the second minus M when x=1.
+	// A fractional dictionary entry only suggests which transfer to price.
+	if bound > 0 && split >= 0 {
+		gain := p.moves[split].gain
+		p.moves[split].gain -= MAX_GAIN
+		without := certify(&p, prices(&p))
+		p.moves[split].gain = gain + MAX_GAIN
+		with_move := certify(&p, prices(&p)) - MAX_GAIN
+		bound = min(bound, max(without, with_move))
+	}
+	return i32(min(bound, MAX_GAIN))
 }

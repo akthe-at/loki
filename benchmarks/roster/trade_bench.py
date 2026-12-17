@@ -20,9 +20,11 @@ from workload_bench import construct, lock
 SOLVERS = ("loki", "matched", "native")
 DIRECT = tuple(f"{arm}-direct" for arm in SOLVERS)
 RANKED = tuple(f"{arm}-ranked" for arm in SOLVERS)
-PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS)
 FAST = tuple(f"{arm}-fast" for arm in SOLVERS)
-INDEXED = RANKED + PARTIAL + FAST
+SPLIT = tuple(f"{arm}-split" for arm in SOLVERS)
+COMPACT = FAST + SPLIT
+PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS) + COMPACT
+INDEXED = RANKED + PARTIAL
 SCREENED = tuple(f"{arm}-bound" for arm in SOLVERS) + INDEXED
 ARMS = ("neutral", "three", "four", "bundle", "random", *SOLVERS)
 
@@ -56,7 +58,7 @@ def step(
         count,
         targeted=arm != "random",
         scores=scores,
-        partial=arm in PARTIAL + FAST,
+        partial=arm in PARTIAL,
     )
     if arm in SCREENED:
         event["select_s"] = now() - before
@@ -65,7 +67,7 @@ def step(
     if arm in SCREENED:
         before = now()
         bound = (
-            index.priced(team, released)
+            index.priced(team, released, split=arm in SPLIT)
             if index
             else screening.priced(s, team, released, calendar=True)
         )
@@ -146,7 +148,7 @@ def trial(
     s = workload.Schedule(case, start, bands)
     before = now()
     scores = trades.available_points(s) if arm in INDEXED else None
-    index = screening.Index(s, scores) if arm in FAST else None
+    index = screening.Index(s, scores) if arm in COMPACT else None
     index_s = now() - before
     rng = Random(args.sample_seed)  # noqa: S311 - repeatable sampling
     events = []

@@ -63,6 +63,13 @@ class ScreeningTest(unittest.TestCase):
                 index.priced(team, set(release)),
                 screening.priced(s, team, set(release), calendar=True),
             )
+            split = index.priced(team, set(release), split=True)
+            self.assertGreaterEqual(split, best)
+            self.assertLessEqual(split, index.priced(team, set(release)))
+            self.assertEqual(
+                split,
+                screening.priced(s, team, set(release), calendar=True, split=True),
+            )
             for flag in (False, True):
                 for bound in (
                     screening.independent(s, team, set(release), rest=flag),
@@ -70,6 +77,18 @@ class ScreeningTest(unittest.TestCase):
                 ):
                     self.assertGreaterEqual(bound, best, release)
         self.assertEqual(results, {False, True})
+
+    def test_split(self) -> None:
+        """Six hours of slack admit two fractional points but no nine-hour job."""
+        case = tiny()
+        case["preferred"][1] = ["S2", 1]
+        case["hours"] = [0, 18]
+        bands = [[(0, 15), (0, 2), (0, 1), (0, 1)]] * 4
+        s = workload.Schedule(case, list(range(4)), bands)
+        index = screening.Index(s, trades.available_points(s))
+        self.assertEqual(index.priced([0, 1], {1}), 2)
+        self.assertEqual(index.priced([0, 1], {1}, split=True), 0)
+        self.assertGreater(index.priced([0, 1], {0, 1}, split=True), 0)
 
     def test_index_after_rotation(self) -> None:
         """A single index follows changed owners, fixed work and weekly loads."""

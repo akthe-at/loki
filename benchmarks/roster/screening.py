@@ -18,12 +18,13 @@ BANDS = Struct("=8i")
 @cache
 def _library() -> ctypes.CDLL:
     lib = ctypes.CDLL(str(LIBRARY))
-    bound = lib.ed_bound
+    bound = lib.ed_priced
     bound.argtypes = [
         ctypes.c_char_p,
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_char_p,
+        ctypes.c_int32,
         ctypes.c_int32,
     ]
     bound.restype = ctypes.c_int32
@@ -44,7 +45,14 @@ def independent(s: workload.Schedule, team: list, released: set, *, rest: bool) 
     )
 
 
-def priced(s: workload.Schedule, team: list, released: set, *, calendar: bool) -> int:
+def priced(
+    s: workload.Schedule,
+    team: list,
+    released: set,
+    *,
+    calendar: bool,
+    split: bool = False,
+) -> int:
     """Price changes relative to the incumbent, including both workload band edges."""
     require(2 <= len(team) <= 4 and len(released) <= 32, "unsupported release size")
     fixed = [s.work[p] - released for p in team]
@@ -78,12 +86,13 @@ def priced(s: workload.Schedule, team: list, released: set, *, calendar: bool) -
         for v, (lo, hi) in zip(s.loads[p], s.bands[p], strict=True):
             slack.extend((v - lo, hi - v))
         bands.append(BANDS.pack(*slack))
-    return _library().ed_bound(
+    return _library().ed_priced(
         b"".join(jobs),
         len(jobs),
         len(team),
         b"".join(bands),
         s.case["rest"] if calendar else -1,
+        split,
     )
 
 
@@ -113,10 +122,13 @@ class Index:
             ptr,
             integer,
             integer,
+            integer,
         ]
         self.bound.restype = integer
 
-    def priced(self, team: list[int], released: set[int]) -> int:
+    def priced(
+        self, team: list[int], released: set[int], *, split: bool = False
+    ) -> int:
         """Use the same calendar certificate as priced with a compact input."""
         s = self.schedule
         require(2 <= len(team) <= 4 and len(released) <= 32, "unsupported release size")
@@ -139,4 +151,5 @@ class Index:
             pack(f"={len(bands)}i", *bands),
             s.case["weekly"],
             s.case["rest"],
+            split,
         )

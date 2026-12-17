@@ -86,7 +86,7 @@ The last step allows at most one transfer per shift. Divide by S and round down 
 
 Replay regenerates screened releases and checks their bounds. It independently checks all returned assignments, including rejected and late proposals. `screened` counts on-time skips separately from solver calls (`trials`) and local proofs (`optimal`). `screen_ms` includes every check, even a late one. `wins_per_s` divides on-time improving repairs by the full budget. `elapsed_ms` includes shared construction and adapter teardown. Validation and saving logs are offline.
 
-- `--audit` replays unscreened targeted arms and times four bounds on the same on-time releases. These use eligibility and leave, then fixed rest, then workload prices, then weekly and pair compatibility. `caught / no_gain` measures recall among solver-proven zero gains. `tight / proofs` measures exact bounds among proven optima. Any bound below a returned gain fails verification.
+- `--audit` replays unscreened targeted arms and times five bounds on the same on-time releases. These use eligibility and leave, then fixed rest, then workload prices, then weekly and pair compatibility, then a binary transfer split. `caught / no_gain` measures recall among solver-proven zero gains. `tight / proofs` measures exact bounds among proven optima. Any bound below a returned gain fails verification.
 - `--audit --frozen N` holds the starting roster fixed and solves all N releases per seed with all three backends, including would-be skips. Compare `avoided_ms` (observed model and solve time on skipped releases) with `screen_ms` (all checks). `confirmed` counts would-be skips independently proved optimal by that backend. Overlapping frozen gains cannot be added to a single roster.
 
 ### Faster targeted selection
@@ -113,6 +113,31 @@ roster_python benchmarks/roster/trade_report.py build/selection > build/selectio
 ```
 
 All arms pay for their own indexing and selection under the deadline. `index_ms` measures the extra score table. `select_ms` totals selection time including any late check. The six-second columns count only events returned by that checkpoint or an earlier deadline. Compare those gains with the final `gain`. For every `-ranked` trial, replay also runs the original selector against the same evolving incumbent, checks each team and release, and compares the final random-generator states. This equivalence applies to selection on identical inputs. Solver timeouts can still change subsequent trials.
+
+### Indexed screening and binary transfer bounds
+
+Rebuild `ed-screen.so` after changing the private benchmark helper. Both new arms use the same teams, partial sampler, four physicians, up to eight jobs each and 12 ms cap as `-partial`. All three solvers support both suffixes.
+
+- `-fast` packs immutable times, workload contributions and eligible scores once per trial. Each check sends the current team, released IDs, all work owned by those physicians and their workload slack. The helper counts all weekly starts and excludes rest conflicts with fixed work only. Replay regenerates each bound with the original Python projection.
+- `-split` also tries to tighten a positive calendar bound. The price search suggests a transfer with a fractional value near one half. Its value need not be accurate. For original gain G and binary transfer x, compute integer certificates U− for G − 96x and U+ for G + 96x on the same relaxation. If x is zero, G ≤ U−. If x is one, G ≤ U+ − 96. Thus `min(original, max(U−, U+ − 96))` is valid even when one case is impossible. The maximum original gain is 3 × 32, so a modified objective can earn at most 192. Only a certified zero skips a solve. Bonuses never enter repair models or scores.
+
+Use `--sample-seed` to vary release selection independently of solver seed 1. Older runs default to sample seed 1. Compare `loki` with `loki-bound` for screening alone, `loki-partial` with `loki-fast` for projection cost, and `loki-fast` with `loki-split` for the extra certificate. Timeout differences can change later incumbents even with identical random draws.
+
+After the build and shell setup above, use fresh directories for both passes.
+
+```sh
+roster_python "$bench" build/ns2-a 126401 126402 126403 --batch --sample-seed 1 \
+  --arms loki matched-bound native-split loki-fast matched native-bound \
+  loki-split matched-split native loki-bound loki-partial
+roster_python "$bench" build/ns2-b 126403 126402 126401 --batch --sample-seed 17 \
+  --arms loki-partial loki-bound native matched-split loki-split native-bound \
+  matched loki-fast native-split matched-bound loki
+roster_python "$report" build/ns2-{a,b} > build/ns2-live.csv
+roster_python "$report" --audit build/ns2-{a,b} > build/ns2-audit.csv
+roster_python "$report" --audit --split --frozen 100 build/ns2-{a,b} > build/ns2-frozen.csv
+```
+
+The evolving audit evaluates the split bound as a fifth level using the reference projection. Frozen audits with `--split` time the indexed implementation and check it against that reference outside the timer. They retain the original targeted sampler so all solvers face identical releases. Subtract both `index_ms` and `screen_ms` from `avoided_ms` to estimate net savings for that sample.
 
 ### Preference exchanges
 

@@ -15,7 +15,7 @@ import screening
 import trades
 import workload
 from checks import require
-from trade_bench import FAST, INDEXED, PARTIAL, RANKED, SCREENED, SOLVERS, verify
+from trade_bench import INDEXED, PARTIAL, RANKED, SCREENED, SOLVERS, SPLIT, verify
 
 
 def replay(root: Path, row: dict) -> dict:
@@ -38,7 +38,9 @@ def replay(root: Path, row: dict) -> dict:
     stats = result["stats"]
     if arm in SCREENED:
         for s, team, released, e in releases(case, start, bands, row, events):
-            bound = screening.priced(s, team, released, calendar=True)
+            bound = screening.priced(
+                s, team, released, calendar=True, split=arm in SPLIT
+            )
             require(bound == e["screen_ub"], "screen replay mismatch")
 
     def gain(t: float) -> int | None:
@@ -109,7 +111,7 @@ def releases(
             count,
             targeted=True,
             scores=scores,
-            partial=arm in PARTIAL + FAST,
+            partial=arm in PARTIAL,
         )
         if reference is not None:
             expected = trades.select(s, reference, size, count, targeted=True)
@@ -126,7 +128,7 @@ def releases(
 
 
 def audit(root: Path, row: dict) -> list:
-    """Evaluate four screens offline on an unscreened solver's exact releases."""
+    """Evaluate screens offline on an unscreened solver's exact releases."""
     replay(root, row)
     seed, arm = row["seed"], row["arm"]
     case = ed.generate(seed)
@@ -137,6 +139,7 @@ def audit(root: Path, row: dict) -> list:
         "fixed": (screening.independent, {"rest": True}),
         "workload": (screening.priced, {"calendar": False}),
         "calendar": (screening.priced, {"calendar": True}),
+        "split": (screening.priced, {"calendar": True, "split": True}),
     }
     stats = {level: Counter() for level in levels}
     for s, team, released, e in releases(
@@ -183,7 +186,9 @@ def audit(root: Path, row: dict) -> list:
     ]
 
 
-def frozen(root: Path, n: int, *, audit_bounds: bool = False) -> list:
+def frozen(
+    root: Path, n: int, *, audit_bounds: bool = False, split: bool = False
+) -> list:
     """Hold all incumbents fixed to isolate per-neighborhood outcomes and costs."""
     from ortools.sat.python import cp_model  # noqa: F401 - warm adapters
 
@@ -192,11 +197,13 @@ def frozen(root: Path, n: int, *, audit_bounds: bool = False) -> list:
         if not path.stem.isdecimal():
             continue
         data = json.loads(path.read_text())
-        rows.extend(_frozen_seed(root, data, n, audit_bounds=audit_bounds))
+        rows.extend(_frozen_seed(root, data, n, audit_bounds=audit_bounds, split=split))
     return rows
 
 
-def _frozen_seed(root: Path, data: dict, n: int, *, audit_bounds: bool) -> list:
+def _frozen_seed(
+    root: Path, data: dict, n: int, *, audit_bounds: bool, split: bool
+) -> list:
     rows = []
     case = ed.generate(data["seed"])
     bands = workload.targets(case)
@@ -205,6 +212,13 @@ def _frozen_seed(root: Path, data: dict, n: int, *, audit_bounds: bool) -> list:
     require(score["penalty"] == 0 and score["points"] == data["start"], "invalid start")
     s = workload.Schedule(case, start, bands)
     rng = Random(data.get("sample_seed", 1))  # noqa: S311 - same sample for every solver
+    begin = now()
+    index = (
+        screening.Index(s, trades.available_points(s))
+        if audit_bounds and split
+        else None
+    )
+    index_ms = 1000 * (now() - begin)
     stats = {arm: Counter() for arm in SOLVERS}
     with trades.batch(root, data["ms"], direct=False) as worker:
         for j in range(n):
@@ -217,8 +231,20 @@ def _frozen_seed(root: Path, data: dict, n: int, *, audit_bounds: bool) -> list:
             screen_ms = 0.0
             if audit_bounds:
                 begin = now()
-                bound = screening.priced(s, team, released, calendar=True)
+                bound = (
+                    index.priced(team, released, split=True)
+                    if index is not None
+                    else screening.priced(s, team, released, calendar=True)
+                )
                 screen_ms = 1000 * (now() - begin)
+                if index is not None:
+                    require(
+                        bound
+                        == screening.priced(
+                            s, team, released, calendar=True, split=True
+                        ),
+                        "frozen screen mismatch",
+                    )
                 skip = bound == 0
                 bounds.append(bound)
             for arm in SOLVERS[j % 3 :] + SOLVERS[: j % 3]:
@@ -252,6 +278,12 @@ def _frozen_seed(root: Path, data: dict, n: int, *, audit_bounds: bool) -> list:
         rows.append(
             {
                 "seed": data["seed"],
+                "sample_seed": data.get("sample_seed", 1),
+                **(
+                    {"index_ms": round(index_ms, 3), "screen": "split"}
+                    if index is not None
+                    else {}
+                ),
                 "arm": arm,
                 "mean_ms": round(v["ms"] / n, 3),
                 **{k: round(v[k], 3) for k in keys},
@@ -266,11 +298,22 @@ if __name__ == "__main__":
     parser.add_argument("roots", type=Path, nargs="+")
     parser.add_argument("--frozen", type=int, default=0)
     parser.add_argument("--audit", action="store_true")
+    parser.add_argument(
+        "--split",
+        action="store_true",
+        help="audit indexed split certificates on frozen releases",
+    )
     args = parser.parse_args()
+    if args.split and not (args.audit and args.frozen):
+        parser.error("--split requires --audit --frozen N")
     output = []
     for directory in args.roots:
         if args.frozen:
-            output.extend(frozen(directory, args.frozen, audit_bounds=args.audit))
+            output.extend(
+                frozen(
+                    directory, args.frozen, audit_bounds=args.audit, split=args.split
+                )
+            )
         elif args.audit:
             for line in (directory / "results.jsonl").read_text().splitlines():
                 row = json.loads(line)
