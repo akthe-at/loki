@@ -44,3 +44,28 @@ fractional_gain :: proc(t: ^testing.T) {
 	add(&p, row)
 	testing.expect_value(t, certify(&p, prices(&p)), 0)
 }
+
+@(test)
+candidate_is_a_suggestion :: proc(t: ^testing.T) {
+	// A two-thirds transfer rounds up, even though it cannot fit.
+	p := Problem {
+		n = 1,
+	}
+	p.moves[0] = {31, 0, 3, 3}
+	row := Row {
+		b = 2,
+	}
+	row.a[0] = 3
+	add(&p, row)
+	candidate: Candidate
+	y := prices(&p, nil, &candidate)
+	testing.expect_value(t, candidate.to[31], 4)
+	testing.expect_value(t, candidate.rounded, 1)
+	testing.expect_value(t, certify(&p, y), 2)
+	// A new dictionary must not inherit any of the previous suggestion.
+	p.moves[0].gain = -1
+	y = prices(&p, nil, &candidate)
+	testing.expect_value(t, candidate.to[31], 0)
+	testing.expect_value(t, candidate.rounded, 0)
+	testing.expect_value(t, certify(&p, y), 0)
+}

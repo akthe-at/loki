@@ -10,7 +10,7 @@ Slot :: struct {
 }
 
 @(export)
-ed_indexed_bound :: proc "c" (
+ed_indexed_screen :: proc "c" (
 	slots: [^]Slot,
 	points: [^]i8,
 	people: i32,
@@ -21,6 +21,7 @@ ed_indexed_bound :: proc "c" (
 	work: [^]i32,
 	slack: [^][4][2]i32,
 	weekly, rest, refine: i32,
+	candidates: [^]Candidate,
 ) -> i32 {
 	context = runtime.default_context()
 	assert(0 <= n && n <= 32 && 2 <= size && size <= 4)
@@ -59,5 +60,5 @@ ed_indexed_bound :: proc "c" (
 		cursor += count
 	}
 	for &j in jobs[:n] {assert(j.owner >= 0 && j.points[j.owner] >= 0)}
-	return ed_priced(raw_data(jobs[:]), n, size, slack, rest, refine)
+	return evaluate(raw_data(jobs[:]), n, size, slack, rest, refine, candidates)
 }

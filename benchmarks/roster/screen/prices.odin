@@ -81,7 +81,7 @@ calendar :: proc(p: ^Problem, jobs: []Job, doctor, rest: int) {
 // The dictionary holds the gain row and m basic variables as functions
 // of n nonbasic variables. A slack's negative reduced cost is its price.
 // No floating-point value or termination status can authorize a skip.
-prices :: proc(p: ^Problem, split: ^int = nil) -> (y: [MAX_ROWS]int) {
+prices :: proc(p: ^Problem, split: ^int = nil, candidate: ^Candidate = nil) -> (y: [MAX_ROWS]int) {
 	d: [MAX_ROWS + 1][MAX_MOVES + 1]f64
 	basic: [MAX_ROWS]int
 	free: [MAX_MOVES]int
@@ -120,6 +120,19 @@ prices :: proc(p: ^Problem, split: ^int = nil) -> (y: [MAX_ROWS]int) {
 			for k in 0 ..= p.n {d[i][k] -= a * d[r][k]}
 		}
 	}
+	if candidate != nil {
+		// Suggestions only. Recheck feasibility and original gain outside this LP.
+		candidate^ = {}
+		for id, i in basic[:p.m] {
+			if id >= p.n {continue}
+			x := d[i][p.n]
+			if min(math.abs(x), math.abs(1 - x)) > 1e-6 {candidate.rounded = 1}
+			if x > 0.5 {
+				move := p.moves[id]
+				candidate.to[move.job] = u8(move.to + 1)
+			}
+		}
+	}
 	if split != nil {
 		best := 0.000001
 		for id, i in basic[:p.m] {
@@ -138,6 +151,13 @@ prices :: proc(p: ^Problem, split: ^int = nil) -> (y: [MAX_ROWS]int) {
 	}
 	return
 }
+
+// Each byte is zero to keep the original owner, or the team index plus one.
+Candidate :: struct {
+	to:      [32]u8,
+	rounded: u8,
+}
+#assert(size_of(Candidate) == 33)
 
 SCALE :: 65536
 MAX_GAIN :: 3 * 32
@@ -167,6 +187,16 @@ certify :: proc(p: ^Problem, y: [MAX_ROWS]int) -> int {
 @(export)
 ed_priced :: proc "c" (data: [^]Job, n, size: i32, slack: [^][4][2]i32, rest, refine: i32) -> i32 {
 	context = runtime.default_context()
+	return evaluate(data, n, size, slack, rest, refine, nil)
+}
+
+evaluate :: proc(
+	data: [^]Job,
+	n, size: i32,
+	slack: [^][4][2]i32,
+	rest, refine: i32,
+	candidates: [^]Candidate,
+) -> i32 {
 	assert(0 <= n && n <= 32 && 2 <= size && size <= 4)
 	jobs := data[:n]
 	p: Problem
@@ -198,16 +228,21 @@ ed_priced :: proc "c" (data: [^]Job, n, size: i32, slack: [^][4][2]i32, rest, re
 	}
 	split := -1
 	if refine == 0 {return i32(min(certify(&p, prices(&p)), MAX_GAIN))}
-	bound := certify(&p, prices(&p, &split))
+	root, left, right: ^Candidate
+	if candidates != nil {
+		root, left, right = &candidates[0], &candidates[1], &candidates[2]
+		left^, right^ = {}, {}
+	}
+	bound := certify(&p, prices(&p, &split, root))
 	// For binary transfer x, certify gain - M*x and gain + M*x.
 	// The first bounds gain when x=0, the second minus M when x=1.
 	// A fractional dictionary entry only suggests which transfer to price.
 	if bound > 0 && split >= 0 {
 		gain := p.moves[split].gain
 		p.moves[split].gain -= MAX_GAIN
-		without := certify(&p, prices(&p))
+		without := certify(&p, prices(&p, nil, left))
 		p.moves[split].gain = gain + MAX_GAIN
-		with_move := certify(&p, prices(&p)) - MAX_GAIN
+		with_move := certify(&p, prices(&p, nil, right)) - MAX_GAIN
 		bound = min(bound, max(without, with_move))
 	}
 	return i32(min(bound, MAX_GAIN))
