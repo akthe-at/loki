@@ -49,6 +49,46 @@ py=$(uv run --no-project -p 3.13 --with ortools==9.15.6755 python -c 'import sys
 "$py" benchmarks/roster/trade_report.py build/repairs > build/repairs.csv
 ```
 
+### Screening targeted repairs
+
+The opt-in `loki-bound`, `matched-bound` and `native-bound` arms use the same sampling, model, hints and solve cap as their unscreened counterparts. They support up to four physicians and 32 released shifts. Build the private benchmark helper separately. The original arms work without it.
+
+```sh
+source scripts/env.sh
+export ZIG_GLOBAL_CACHE_DIR="$PWD/build/zig-cache"
+scripts/roster-bench.sh tiny build/screen-tiny
+odin build benchmarks/roster/screen -build-mode:dll -o:speed -out:build/ed-screen.so
+odin test benchmarks/roster/screen
+roster_python() { uv run --no-project -p 3.13 --with ortools==9.15.6755 python "$@"; }
+roster_python -m unittest discover -s benchmarks/roster
+
+bench=benchmarks/roster/trade_bench.py
+report=benchmarks/roster/trade_report.py
+roster_python "$bench" build/screen-a 9301 9302 9303 --batch \
+  --arms loki loki-bound matched matched-bound native native-bound
+roster_python "$bench" build/screen-b 9303 9302 9301 --batch \
+  --arms native-bound native matched-bound matched loki-bound loki
+roster_python "$report" build/screen-{a,b} > build/screen.csv
+roster_python "$report" --audit build/screen-{a,b} > build/screen-audit.csv
+roster_python "$report" --audit --frozen 100 build/screen-{a,b} > build/screen-frozen.csv
+```
+
+For each released shift, keep the incumbent or transfer it to one eligible, available team member with enough rest from fixed work. Write each transfer's original preference gain as `g` and its indicator as `x`. Changes in hours, shifts, nights and weekends must fit the slack to **both** endpoints of each physician's fair bands. Weekly slack and pairs of conflicting assignments give more inequalities. Each row of `Ax <= b` measures changes from a checked incumbent. Giving up work frees capacity.
+
+For any nonnegative integer row prices `y` and scale `S = 65536`, every legal reassignment satisfies
+
+```text
+S * gain <= b'y + (S*g - A'y)'x
+         <= b'y + sum over shifts of max(0, best residual transfer gain)
+```
+
+The last step allows at most one transfer per shift. Divide by S and round down since points are integral. The helper uses at most 100 floating-point pivots to suggest prices, then recomputes the inequality from the original integer rows using 128-bit arithmetic. Missing rows, early termination or poor prices can leave a looser bound. **Only a certified zero skips the repair.** The solver sees the full unchanged repair model otherwise.
+
+Replay regenerates screened releases and checks their bounds. It independently checks all returned assignments, including rejected and late proposals. `screened` counts on-time skips separately from solver calls (`trials`) and local proofs (`optimal`). `screen_ms` includes every check, even a late one. `wins_per_s` divides on-time improving repairs by the full budget. `elapsed_ms` includes shared construction and adapter teardown. Validation and saving logs are offline.
+
+- `--audit` replays unscreened targeted arms and times four bounds on the same on-time releases. These use eligibility and leave, then fixed rest, then workload prices, then weekly and pair compatibility. `caught / no_gain` measures recall among solver-proven zero gains. `tight / proofs` measures exact bounds among proven optima. Any bound below a returned gain fails verification.
+- `--audit --frozen N` holds the starting roster fixed and solves all N releases per seed with all three backends, including would-be skips. Compare `avoided_ms` (observed model and solve time on skipped releases) with `screen_ms` (all checks). `confirmed` counts would-be skips independently proved optimal by that backend. Overlapping frozen gains cannot be added to a single roster.
+
 ### Preference exchanges
 
 `champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.
