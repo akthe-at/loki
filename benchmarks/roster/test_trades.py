@@ -156,5 +156,60 @@ class TradeTest(unittest.TestCase):
                 bound.return_value = 1
                 self.assertEqual(step(*args), ([], "unknown", None))
                 solve.assert_called_once_with(
-                    s, [0, 1], {1}, arm.removesuffix("-bound"), Path(), 12, None
+                    s, [0, 1], {1}, arm.split("-", 1)[0], Path(), 12, None
                 )
+
+    def test_cached_ranking(self) -> None:
+        """Release membership and the random stream survive ownership changes."""
+        from random import Random
+
+        case = ed.generate(9301)
+        s = workload.Schedule(case, case["greedy"], workload.targets(case))
+        scores = trades.available_points(s)
+        for i, row in enumerate(scores):
+            self.assertEqual(
+                {p for p, value in enumerate(row) if value >= 0}, s.eligible[i]
+            )
+        baseline = Random(1)  # noqa: S311 - deterministic reference
+        ranked = Random(1)  # noqa: S311 - identical stream
+        changed = ed.exchange(case)
+        self.assertNotEqual(changed, s.roster)
+        for roster in (case["greedy"], changed):
+            for i, p in enumerate(roster):
+                if p != s.roster[i]:
+                    s.move(i, p)
+            for count in range(1, 9):
+                for _ in range(12):
+                    self.assertEqual(
+                        trades.select(s, baseline, 4, count, targeted=True),
+                        trades.select(
+                            s, ranked, 4, count, targeted=True, scores=scores
+                        ),
+                    )
+                self.assertEqual(baseline.getstate(), ranked.getstate())
+
+    def test_partial_sampling(self) -> None:
+        """A cutoff tie can select either job. All unselected jobs remain eligible."""
+        from random import Random
+
+        # Owner 2 scores zero except on job 5. The only eligible alternative
+        # for job 5 scores three, so its gain is zero.
+        team = [0, 1, 2, 3]
+        scores = [[v, -1, 0, 0] for v in (3, 2, 2, 1, 0)] + [[3, -1, 3, -1]]
+        jobs = list(range(len(scores)))
+        rng = Random(5)  # noqa: S311 - fixed sample of both tie outcomes
+        outcomes = set()
+        for _ in range(200):
+            selected = trades._ranked(
+                jobs.copy(), 2, team, scores, rng, 4, partial=True
+            )
+            self.assertEqual(len(set(selected)), 4)
+            self.assertEqual(selected[0], 0)
+            self.assertIn(selected[1], (1, 2))
+            outcomes.add(frozenset(selected))
+        self.assertEqual(len(outcomes), 9)
+        for count in (1, 3, 6, 8):
+            selected = trades._ranked(
+                jobs.copy(), 2, team, scores, rng, count, partial=True
+            )
+            self.assertEqual(len(set(selected)), min(count, len(jobs)))
