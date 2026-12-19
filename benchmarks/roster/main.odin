@@ -158,6 +158,10 @@ run_trial :: proc(n: int) {
 		}
 		switch os.args[10] {
 		case "default":
+		case "priority-guided":
+			s.prioritize_hints = true
+			s.lp_root = .Full_Guided
+			s.linearization_level = 2
 		case "priority", "priority-direct":
 			s.prioritize_hints = true
 			if os.args[10] == "priority-direct" {s.linearization_level = 0}

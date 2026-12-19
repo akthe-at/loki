@@ -28,7 +28,8 @@ TIES = SPREAD + tuple(f"{arm}-churn" for arm in SOLVERS)
 ANCHORED = tuple(
     f"{arm}-{policy}" for arm in SOLVERS for policy in ("open", "scarce", "return")
 )
-PRICED = tuple(f"{arm}-priced" for arm in SOLVERS)
+GUIDED = "loki-priced-guided"
+PRICED = (*(f"{arm}-priced" for arm in SOLVERS), GUIDED)
 RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES + ANCHORED + PRICED
 SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
 COMPACT = FAST + SPLIT
@@ -75,13 +76,14 @@ def step(
         )
     if arm == "bundle":
         return trades.bundle(s, *team[:2]), "pass", None
+    options = {"suggestion": {}} if arm == GUIDED else {}
     if arm in SCREENED:
         event["select_s"] = now() - before
         before = now()
         source = None
         if arm in RECOVER:
             require(index is not None, "missing recovery index")
-            bound, changes, source = index.recover(team, released)
+            bound, changes, source = index.recover(team, released, **options)
         elif index is not None:
             bound = index.priced(team, released, split=arm in SPLIT)
         else:
@@ -94,7 +96,14 @@ def step(
             return _recovered(s, arm, released, changes, bound, source, event)
         arm = arm.split("-", 1)[0]
     return trades.repair(
-        s, team, released, "loki" if arm == "random" else arm, root, ms, worker
+        s,
+        team,
+        released,
+        "loki" if arm == "random" else arm,
+        root,
+        ms,
+        worker,
+        **options,
     )
 
 
@@ -203,7 +212,9 @@ def trial(
     end = begin + args.seconds - setup
     use_batch = args.batch and (arm.startswith("loki") or arm == "random")
     with (
-        trades.batch(args.root, args.ms, direct=arm.endswith("-direct"))
+        trades.batch(
+            args.root, args.ms, direct=arm.endswith("-direct"), guided=arm == GUIDED
+        )
         if use_batch
         else nullcontext() as worker
     ):

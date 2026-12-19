@@ -231,7 +231,11 @@ def _limits(s: workload.Schedule, p: int, fixed: set, work: list, pairs: list) -
     return rows
 
 
-def _command(root: Path, ms: int, n: str, *, direct: bool) -> list:
+def _command(
+    root: Path, ms: int, n: str, *, direct: bool, guided: bool = False, work: float = 0
+) -> list:
+    require(not (guided and direct), "guided repairs require LP")
+    strategy = "priority-direct" if direct else "priority"
     return [
         str(runner.BINARY),
         str(root / "repair.opb"),
@@ -242,16 +246,18 @@ def _command(root: Path, ms: int, n: str, *, direct: bool) -> list:
         "default",
         "portfolio",
         "-",
-        "0",
-        "priority-direct" if direct else "priority",
+        str(work),
+        "priority-guided" if guided else strategy,
         "-",
         str(root / "repair.hints"),
     ]
 
 
-def batch(root: Path, ms: int, *, direct: bool) -> subprocess.Popen:
+def batch(
+    root: Path, ms: int, *, direct: bool, guided: bool = False, work: float = 0
+) -> subprocess.Popen:
     """Start a resident adapter. Closing stdin ends the request loop."""
-    cmd = _command(root, ms, "batch", direct=direct)
+    cmd = _command(root, ms, "batch", direct=direct, guided=guided, work=work)
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)  # noqa: S603
 
 
@@ -261,6 +267,8 @@ def loki(
     ms: int,
     *,
     direct: bool = False,
+    guided: bool = False,
+    telemetry: dict | None = None,
     worker: subprocess.Popen | None = None,
 ) -> tuple:
     """Use the existing speed-built championship adapter with hint priority."""
@@ -284,7 +292,7 @@ def loki(
     )
     hint.write_text(" ".join(str(x + 1) for x in hints))
     if worker is None:
-        cmd = _command(root, ms, str(len(pairs)), direct=direct)
+        cmd = _command(root, ms, str(len(pairs)), direct=direct, guided=guided)
         raw = subprocess.check_output(cmd, text=True)  # noqa: S603 - local championship binary
     else:
         worker.stdin.write(len(pairs).to_bytes(4, "little"))
@@ -296,6 +304,8 @@ def loki(
                 break
         raw = b"".join(lines).decode()
     stats, _, bits, cost, bound = runner.decode(raw)
+    if telemetry is not None:
+        telemetry.update(stats)
     return stats["status"], [x - 1 for x in bits or []], -cost, -bound
 
 
@@ -349,6 +359,9 @@ def repair(
     root: Path,
     ms: int,
     worker: subprocess.Popen | None = None,
+    *,
+    suggestion: dict | None = None,
+    telemetry: dict | None = None,
 ) -> tuple:
     """Solve one neighborhood and return changes, status and local gain bound."""
     problem = model(s, team, released)
@@ -357,8 +370,24 @@ def repair(
     direct = arm.endswith("-direct")
     arm = arm.removesuffix("-direct")
     if arm == "loki":
+        if suggestion is not None:
+            # The rounded LP assignment may be infeasible. It influences only
+            # search order, never the incumbent score or the feasible set.
+            preferred = [
+                x
+                for x, (i, p) in enumerate(pairs)
+                if suggestion.get(i, s.roster[i]) == p
+            ]
+            require(len(preferred) == len(released), "invalid repair hint")
+            problem = pairs, weights, preferred, problem[3]
         status, bits, score, bound = loki(
-            problem, root, ms, direct=direct, worker=worker
+            problem,
+            root,
+            ms,
+            direct=direct,
+            worker=worker,
+            guided=suggestion is not None,
+            telemetry=telemetry,
         )
     else:
         status, bits, score, bound = cp(
