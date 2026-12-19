@@ -18,6 +18,7 @@ import trades
 import workload
 from checks import require
 from trade_bench import (
+    ANCHORED,
     INDEXED,
     PARTIAL,
     RANKED,
@@ -49,8 +50,11 @@ def replay(root: Path, row: dict) -> dict:
     result = verify(case, start, arm, events, row["seconds"])
     require(all(row[k] == v for k, v in result.items()), "result mismatch")
     stats = result["stats"]
-    if arm in SCREENED:
+    opportunities = (
         _replay_screens(case, start, bands, row, events)
+        if arm in SCREENED
+        else Counter()
+    )
 
     def gain(t: float) -> int | None:
         if t < row["setup"]:
@@ -115,6 +119,20 @@ def replay(root: Path, row: dict) -> dict:
         "full_weeks": sum(n == case["weekly"] for n in weeks.values()),
         "reassignments": sum(len(e["changes"]) for e in accepted),
         "final_changes": sum(p != q for p, q in zip(start, final, strict=True)),
+        **{
+            k: opportunities[k]
+            for k in (
+                "targets",
+                "few_options",
+                "transfers",
+                "returns",
+                "exchanges",
+                "upgrades",
+                "scarce_upgrades",
+                "initial_scarce",
+                "scarce_gain",
+            )
+        },
         "screen_ms": round(sum(e.get("screen_s", 0) for e in events) * 1000, 3),
         "index_ms": round(sum(e.get("index_s", 0) for e in events) * 1000, 3),
         "select_ms": (
@@ -129,15 +147,71 @@ def replay(root: Path, row: dict) -> dict:
     }
 
 
+def _options(s: workload.Schedule, i: int) -> set[int]:
+    """Recount compatible improvements without consulting the selector cache."""
+    occupied = {s.roster[j] for j in s.conflicts[i]}
+    return {
+        q
+        for q in s.eligible[i] - occupied
+        if s.points[i][q] > s.points[i][s.roster[i]]
+        and s.weeks[q][s.week[i]] < s.case["weekly"]
+    }
+
+
+def _record_target(
+    s: workload.Schedule, released: set, e: dict, stats: Counter
+) -> None:
+    """Count on-time proposals and distinguish requested from realized trades."""
+    changes = dict(e["changes"]) if e["gain"] > 0 else {}
+    if e.get("target"):
+        i, q, n, back = e["target"]
+        choices = _options(s, i)
+        require(
+            i in released and q in choices and n == len(choices),
+            "invalid scarcity target",
+        )
+        stats["targets"] += 1
+        stats["few_options"] += n <= 3
+        stats["transfers"] += changes.get(i) == q
+        if back is not None:
+            p = s.roster[i]
+            require(
+                back in released
+                and s.roster[back] == q
+                and s.attrs[i] == s.attrs[back]
+                and s.fits(p, back, i),
+                "invalid return job",
+            )
+            stats["returns"] += 1
+            stats["exchanges"] += changes.get(i) == q and changes.get(back) == p
+    for j, r in changes.items():
+        if s.points[j][r] > s.points[j][s.roster[j]]:
+            stats["upgrades"] += 1
+            stats["scarce_upgrades"] += 1 <= len(_options(s, j)) <= 3
+
+
 def _replay_screens(
     case: dict, start: list, bands: list, row: dict, events: list
-) -> None:
+) -> Counter:
     """Rebuild each bound and any subsequent choice between tied optima."""
     arm = row["arm"]
     index = None
+    opportunities = Counter()
+    scarce = None
     for s, team, released, e in releases(case, start, bands, row, events):
+        if scarce is None:
+            scarce = {i for i in range(len(start)) if 1 <= len(_options(s, i)) <= 3}
+            opportunities["initial_scarce"] = len(scarce)
         bound = screening.priced(s, team, released, calendar=True, split=arm in SPLIT)
         require(bound == e["screen_ub"], "screen replay mismatch")
+        if e["t"] <= row["seconds"]:
+            _record_target(s, released, e, opportunities)
+            if e["gain"] > 0:
+                opportunities["scarce_gain"] += sum(
+                    s.points[i][q] - s.points[i][s.roster[i]]
+                    for i, q in e["changes"]
+                    if i in scarce
+                )
         if arm in RECOVER and bound:
             if index is None:
                 index = screening.Index(s, trades.available_points(s))
@@ -158,6 +232,8 @@ def _replay_screens(
                 "recovery replay mismatch",
             )
 
+    return opportunities
+
 
 def releases(
     case: dict, start: list, bands: list, row: dict, events: list
@@ -167,18 +243,27 @@ def releases(
     rng = Random(row.get("sample_seed", 1))  # noqa: S311 - selection replay
     arm = row["arm"]
     scores = trades.available_points(s) if arm in INDEXED else None
+    scarcity = (
+        trades.Scarcity(s, scores, policy=arm.split("-")[1])
+        if arm in ANCHORED
+        else None
+    )
     reference = Random(row.get("sample_seed", 1)) if arm in RANKED else None  # noqa: S311 - exact baseline
     size, count = row["size"], row["count"]
     for e in events:
-        team, released = trades.select(
-            s,
-            rng,
-            size,
-            count,
-            targeted=True,
-            scores=scores,
-            partial=arm in PARTIAL,
-        )
+        if scarcity is not None:
+            team, released, target = scarcity.select(rng, count)
+            require(target == e["target"], "scarcity target drift")
+        else:
+            team, released = trades.select(
+                s,
+                rng,
+                size,
+                count,
+                targeted=True,
+                scores=scores,
+                partial=arm in PARTIAL,
+            )
         if reference is not None:
             expected = trades.select(s, reference, size, count, targeted=True)
             require((team, released) == expected, "ranking changed release")

@@ -1,9 +1,11 @@
 """Scarcity is a sampling preference. The full repair model still decides ownership."""
 
 import unittest
+from collections import Counter
 from random import Random
 from unittest.mock import patch
 
+import trade_report
 import trades
 import workload
 
@@ -84,6 +86,23 @@ class ScarcityTest(unittest.TestCase):
         _, released, choice = selector.select(Random(3), 1)  # noqa: S311
         self.assertEqual(choice, [1, 2, 1, 2])
         self.assertTrue({1, 2} <= released)
+
+    def test_target_audit(self) -> None:
+        """Recount options and distinguish nominations from accepted exchanges."""
+        s = fixture()
+        s.move(5, 2)
+        stats = Counter()
+        event = {"target": [1, 2, 1, 5], "gain": 0, "changes": []}
+        trade_report._record_target(s, {1, 5}, event, stats)
+        event.update(gain=2, changes=[[1, 2], [5, 1]])
+        trade_report._record_target(s, {1, 5}, event, stats)
+        self.assertEqual(stats["returns"], 2)
+        self.assertEqual(stats["transfers"], 1)
+        self.assertEqual(stats["exchanges"], 1)
+        self.assertEqual(stats["upgrades"], 2)
+        event["target"][2] = 2
+        with self.assertRaisesRegex(ValueError, "invalid scarcity target"):
+            trade_report._record_target(s, {1, 5}, event, stats)
 
     def test_fallback(self) -> None:
         """An empty sample uses the standard partial release with no pins."""

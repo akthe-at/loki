@@ -24,7 +24,10 @@ RANKED = tuple(f"{arm}-ranked" for arm in SOLVERS)
 FAST = tuple(f"{arm}-fast" for arm in SOLVERS)
 SPREAD = tuple(f"{arm}-spread" for arm in SOLVERS)
 TIES = SPREAD + tuple(f"{arm}-churn" for arm in SOLVERS)
-RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES
+ANCHORED = tuple(
+    f"{arm}-{policy}" for arm in SOLVERS for policy in ("open", "scarce", "return")
+)
+RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES + ANCHORED
 SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
 COMPACT = FAST + SPLIT
 PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS) + COMPACT
@@ -45,6 +48,7 @@ def step(
     event: dict,
     scores: list[list[int]] | None = None,
     index: screening.Index | None = None,
+    scarcity: trades.Scarcity | None = None,
 ) -> tuple:
     """Return proposed changes plus local solve status and possible gain."""
     if arm == "neutral":
@@ -55,20 +59,22 @@ def step(
         jobs = rng.sample(range(len(s.roster)), 45)
         return trades.cycles(s, jobs, 3 if arm == "three" else 4), "pass", None
     before = now()
-    team, released = trades.select(
-        s,
-        rng,
-        size,
-        count,
-        targeted=arm != "random",
-        scores=scores,
-        partial=arm in PARTIAL,
-    )
-    if arm in SCREENED:
-        event["select_s"] = now() - before
+    if scarcity is not None:
+        team, released, event["target"] = scarcity.select(rng, count)
+    else:
+        team, released = trades.select(
+            s,
+            rng,
+            size,
+            count,
+            targeted=arm != "random",
+            scores=scores,
+            partial=arm in PARTIAL,
+        )
     if arm == "bundle":
         return trades.bundle(s, *team[:2]), "pass", None
     if arm in SCREENED:
+        event["select_s"] = now() - before
         before = now()
         source = None
         if arm in RECOVER:
@@ -178,6 +184,11 @@ def trial(
     before = now()
     scores = trades.available_points(s) if arm in INDEXED else None
     index = screening.Index(s, scores) if arm in COMPACT else None
+    scarcity = (
+        trades.Scarcity(s, scores, policy=arm.split("-")[1])
+        if arm in ANCHORED
+        else None
+    )
     index_s = now() - before
     rng = Random(args.sample_seed)  # noqa: S311 - repeatable sampling
     events = []
@@ -202,6 +213,7 @@ def trial(
                 event,
                 scores,
                 index,
+                scarcity,
             )
             if arm == "neutral":
                 gain = sum(s.points[i][p] - s.points[i][start[i]] for i, p in changes)

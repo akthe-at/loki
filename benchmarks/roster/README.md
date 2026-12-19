@@ -189,6 +189,36 @@ roster_python "$report" build/tie-{a,b} > build/tie-live.csv
 
 `tie_ms` includes all tie-breaking time, even for late proposals. `retied` counts changed decisions on time. `churn_delta` and `full_delta` sum the local differences against the original recovery at each decision on that same trajectory. Negative values mean fewer changed shifts or fewer weeks at capacity. `reassignments` counts every accepted ownership change, including repeated changes to a shift. `final_changes` compares the final roster with the fair start and `full_weeks` counts physician-weeks at capacity in the final roster.
 
+### Targeting scarce preference improvements
+
+Three opt-in arms change which shifts and physicians enter the ordinary `-recover` release. They use the same indexed screening certificate, checked recovery, four physicians and fixed 12 ms solver fallback. No assignment is forced. A rank or an empty set of alternatives cannot justify skipping a solve.
+
+Sample 12 shifts. For each, count other physicians who would score strictly higher on that shift, are eligible and available, have room that week and have enough rest from their current assignments. Counts are cached only while the roster stays unchanged. This is a heuristic for choosing the team. A transfer might still need compensating work to preserve fair workloads. A blocked physician might become available after other shifts move.
+
+| Suffix | Choice among sampled shifts with at least one alternative |
+|---|---|
+| `-open` | Lowest incumbent score. |
+| `-scarce` | Fewest alternatives, then lowest incumbent score. |
+| `-return` | Same choice as `-scarce`, plus a compensating shift when available. |
+
+Break remaining ties by sample order. Choose a recipient uniformly from the alternatives, then sample two other physicians. Use the partial sampler and ensure the target is released, replacing the last pick for its owner if necessary. If no sampled shift qualifies, use ordinary partial selection. The return variant also releases a shift owned by the recipient with identical hours, night and weekend contributions that the original owner could take in exchange. Maximize the return shift's preference change, then take the lowest ID. It displaces at most one pick, without changing the random draws. The solver can use either, both or neither side of this exchange.
+
+After building the helper and defining `roster_python` above, run from the repository root with fresh directories.
+
+```sh
+bench=benchmarks/roster/trade_bench.py
+report=benchmarks/roster/trade_report.py
+roster_python "$bench" build/sc-a 159701 159702 159703 --batch --sample-seed 1 \
+  --arms loki-recover matched-scarce native-return loki-open loki-scarce \
+  matched-return native-recover loki-return matched-recover native-scarce
+roster_python "$bench" build/sc-b 159703 159702 159701 --batch --sample-seed 17 \
+  --arms native-scarce matched-recover loki-return native-recover matched-return \
+  loki-scarce loki-open native-return matched-scarce loki-recover
+roster_python "$report" build/sc-{a,b} > build/sc-live.csv
+```
+
+Replay independently recounts the on-time targets without the selector cache. `targets` counts nominated shifts and `few_options` counts those with one to three alternatives. `transfers` counts accepted transfers to the nominated physician. `returns` counts nominated compensating shifts and `exchanges` counts accepted moves using both nominated transfers. `upgrades` counts individual shifts gaining points in accepted repairs. `scarce_upgrades` restricts that count to shifts with one to three alternatives immediately before the repair. To compare the **same shifts** across trajectories, use `scarce_gain`, the net preference change including losses on the `initial_scarce` shifts with one to three alternatives at the common fair start. These metrics are for screened arms.
+
 ### Preference exchanges
 
 `champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.
