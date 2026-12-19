@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 from random import Random
 
+import durations
 import ed
 import projection
 import runner
@@ -233,12 +234,28 @@ def _limits(s: workload.Schedule, p: int, fixed: set, work: list, pairs: list) -
 
 
 def _command(
-    root: Path, ms: int, n: str, *, direct: bool, guided: bool = False, work: float = 0
+    root: Path,
+    ms: int,
+    n: str,
+    *,
+    direct: bool,
+    guided: bool = False,
+    work: float = 0,
+    tree: bool = False,
 ) -> list:
     require(not (guided and direct), "guided repairs require LP")
     strategy = "priority-direct" if direct else "priority"
+    binary = runner.BINARY
+    if tree:
+        require(
+            not (guided or direct or work),
+            "tree requires a wall limit and incumbent hints",
+        )
+        binary = binary.with_name("roster-tree")
+        require(binary.exists(), "build the experimental roster-tree adapter")
+        strategy = "binary-tree"
     return [
-        str(runner.BINARY),
+        str(binary),
         str(root / "repair.opb"),
         str(ms),
         "1",
@@ -255,10 +272,18 @@ def _command(
 
 
 def batch(
-    root: Path, ms: int, *, direct: bool, guided: bool = False, work: float = 0
+    root: Path,
+    ms: int,
+    *,
+    direct: bool,
+    guided: bool = False,
+    work: float = 0,
+    tree: bool = False,
 ) -> subprocess.Popen:
     """Start a resident adapter. Closing stdin ends the request loop."""
-    cmd = _command(root, ms, "batch", direct=direct, guided=guided, work=work)
+    cmd = _command(
+        root, ms, "batch", direct=direct, guided=guided, work=work, tree=tree
+    )
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)  # noqa: S603
 
 
@@ -269,6 +294,7 @@ def loki(
     *,
     direct: bool = False,
     guided: bool = False,
+    tree: bool = False,
     telemetry: dict | None = None,
     worker: subprocess.Popen | None = None,
 ) -> tuple:
@@ -295,7 +321,9 @@ def loki(
     )
     hint.write_text(" ".join(str(x + 1) for x in hints))
     if worker is None:
-        cmd = _command(root, ms, str(len(pairs)), direct=direct, guided=guided)
+        cmd = _command(
+            root, ms, str(len(pairs)), direct=direct, guided=guided, tree=tree
+        )
         raw = subprocess.check_output(cmd, text=True)  # noqa: S603 - local championship binary
     else:
         worker.stdin.write(len(pairs).to_bytes(4, "little"))
@@ -365,6 +393,7 @@ def _loki_repair(
     *,
     direct: bool,
     project: bool,
+    tree: bool,
 ) -> tuple:
     pairs, weights, _, _ = problem
     if suggestion is not None:
@@ -386,6 +415,7 @@ def _loki_repair(
         direct=direct,
         worker=worker,
         guided=suggestion is not None,
+        tree=tree,
         telemetry=telemetry,
     )
     if reduced and status in ("optimal", "feasible"):
@@ -410,11 +440,14 @@ def repair(
 ) -> tuple:
     """Solve one neighborhood and return changes, status and local gain bound."""
     problem = model(s, team, released)
+    if arm.endswith("-counts"):
+        arm = arm.removesuffix("-counts")
+        problem[3].extend(durations.bounds(s, team, released, problem[0]))
     pairs, weights, hints, _ = problem
     start = sum(weights[x] for x in hints)
     direct = arm.endswith("-direct")
     arm = arm.removesuffix("-direct")
-    if arm == "loki":
+    if arm in ("loki", "tree"):
         status, bits, score, bound = _loki_repair(
             problem,
             s,
@@ -424,7 +457,8 @@ def repair(
             suggestion,
             telemetry,
             direct=direct,
-            project=project,
+            project=project or arm == "tree",
+            tree=arm == "tree",
         )
     else:
         status, bits, score, bound = cp(

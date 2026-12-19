@@ -94,7 +94,15 @@ class ScreeningTest(unittest.TestCase):
 
     def test_recovery(self) -> None:
         """Only a checked bound match can replace a positive-bound solve."""
-        from trade_bench import GUIDED, PROJECTED, RECOVER, check_bounds, step
+        from trade_bench import (
+            COUNTS,
+            GUIDED,
+            PROJECTED,
+            RECOVER,
+            TREE,
+            check_bounds,
+            step,
+        )
 
         case = tiny()
         bands = [[(9, 9), (1, 1), (0, 0), (0, 0)]] * 4
@@ -124,11 +132,14 @@ class ScreeningTest(unittest.TestCase):
                 select.return_value = (team, set(team))
                 with patch("screening.attains", return_value=False):
                     self.assertEqual(step(*args, index=index), ([], "unknown", None))
+                backend = (
+                    "tree" if arm in (TREE, "loki-priced-counts") else arm.split("-")[0]
+                )
                 repair.assert_called_once_with(
                     s,
                     team,
                     set(team),
-                    arm.split("-")[0],
+                    backend + "-counts" if arm in COUNTS else backend,
                     Path(),
                     12,
                     None,

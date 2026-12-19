@@ -54,7 +54,13 @@ class Comparison:
     """Keep the incumbent fixed and the adapter processes warm across releases."""
 
     def __init__(
-        self, data: dict, scratch: Path, stack: ExitStack, *, projected: bool = False
+        self,
+        data: dict,
+        scratch: Path,
+        stack: ExitStack,
+        *,
+        projected: bool = False,
+        tree: bool = False,
     ) -> None:
         """Rebuild the common start and verify the original roster."""
         case = ed.generate(data["seed"])
@@ -75,6 +81,8 @@ class Comparison:
         self.arms = ["loki", "guided", "matched", "native"]
         if projected:
             self.arms.append("projected")
+        if tree:
+            self.arms.extend(("tree", "tree-counts", "matched-counts", "native-counts"))
 
     def fallback(self, directory: Path, data: dict) -> Iterator[tuple]:
         """Freeze the original Loki trajectory before each on-time fallback solve."""
@@ -98,9 +106,12 @@ class Comparison:
         """Measure through result decoding, then verify the complete assignment."""
         arm, ms, work = trial
         guided = arm in ("guided", "projected")
-        if (arm == "loki" or guided) and trial not in self.workers:
+        tree = arm in ("tree", "tree-counts")
+        if (arm == "loki" or guided or tree) and trial not in self.workers:
             self.workers[trial] = self.stack.enter_context(
-                trades.batch(self.scratch, ms, direct=False, guided=guided, work=work)
+                trades.batch(
+                    self.scratch, ms, direct=False, guided=guided, work=work, tree=tree
+                )
             )
         stats = {}
         begin = perf_counter()
@@ -204,6 +215,7 @@ def diagnose(
     sweep: bool,
     fallback: bool = False,
     projected: bool = False,
+    tree: bool = False,
 ) -> Iterator[dict]:
     """Use private scratch files, leaving each input directory untouched."""
     for path in sorted(directory.glob("[0-9]*.json")):
@@ -212,7 +224,9 @@ def diagnose(
         data = json.loads(path.read_text())
         require(data["size"] == 4 and 1 <= data["count"] <= 8, "unsupported release")
         with TemporaryDirectory() as tmp, ExitStack() as stack:
-            comparison = Comparison(data, Path(tmp), stack, projected=projected)
+            comparison = Comparison(
+                data, Path(tmp), stack, projected=projected, tree=tree
+            )
             stream = (
                 comparison.fallback(directory, data)
                 if fallback
@@ -252,6 +266,11 @@ if __name__ == "__main__":
         action="store_true",
         help="also eliminate fixed and binary choices in guided Loki",
     )
+    parser.add_argument(
+        "--tree",
+        action="store_true",
+        help="compare the LP tree and duration bounds across backends",
+    )
     args = parser.parse_args()
     if args.frozen < 1:
         parser.error("expected a positive release count")
@@ -263,6 +282,7 @@ if __name__ == "__main__":
             sweep=args.sweep,
             fallback=args.fallback,
             projected=args.projected,
+            tree=args.tree,
         ):
             if writer is None:
                 writer = csv.DictWriter(

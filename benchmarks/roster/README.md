@@ -283,6 +283,41 @@ By default the diagnostic draws a fixed number of priced releases from each unch
 
 `--sweep` revisits the baseline Loki misses at 2, 5, 12, 25, 50 and 100 ms, reusing the baseline result at its existing limit. Separate deterministic trials use 0.005, 0.017 and 0.05 units of Loki work with the wall limit disabled. These conditional trials describe the difficult subset. They do not estimate unconditional success rates. Solver telemetry includes first reported solution, conflicts, decisions, LP and root time and deterministic work. LP times in nanoseconds are included in solve time. Gains on overlapping frozen releases cannot be added to a roster.
 
+### Experimental LP tree and duration bounds
+
+The optional tree uses a separate benchmark binary. Build both adapters and the ED screen from the repository root. Use fresh directories, the Python environment above and one solver worker.
+
+```sh
+source scripts/env.sh
+export ZIG_GLOBAL_CACHE_DIR="$PWD/build/zig-cache"
+scripts/roster-bench.sh tiny build/tree-tiny
+odin build benchmarks/roster/screen -build-mode:dll -o:speed -out:build/ed-screen.so
+odin build benchmarks/roster -define:LOKI_EXPERIMENTAL_PB=true -o:speed -out:build/roster-tree
+bench=benchmarks/roster/trade_bench.py
+diag=benchmarks/roster/repair_diagnostics.py
+roster_python "$bench" build/tree-a 233901 233902 233903 --batch \
+  --arms loki-priced loki-priced-counts matched-priced native-priced
+roster_python "$bench" build/tree-b 233903 233902 233901 --batch --sample-seed 17 \
+  --arms native-priced matched-priced loki-priced-counts loki-priced
+roster_python "$diag" --tree --projected build/tree-{a,b} > build/tree-fixed.csv
+roster_python "$diag" --tree --projected --fallback --frozen 50 build/tree-{a,b} > build/tree-stream.csv
+roster_python benchmarks/roster/trade_report.py build/tree-{a,b} > build/tree-live.csv
+roster_python -m unittest discover -s benchmarks/roster
+```
+
+The selector, scoring, screen, fair start and 12 ms solver cap are unchanged. The frozen comparison includes the original matched and native CP-SAT controls. The additional arms are as follows.
+
+| Live | Diagnostic | Model and search |
+|---|---|---|
+| `loki-priced-tree` | `tree` | Exact projection, checked incumbent hints, LP tree |
+| `loki-priced-counts` | `tree-counts` | Same plus duration bounds |
+| `matched-priced-counts` | `matched-counts` | Linear CP-SAT with duration bounds |
+| `native-priced-counts` | `native-counts` | Native CP-SAT with duration bounds |
+
+The experimental build uses Loki's bounded dual simplex for small single-objective Boolean OPBs. It reuses the basis between nodes of one repair. Each integer row is divided by its coefficient gcd, rounding its upper bound down. The slack of the resulting inequality is also integral. A fractional slack can split all assignments into two exhaustive sets by rounding down and rounding up. Otherwise branch on a Boolean. Only integer checks of scaled dual multipliers, original formula evaluation and exhaustive branching establish a proof. Each accepted witness must satisfy the parsed model. The projected solution is reconstructed and checked on the original roster. A timeout keeps the best witness and a conservative bound. The experimental tree uses wall time only. Its LP work counter excludes the integer checks. The normal solver handles models above 128 variables or 256 rows.
+
+For the duration bounds, let a physician take `a` short, `b` regular and `c` long released shifts. The total is `n = a + b + c` and the hours are `9*n + 3*(c - a)`. Enumerate triples respecting the residual workload bands, hard hours, hard shift limit and number of available assignments in each length. Join the four physicians in pairs and keep triples participating in a partition of all released duration totals. For each nonempty subset of lengths, bound that physician's assignments by the minimum and maximum count across the surviving triples. Every feasible roster supplies a partition, so these redundant rows preserve all feasible assignments. Calendar, night, weekend and eligibility constraints remain in the model. The bounds are omitted for other durations or team sizes. Time for computing them counts toward both live time and diagnostic elapsed time.
+
 ### Preference exchanges
 
 `champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.

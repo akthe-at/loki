@@ -30,7 +30,14 @@ ANCHORED = tuple(
 )
 GUIDED = "loki-priced-guided"
 PROJECTED = "loki-priced-projected"
-PRICED = (*(f"{arm}-priced" for arm in SOLVERS), GUIDED, PROJECTED)
+TREE = "loki-priced-tree"
+COUNTS = {
+    "loki-priced-counts": "tree-counts",
+    "matched-priced-counts": "matched-counts",
+    "native-priced-counts": "native-counts",
+}
+TREE_ARMS = (TREE, "loki-priced-counts")
+PRICED = (*(f"{arm}-priced" for arm in SOLVERS), GUIDED, PROJECTED, TREE, *COUNTS)
 RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES + ANCHORED + PRICED
 SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
 COMPACT = FAST + SPLIT
@@ -96,7 +103,7 @@ def step(
             return [], "screened", 0
         if source is not None:
             return _recovered(s, arm, released, changes, bound, source, event)
-        arm = arm.split("-", 1)[0]
+        arm = "tree" if arm == TREE else COUNTS.get(arm, arm.split("-", 1)[0])
     return trades.repair(
         s,
         team,
@@ -220,6 +227,7 @@ def trial(
             args.ms,
             direct=arm.endswith("-direct"),
             guided=arm in (GUIDED, PROJECTED),
+            tree=arm in TREE_ARMS,
         )
         if use_batch
         else nullcontext() as worker
