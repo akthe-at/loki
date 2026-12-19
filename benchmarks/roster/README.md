@@ -39,6 +39,8 @@ The fair start minimizes squared deviations outside individual target ranges for
 
 The repair benchmark starts from a checked zero-cost roster. Each targeted repair reopens up to eight shifts each for four physicians and fixes the rest. The six-second deadline includes roster construction. Replay checks proposed changes against the original roster rules. An optimal repair proves only that the selected jobs cannot do better with the other assignments fixed.
 
+For the six-month, three-site ED benchmark, start with [`loki-priced`](#workload-prices-and-global-preference-certificates) when maximizing total preference after achieving zero workload penalty. This opt-in recipe needs the screening helper and OR-Tools GLOP. Compare with `loki-recover` and `loki-return` when reassignment counts matter. Keep the original `loki` arm as the unscreened fixed-budget control.
+
 Keep generated results in `build/` and local notes in `bench/`. Build the adapter with `scripts/roster-bench.sh tiny` before running these commands.
 
 ```sh
@@ -218,6 +220,41 @@ roster_python "$report" build/sc-{a,b} > build/sc-live.csv
 ```
 
 Replay independently recounts the on-time targets without the selector cache. `targets` counts nominated shifts and `few_options` counts those with one to three alternatives. `transfers` counts accepted transfers to the nominated physician. `returns` counts nominated compensating shifts and `exchanges` counts accepted moves using both nominated transfers. `upgrades` counts individual shifts gaining points in accepted repairs. `scarce_upgrades` restricts that count to shifts with one to three alternatives immediately before the repair. To compare the **same shifts** across trajectories, use `scarce_gain`, the net preference change including losses on the `initial_scarce` shifts with one to three alternatives at the common fair start. These metrics are for screened arms.
+
+### Workload prices and global preference certificates
+
+Use `loki-priced`, `matched-priced` or `native-priced` for an experimental selector with a global upper bound. These arms share the recovery screen, original objective, workload bands, repair models and fixed 12 ms limit. Each uses OR-Tools GLOP once during timed setup to suggest workload prices. The chosen backend still handles the repair solves. Only the roster benchmark imports GLOP.
+
+Group shifts by site, start band, duration, night and weekend indicators. The relaxation assigns fractional counts from each group to physicians allowed at that site. It covers the group and preserves workload bands, dropping date-specific restrictions. Scale and round the workload row multipliers to integers. The proof works for **any** integer multipliers, even if the relaxation fails to optimize and we use zeros.
+
+Let `S` be the positive integer scale, `y[p]` the four signed prices for physician `p`, `a[i]` the workload contributions of shift `i`, and `v[i,p]` the original preference points. Compute the following in integer arithmetic.
+
+```text
+adjusted[i,p] = S * v[i,p] - dot(y[p], a[i])
+best[i] = max over eligible, available p of adjusted[i,p]
+work[p,k] = max(y[p,k] * lo[p,k], y[p,k] * hi[p,k])
+upper = floor((sum(best) + sum(work)) / S)
+```
+
+Every assignment adds its adjusted score plus its workload charge to the scaled objective. Each adjusted score is at most the shift maximum. Each physician's total charge is at most the sum of the four endpoint maxima. The ED hours and band endpoints are multiples of three, so a zero workload penalty enforces every band. This proves the bound for the entire fair roster. Equality with a checked roster proves global preference optimality and allows an early finish. Integer prices are stored with the first event. Replay checks the bound from the original shifts without solving the relaxation again.
+
+A positive difference between a shift's best and current adjusted score contributes to the gap. Sample one such shift uniformly and pick a better adjusted recipient who can currently fit it. Add two other physicians. If the sampled shift has no such recipient, use the `-return` policy. One quarter of the time when possible, target a physician with room to move towards a more expensive workload endpoint and select three others. Always take this route if only workload slack remains. For each team member rank jobs by the best adjusted gain to another eligible team member, shuffle ties, and leave one random pick. Include the nominated shift if necessary. All transfers remain optional. A rank or a failed nomination never certifies a skip.
+
+Run with fresh output directories after building the adapter and screen as above.
+
+```sh
+bench=benchmarks/roster/trade_bench.py
+report=benchmarks/roster/trade_report.py
+roster_python "$bench" build/price-a 181801 181802 181803 --seconds 15 --batch \
+  --arms loki-priced loki-recover matched-priced native-priced loki-return
+roster_python "$bench" build/price-b 181803 181802 181801 --seconds 15 --batch \
+  --sample-seed 17 --arms loki-return native-priced matched-priced loki-recover loki-priced
+roster_python "$report" build/price-{a,b} > build/price-live.csv
+roster_python "$report" --audit --split --recover --priced --frozen 100 \
+  build/price-{a,b} > build/price-frozen.csv
+```
+
+`global_upper` and `global_gap` are reported for priced runs. A nonzero gap gives an upper limit on remaining improvement. `index_ms` includes the price fit and selector initialization. Frozen runs sample from the same unchanged fair start and solve every release on all three backends, even for certified skips and recoveries. Gains there can overlap. Use live runs for final preference quality.
 
 ### Preference exchanges
 

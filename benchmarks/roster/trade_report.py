@@ -12,6 +12,7 @@ from time import perf_counter as now
 from typing import NamedTuple
 
 import ed
+import pricing
 import screening
 import ties
 import trades
@@ -21,6 +22,7 @@ from trade_bench import (
     ANCHORED,
     INDEXED,
     PARTIAL,
+    PRICED,
     RANKED,
     RECOVER,
     SCREENED,
@@ -96,6 +98,8 @@ def replay(root: Path, row: dict) -> dict:
         "gain": gain(row["seconds"]),
         "final": row["final"],
         "fair_cost": 0,
+        "global_upper": result.get("upper"),
+        "global_gap": result["upper"] - row["final"] if "upper" in result else None,
         "trials": sum(
             stats.get(k, 0) for k in ("optimal", "feasible", "unknown", "pass")
         ),
@@ -248,6 +252,10 @@ def releases(
         if arm in ANCHORED
         else None
     )
+    if arm in PRICED and events:
+        prices = pricing.Prices(s, events[0]["prices"])
+        require(prices.upper == row["upper"], "global certificate mismatch")
+        scarcity = pricing.Selector(s, scores, prices)
     reference = Random(row.get("sample_seed", 1)) if arm in RANKED else None  # noqa: S311 - exact baseline
     size, count = row["size"], row["count"]
     for e in events:
@@ -344,10 +352,12 @@ def frozen(
     audit_bounds: bool = False,
     split: bool = False,
     recover: bool = False,
+    priced: bool = False,
 ) -> list:
     """Hold all incumbents fixed to isolate per-neighborhood outcomes and costs."""
     from ortools.sat.python import cp_model  # noqa: F401 - warm adapters
 
+    require(not priced or recover, "pricing requires the recovery audit")
     require(not recover or (audit_bounds and split), "recovery requires a split audit")
     rows = []
     for path in sorted(root.glob("[0-9]*.json")):
@@ -356,7 +366,13 @@ def frozen(
         data = json.loads(path.read_text())
         rows.extend(
             _frozen_seed(
-                root, data, n, audit_bounds=audit_bounds, split=split, recover=recover
+                root,
+                data,
+                n,
+                audit_bounds=audit_bounds,
+                split=split,
+                recover=recover,
+                priced=priced,
             )
         )
     return rows
@@ -434,8 +450,51 @@ def _audit_release(
     return FrozenScreen(bound, screen_ms, recovery_ms, tuple(recovered))
 
 
+def _frozen_sampler(
+    s: workload.Schedule, data: dict, *, indexed: bool, recover: bool, priced: bool
+) -> tuple:
+    """Prepare each frozen sampling stream without timing certificate replay."""
+    rng = Random(data.get("sample_seed", 1))  # noqa: S311 - same sample for every solver
+    begin = now()
+    scores = trades.available_points(s) if indexed else None
+    index = screening.Index(s, scores) if scores is not None else None
+    selector = None
+    if priced:
+        prices = pricing.Prices(s, pricing.estimate(s))
+        selector = pricing.Selector(s, scores, prices)
+    index_ms = 1000 * (now() - begin)
+    if priced:
+        require(
+            prices.upper == pricing.check(s.case, s.bands, prices.prices),
+            "invalid global bound",
+        )
+
+    def sample() -> tuple:
+        if selector is not None:
+            team, released, _ = selector.select(rng, data["count"])
+            return team, released
+        return trades.select(
+            s,
+            rng,
+            data["size"],
+            data["count"],
+            targeted=True,
+            scores=scores if recover else None,
+            partial=recover,
+        )
+
+    return sample, index, index_ms, [prices.upper - data["start"]] if priced else []
+
+
 def _frozen_seed(
-    root: Path, data: dict, n: int, *, audit_bounds: bool, split: bool, recover: bool
+    root: Path,
+    data: dict,
+    n: int,
+    *,
+    audit_bounds: bool,
+    split: bool,
+    recover: bool,
+    priced: bool = False,
 ) -> list:
     rows = []
     require(
@@ -448,25 +507,15 @@ def _frozen_seed(
     score = workload.measure(case, start, bands)
     require(score["penalty"] == 0 and score["points"] == data["start"], "invalid start")
     s = workload.Schedule(case, start, bands)
-    rng = Random(data.get("sample_seed", 1))  # noqa: S311 - same sample for every solver
-    begin = now()
-    scores = trades.available_points(s) if audit_bounds and split else None
-    index = screening.Index(s, scores) if scores is not None else None
-    index_ms = 1000 * (now() - begin)
+    sample, index, index_ms, global_bounds = _frozen_sampler(
+        s, data, indexed=audit_bounds and split, recover=recover, priced=priced
+    )
     stats = {arm: Counter() for arm in SOLVERS}
     with trades.batch(root, data["ms"], direct=False) as worker:
         for j in range(n):
-            team, released = trades.select(
-                s,
-                rng,
-                data["size"],
-                data["count"],
-                targeted=True,
-                scores=scores if recover else None,
-                partial=recover,
-            )
+            team, released = sample()
             gains = [0]
-            bounds = []
+            bounds = global_bounds.copy()
             screen = FrozenScreen()
             if audit_bounds:
                 screen = _audit_release(
@@ -505,6 +554,7 @@ def _frozen_seed(
             "proved_recovered",
             "same_assignment",
         )
+    label = "recover" if recover else "split"
     for arm, v in stats.items():
         rows.append(
             {
@@ -513,7 +563,7 @@ def _frozen_seed(
                 **(
                     {
                         "index_ms": round(index_ms, 3),
-                        "screen": "recover" if recover else "split",
+                        "screen": "priced" if priced else label,
                     }
                     if index is not None
                     else {}
@@ -542,7 +592,14 @@ if __name__ == "__main__":
         action="store_true",
         help="compare split and recovery on identical frozen partial releases",
     )
+    parser.add_argument(
+        "--priced",
+        action="store_true",
+        help="use workload prices in the frozen recovery audit",
+    )
     args = parser.parse_args()
+    if args.priced and not args.recover:
+        parser.error("--priced requires --recover")
     if args.recover and not (args.audit and args.split and args.frozen > 0):
         parser.error("--recover requires --audit --split --frozen N")
     if args.split and not (args.audit and args.frozen):
@@ -557,6 +614,7 @@ if __name__ == "__main__":
                     audit_bounds=args.audit,
                     split=args.split,
                     recover=args.recover,
+                    priced=args.priced,
                 )
             )
         elif args.audit:
