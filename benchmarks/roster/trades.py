@@ -6,6 +6,7 @@ from random import Random
 
 import durations
 import ed
+import packed_tree
 import projection
 import runner
 import workload
@@ -436,6 +437,7 @@ def repair(
     *,
     suggestion: dict | None = None,
     project: bool = False,
+    reference: list | None = None,
     telemetry: dict | None = None,
 ) -> tuple:
     """Solve one neighborhood and return changes, status and local gain bound."""
@@ -447,7 +449,11 @@ def repair(
     start = sum(weights[x] for x in hints)
     direct = arm.endswith("-direct")
     arm = arm.removesuffix("-direct")
-    if arm in ("loki", "tree"):
+    if arm == "packed":
+        status, bits, score, bound = packed_tree.repair(
+            problem, ms, reference, telemetry if telemetry is not None else {}
+        )
+    elif arm in ("loki", "tree"):
         status, bits, score, bound = _loki_repair(
             problem,
             s,
