@@ -76,36 +76,3 @@ ed_ordered_screen :: proc "c" (
 		ordered = true,
 	)
 }
-
-// Move columns are contiguous by job. Build the same calendar rows in the
-// same order, touching only the columns in a week or a conflicting pair.
-ordered_calendar :: proc(p: ^Problem, jobs: []Job, doctor, rest: int, offsets: ^[33]int) {
-	for &j, i in jobs {
-		week := j.start / 168
-		if i == 0 || jobs[i - 1].start / 168 != week {
-			stop := i + 1
-			for stop < len(jobs) && jobs[stop].start / 168 == week {stop += 1}
-			interval_row(p, doctor, int(j.week_slack[doctor]), offsets[i], offsets[stop])
-		}
-		if j.points[doctor] < 0 {continue}
-		for h in i + 1 ..< len(jobs) {
-			if int(jobs[h].start) >= int(j.end) + rest {break}
-			if jobs[h].points[doctor] < 0 {continue}
-			slack := 1 - int(j.owner == i32(doctor)) - int(jobs[h].owner == i32(doctor))
-			interval_row(p, doctor, slack, offsets[i], offsets[i + 1], offsets[h], offsets[h + 1])
-		}
-	}
-}
-
-interval_row :: proc(p: ^Problem, doctor, slack, a, b: int, c := 0, d := 0) {
-	// Only transfers to this physician have positive coefficients.
-	possible := 0
-	for k in a ..< b {possible += int(p.moves[k].to == doctor)}
-	for k in c ..< d {possible += int(p.moves[k].to == doctor)}
-	if possible <= slack || p.m == MAX_ROWS {return}
-	row := &p.rows[p.m]
-	row.b = slack
-	for k in a ..< b {row.a[k] = change(p.moves[k], doctor)}
-	for k in c ..< d {row.a[k] = change(p.moves[k], doctor)}
-	p.m += 1
-}

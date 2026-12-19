@@ -41,6 +41,8 @@ Models can mix Boolean and integer variables. You can write clauses and weighted
 
 If you already have a solution, pass it in as a hint. Set a time limit and Loki will return the best solution it found, if any, along with a bound on how much better it could get. See [optimization options](docs/bindings.md#optimization-options) for the available search profiles.
 
+Already have a schedule? See [roster repair in Python, Go and C](docs/roster.md) for how to improve shift preferences while keeping workload and rest limits.
+
 You can run the rest of the [examples](examples) from the same shell.
 
 ```sh

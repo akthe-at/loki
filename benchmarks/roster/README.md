@@ -60,7 +60,7 @@ source scripts/env.sh
 export ZIG_GLOBAL_CACHE_DIR="$PWD/build/zig-cache"
 scripts/roster-bench.sh tiny build/screen-tiny
 odin build benchmarks/roster/screen -build-mode:dll -o:speed -out:build/ed-screen.so
-odin test benchmarks/roster/screen
+odin test scheduling/screen
 roster_python() { uv run --no-project -p 3.13 --with ortools==9.15.6755 python "$@"; }
 roster_python -m unittest discover -s benchmarks/roster
 

@@ -189,6 +189,47 @@ void loki_stop_request(loki_stop *s);
 /* Frees s. No solve may still be running with it. NULL does nothing. */
 void loki_stop_free(loki_stop *s);
 
+/* Opt-in repair of a feasible roster. Shift and worker IDs are zero-based.
+ * Give n shifts sorted by start hour, with end > start and 0/1 flags.
+ * Each shift has one owner. Each limits vector is in the order hours,
+ * shifts, nights, weekends. Inclusive bounds must include the incumbent.
+ * Optional signed selection prices use 360360 units per preference point. */
+typedef struct {
+  int32_t start, end, night, weekend;
+} loki_shift;
+typedef struct {
+  int32_t lo[4], hi[4], price[4];
+} loki_worker_limits;
+typedef struct {
+  uint64_t seed;
+  int64_t time_ns, repair_ns;
+  int32_t rounds, per_worker, weekly, rest;
+} loki_roster_options;
+typedef struct {
+  int64_t score, upper_bound, gain, rounds, screened, recovered, solves, proven, improvements;
+  int64_t last_bound, stopped;
+} loki_roster_report;
+
+/* points[n][people] in row-major order, -1 unavailable, 0..3 eligible.
+ * owners[n] is updated on success. Optional reference[n] breaks ties by
+ * retaining owners. Provide at least two workers. An empty team selects
+ * automatically, otherwise give 2..4 distinct workers. An empty release
+ * selects up to per_worker (1..8) shifts each. Explicit released IDs must
+ * be sorted, distinct, owned by team, count <= 32, with rounds = 1.
+ * weekly counts starts per 168 hours from hour zero. rest is minimum hours
+ * between shifts. Set positive rounds, weekly and repair_ns (solver cap).
+ * time_ns is an optional overall wall budget, zero for none. proven counts
+ * local primary proofs. last_bound bounds the gain of the last release
+ * relative to its own start. upper_bound bounds the global preference
+ * score, so equality with score certifies preference optimality.
+ * Returns LOKI_OK or LOKI_ERR_NULL, LOKI_ERR_COUNT or LOKI_ERR_ARGUMENT.
+ * On error owners and report are unchanged. No buffers are retained. */
+int32_t loki_roster_repair(const loki_shift *shifts, int32_t n, const loki_worker_limits *limits,
+                           int32_t people, const int8_t *points, int32_t *owners,
+                           const int32_t *reference, const int32_t *team, int32_t size,
+                           const int32_t *released, int32_t count, const loki_roster_options *opts,
+                           loki_stop *stop, loki_roster_report *report);
+
 /* Profiles for loki_options.profile. */
 #define LOKI_PROFILE_DEFAULT 0
 /* presolve, level-2 linearization, a full root LP, LP-guided decisions and
