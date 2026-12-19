@@ -29,7 +29,9 @@ from trade_bench import (
     SOLVERS,
     SPLIT,
     SPREAD,
+    STABLE,
     TIES,
+    restoration_release,
     verify,
 )
 
@@ -68,7 +70,8 @@ def replay(root: Path, row: dict) -> dict:
     accepted = [
         e
         for e in events
-        if (e["gain"] > 0 or arm == "neutral") and e["t"] <= row["seconds"]
+        if (e["gain"] > 0 or arm == "neutral" or e["status"] == "polish")
+        and e["t"] <= row["seconds"]
     ]
     final = start.copy()
     for e in accepted:
@@ -78,6 +81,7 @@ def replay(root: Path, row: dict) -> dict:
         (p, slot[0] // 168) for p, slot in zip(final, case["slots"], strict=True)
     )
     at_six = [e for e in events if e["t"] <= min(6, row["seconds"])]
+    on_time = [e for e in events if e["t"] <= row["seconds"]]
     return {
         "run": root.name,
         "seed": seed,
@@ -114,6 +118,10 @@ def replay(root: Path, row: dict) -> dict:
             for e in events
             if e["status"] == "recovered" and e["t"] <= row["seconds"]
         ),
+        "restored": sum(e["tie_after"] for e in on_time if e["status"] == "polish"),
+        "polish_ms": round(1000 * sum(e.get("polish_s", 0) for e in events), 3),
+        "tie_optimal": sum(e.get("tie_status") == "optimal" for e in on_time),
+        "tie_timeouts": sum(e.get("tie_status") == "timeout" for e in on_time),
         "tie_ms": round(sum(e.get("tie_s", 0) for e in events) * 1000, 3),
         "retied": sum(
             bool(e.get("churn_delta") or e.get("full_delta")) for e in accepted
@@ -206,6 +214,9 @@ def _replay_screens(
         if scarce is None:
             scarce = {i for i in range(len(start)) if 1 <= len(_options(s, i)) <= 3}
             opportunities["initial_scarce"] = len(scarce)
+        if e["status"] == "polish":
+            require(e["tie_before"] == 0, "invalid restoration start")
+            continue
         bound = screening.priced(s, team, released, calendar=True, split=arm in SPLIT)
         require(bound == e["screen_ub"], "screen replay mismatch")
         if e["t"] <= row["seconds"]:
@@ -239,6 +250,16 @@ def _replay_screens(
     return opportunities
 
 
+def _check_primary(arm: str, e: dict, released: set, team: list) -> None:
+    if arm == STABLE and e["status"] == "optimal" and e["gain"] > 0:
+        require(
+            all(i in released and p in team for i, p in e["primary"])
+            and e["tie_before"] == len(released) - len(e["primary"])
+            and e["tie_after"] == len(released) - len(e["changes"]),
+            "invalid primary witness",
+        )
+
+
 def releases(
     case: dict, start: list, bands: list, row: dict, events: list
 ) -> Iterator[tuple]:
@@ -258,8 +279,12 @@ def releases(
         scarcity = pricing.Selector(s, scores, prices)
     reference = Random(row.get("sample_seed", 1)) if arm in RANKED else None  # noqa: S311 - exact baseline
     size, count = row["size"], row["count"]
+    restore_rng = Random(row.get("sample_seed", 1))  # noqa: S311 - separate replay
     for e in events:
-        if scarcity is not None:
+        if e["status"] == "polish":
+            changed = {i for i, p in enumerate(s.roster) if start[i] != p}
+            team, released = restoration_release(s, start, changed, restore_rng, count)
+        elif scarcity is not None:
             team, released, target = scarcity.select(rng, count)
             require(target == e["target"], "scarcity target drift")
         else:
@@ -278,8 +303,9 @@ def releases(
         require(
             all(i in released and p in team for i, p in e["changes"]), "wrong release"
         )
+        _check_primary(arm, e, released, team)
         yield s, team, released, e
-        if e["gain"] > 0 and e["t"] <= row["seconds"]:
+        if (e["gain"] > 0 or e["status"] == "polish") and e["t"] <= row["seconds"]:
             for i, p in e["changes"]:
                 s.move(i, p)
     if reference is not None:

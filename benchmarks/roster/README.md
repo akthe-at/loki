@@ -318,6 +318,37 @@ The experimental build uses Loki's bounded dual simplex for small single-objecti
 
 For the duration bounds, let a physician take `a` short, `b` regular and `c` long released shifts. The total is `n = a + b + c` and the hours are `9*n + 3*(c - a)`. Enumerate triples respecting the residual workload bands, hard hours, hard shift limit and number of available assignments in each length. Join the four physicians in pairs and keep triples participating in a partition of all released duration totals. For each nonempty subset of lengths, bound that physician's assignments by the minimum and maximum count across the surviving triples. Every feasible roster supplies a partition, so these redundant rows preserve all feasible assignments. Calendar, night, weekend and eligibility constraints remain in the model. The bounds are omitted for other durations or team sizes. Time for computing them counts toward both live time and diagnostic elapsed time.
 
+### Assignment stability and in-process tree solves
+
+These three opt-in arms use the same priced sampler, screening certificates, workload constraints, exact duration rows and projected Boolean tree as `loki-priced-counts`. The packed adapter sends signed integer interval rows directly to a private Odin library. It constructs a fresh model for every solve. Use the standard and experimental executables and screen above for comparison. Build the library separately.
+
+```sh
+source scripts/env.sh
+export ZIG_GLOBAL_CACHE_DIR="$PWD/build/zig-cache"
+odin build benchmarks/roster/packed -build-mode:dll -o:speed \
+  -define:LOKI_EXPERIMENTAL_PB=true -out:build/roster-packed.so
+bench=benchmarks/roster/trade_bench.py
+diag=benchmarks/roster/repair_diagnostics.py
+roster_python "$bench" build/ch-a 247101 247102 247103 --batch \
+  --arms loki-priced-counts loki-priced-packed loki-priced-stable \
+  loki-priced-polish matched-priced native-priced
+roster_python "$bench" build/ch-b 247103 247102 247101 --batch --sample-seed 17 \
+  --arms native-priced matched-priced loki-priced-polish \
+  loki-priced-stable loki-priced-packed loki-priced-counts
+roster_python "$diag" --stability build/ch-{a,b} > build/ch-fixed.csv
+roster_python "$diag" --stability --fallback --frozen 50 build/ch-{a,b} > build/ch-moving.csv
+roster_python benchmarks/roster/trade_report.py build/ch-{a,b} > build/ch-live.csv
+roster_python -m unittest discover -s benchmarks/roster
+```
+
+- `loki-priced-packed` measures the adapter change alone. It keeps the 12 ms preference solver limit. The live clock includes all preparation, solving and integration.
+- `loki-priced-stable` minimizes edits in each improving fallback repair. Once the primary optimum is proved, pin that score, maximize the number of incumbent owners and use the time left in the same 12 ms budget. Keep the first solution if time expires or the second solve fails to prove a strict reduction in edits. Certified recoveries are unchanged.
+- `loki-priced-polish` targets differences from the common fair starting roster. Reserve up to the final 300 ms of the live budget, capped at half the remaining time after setup. If the global preference bound is reached early, allow up to 300 ms immediately within the same deadline. Select an already changed shift and its two owners, then favor teammates linked by other changes. Release only changed shifts, at most the original count per physician. Pin the current local preference score and maximize restored owners with the same per-call cap. Accept only proven improvements in restored owners. The set of changed shifts strictly shrinks on acceptance. This phase can reduce the time available to find preference improvements.
+
+`final_changes` counts differences between delivered and starting rosters. `reassignments` counts edits across accepted proposals, including repeated edits. `restored` counts shifts returned in the final pass. `polish_ms` includes that whole phase's calls and `tie_ms` includes secondary solver time for these arms. Timing fields overlap. `tie_optimal` and `tie_timeouts` count on-time secondary outcomes separately from preference proofs and productive preference repairs. Late proposals are checked and excluded.
+
+The `--stability` diagnostic compares the original Loki and CP-SAT controls with tree-counts, packed-counts and stable. Its fallback stream follows the recorded `loki-priced-counts` trajectory. For each proved secondary optimum it also runs an offline one-second matched CP-SAT check on the unprojected model with only the original constraints and a preference equality. Final restoration is a trajectory policy evaluated live.
+
 ### Preference exchanges
 
 `champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.

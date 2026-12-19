@@ -97,8 +97,10 @@ class ScreeningTest(unittest.TestCase):
         from trade_bench import (
             COUNTS,
             GUIDED,
+            PACKED,
             PROJECTED,
             RECOVER,
+            STABLE,
             TREE,
             check_bounds,
             step,
@@ -132,6 +134,19 @@ class ScreeningTest(unittest.TestCase):
                 select.return_value = (team, set(team))
                 with patch("screening.attains", return_value=False):
                     self.assertEqual(step(*args, index=index), ([], "unknown", None))
+                if arm in PACKED:
+                    repair.assert_called_once_with(
+                        s,
+                        team,
+                        set(team),
+                        "packed-counts",
+                        Path(),
+                        12,
+                        None,
+                        reference=s.roster if arm == STABLE else None,
+                        telemetry=event,
+                    )
+                    continue
                 backend = (
                     "tree" if arm in (TREE, "loki-priced-counts") else arm.split("-")[0]
                 )
