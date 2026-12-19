@@ -210,6 +210,12 @@ void loki_stop_free(loki_stop *s);
 #define LOKI_PROFILE_PARTITION 5
 /* Partition plus LP branching on a final weighted Boolean objective. */
 #define LOKI_PROFILE_BRANCH 6
+/* Opt-in LP tree for single Boolean goals up to 128 variables and 256
+ * normalized rows. AUTO chooses the search by constraint structure.
+ * Unsupported models, work/conflict limits and explicit initial search
+ * or hint priority use the ordinary solver. Wall limits and stops apply. */
+#define LOKI_PROFILE_BINARY_TREE 7
+#define LOKI_PROFILE_BINARY_AUTO 8
 
 /* Initial guidance for the first objective. Profiles remain in effect,
  * including the coverage profile's persistent LP guidance. */

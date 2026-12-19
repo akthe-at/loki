@@ -363,3 +363,32 @@ func TestPrioritizeHintsOptimization(t *testing.T) {
 		}
 	}
 }
+
+func TestBinaryProfiles(t *testing.T) {
+	for _, profile := range []Profile{ProfileBinaryAuto, ProfileBinaryTree} {
+		m := NewModel()
+		defer m.Close()
+		a, b, c := must(m.NewBool()), must(m.NewBool()), must(m.NewBool())
+		noErr(t, m.AddClause(a, b))
+		noErr(t, m.AddClause(b, c))
+		opts := &Options{Profile: profile}
+		goal := Goal{Lits: []Lit{a, b, c}, Weights: []int64{3, 4, 2}}
+		ctx := context.Background()
+		if must(m.MinimizeContext(ctx, goal, opts)) != Sat || !must(m.Optimal()) || must(m.ObjectiveBound()) != 4 || !must(m.Value(b)) {
+			t.Fatal("wrong minimum")
+		}
+		noErr(t, m.AddHint(b))
+		goal.Lits = []Lit{-a, b, -c}
+		if must(m.MaximizeContext(ctx, goal, opts)) != Sat || must(m.ObjectiveValue()) != 9 || must(m.FinalBound()) != 9 {
+			t.Fatal("wrong maximum")
+		}
+		stats := must(m.SearchStats())
+		if stats.FirstObjective != 9 || stats.ProvenGoals != 1 || stats.Solutions != 1 {
+			t.Fatalf("wrong search stats %+v", stats)
+		}
+		opts.MaxWork = 1e-12
+		if must(m.MinimizeContext(ctx, goal, opts)) != Unknown {
+			t.Fatal("ignored work limit")
+		}
+	}
+}

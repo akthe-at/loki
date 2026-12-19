@@ -105,7 +105,7 @@ capi_options_are_checked :: proc(t: ^testing.T) {
 		opt({prioritize_hints = 2}),
 		opt({initial_search = -1}),
 		opt({initial_search = 4}),
-		opt({profile = 7}),
+		opt({profile = 9}),
 		opt({profile = -1}),
 	}
 	for &o in bad {
@@ -217,7 +217,7 @@ capi_optimal_and_bound :: proc(t: ^testing.T) {
 	testing.expect_value(t, loki_add_int_linear(h, raw_data(vars), nil, 2, GE, 4), OK)
 
 	// Each profile finds and proves the same optimum.
-	for profile in ([]i32{PROFILE_DEFAULT, PROFILE_COVERAGE, PROFILE_FULL_ROOT, PROFILE_ADAPTIVE, PROFILE_BOUNDS, PROFILE_PARTITION, PROFILE_BRANCH}) {
+	for profile in ([]i32{PROFILE_DEFAULT, PROFILE_COVERAGE, PROFILE_FULL_ROOT, PROFILE_ADAPTIVE, PROFILE_BOUNDS, PROFILE_PARTITION, PROFILE_BRANCH, PROFILE_BINARY_TREE, PROFILE_BINARY_AUTO}) {
 		o := opt({profile = profile, seed = 7})
 		testing.expect_value(
 			t,

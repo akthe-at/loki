@@ -111,6 +111,8 @@ _PROFILES = {
     "bounds": 4,
     "partition": 5,
     "branch": 6,
+    "binary_tree": 7,
+    "binary_auto": 8,
 }
 _INITIAL_SEARCH = {"default": 0, "coefficients": 1, "relaxation": 2, "selective": 3}
 
@@ -778,6 +780,10 @@ class Model:
         bounds for weighted Boolean and ranked goals), "partition" (bounds
         plus a probe of disjoint choices on the first ranked priority) or
         "branch" (partition plus LP branching on a weighted final Boolean goal).
+        "binary_tree" uses integer slack branching on small Boolean models.
+        "binary_auto" chooses the search by constraint structure. Both use
+        ordinary search for unsupported models, multiple goals, work or
+        conflict limits, and explicit initial guidance.
         Non-default initial_search
         overrides the initial guidance. initial_search is "default",
         "coefficients" (objective phases and Boolean priority),

@@ -559,6 +559,37 @@ class TestLimits(unittest.TestCase):
                 m.optimal()
             self.assertEqual(e.exception.code, ERR_NO_SOLUTION)
 
+    def test_binary_profiles(self) -> None:
+        """Reuse a model, reverse the objective and honor early stops."""
+        for profile in ("binary_tree", "binary_auto"):
+            with self.subTest(profile=profile), Model() as m, Stop() as stop:
+                a, b, c = [m.new_bool() for _ in range(3)]
+                m.add_clause([a, b])
+                m.add_clause([b, c])
+                self.assertEqual(
+                    m.minimize([a, b, c], [3, 4, 2], profile=profile), Result.SAT
+                )
+                self.assertTrue(m.optimal())
+                self.assertEqual(m.objective_value(), 4)
+                self.assertTrue(m.value(b))
+                m.add_hint(b)
+                self.assertEqual(
+                    m.maximize([-a, b, -c], [3, 4, 2], profile=profile), Result.SAT
+                )
+                self.assertEqual((m.objective_bound(), m.final_bound()), (9, 9))
+                stats = m.search_stats()
+                self.assertEqual((stats.proven_goals, stats.first_objective), (1, 9))
+                self.assertEqual(stats.solutions, 1)
+                stop.request()
+                self.assertEqual(
+                    m.maximize([a], profile=profile, stop=stop), Result.UNKNOWN
+                )
+                self.assertEqual(m.objective_bound(), 1)
+                with m.rule("no b"):
+                    m.add_clause([-b])
+                self.assertEqual(m.maximize([b], profile=profile), Result.SAT)
+                self.assertEqual(m.objective_value(), 0)
+
     def test_initial_search(self) -> None:
         """The first assignment distinguishes guidance from eventual proof."""
         for mode in ("default", "coefficients", "relaxation", "selective"):
