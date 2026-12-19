@@ -53,7 +53,9 @@ def reconcile(rows: list[dict], upper: int) -> int | None:
 class Comparison:
     """Keep the incumbent fixed and the adapter processes warm across releases."""
 
-    def __init__(self, data: dict, scratch: Path, stack: ExitStack) -> None:
+    def __init__(
+        self, data: dict, scratch: Path, stack: ExitStack, *, projected: bool = False
+    ) -> None:
         """Rebuild the common start and verify the original roster."""
         case = ed.generate(data["seed"])
         start = data["stages"][-1]["roster"]
@@ -70,6 +72,9 @@ class Comparison:
         self.scratch = scratch
         self.stack = stack
         self.workers = {}
+        self.arms = ["loki", "guided", "matched", "native"]
+        if projected:
+            self.arms.append("projected")
 
     def fallback(self, directory: Path, data: dict) -> Iterator[tuple]:
         """Freeze the original Loki trajectory before each on-time fallback solve."""
@@ -92,8 +97,8 @@ class Comparison:
     def solve(self, trial: Trial, team: list, released: set, hint: dict) -> dict:
         """Measure through result decoding, then verify the complete assignment."""
         arm, ms, work = trial
-        guided = arm == "guided"
-        if arm in ("loki", "guided") and trial not in self.workers:
+        guided = arm in ("guided", "projected")
+        if (arm == "loki" or guided) and trial not in self.workers:
             self.workers[trial] = self.stack.enter_context(
                 trades.batch(self.scratch, ms, direct=False, guided=guided, work=work)
             )
@@ -109,6 +114,7 @@ class Comparison:
             self.workers.get(trial),
             suggestion=hint if guided else None,
             telemetry=stats,
+            project=arm == "projected",
         )
         elapsed = 1000 * (perf_counter() - begin)
         gain = None
@@ -165,8 +171,8 @@ class Comparison:
                 "invalid recovery",
             )
         upper = min(bound, self.upper - self.points)
-        arms = ["loki", "guided", "matched", "native"]
-        order = arms[j % 4 :] + arms[: j % 4]
+        offset = j % len(self.arms)
+        order = self.arms[offset:] + self.arms[:offset]
         rows = [self.solve(Trial(arm, ms), team, released, hint) for arm in order]
         baseline = next(row for row in rows if row["arm"] == "loki")
         if sweep and baseline["status"] != "optimal":
@@ -192,7 +198,12 @@ class Comparison:
 
 
 def diagnose(
-    directory: Path, n: int, *, sweep: bool, fallback: bool = False
+    directory: Path,
+    n: int,
+    *,
+    sweep: bool,
+    fallback: bool = False,
+    projected: bool = False,
 ) -> Iterator[dict]:
     """Use private scratch files, leaving each input directory untouched."""
     for path in sorted(directory.glob("[0-9]*.json")):
@@ -201,7 +212,7 @@ def diagnose(
         data = json.loads(path.read_text())
         require(data["size"] == 4 and 1 <= data["count"] <= 8, "unsupported release")
         with TemporaryDirectory() as tmp, ExitStack() as stack:
-            comparison = Comparison(data, Path(tmp), stack)
+            comparison = Comparison(data, Path(tmp), stack, projected=projected)
             stream = (
                 comparison.fallback(directory, data)
                 if fallback
@@ -236,13 +247,22 @@ if __name__ == "__main__":
         action="store_true",
         help="use actual fallback releases from saved loki-priced events",
     )
+    parser.add_argument(
+        "--projected",
+        action="store_true",
+        help="also eliminate fixed and binary choices in guided Loki",
+    )
     args = parser.parse_args()
     if args.frozen < 1:
         parser.error("expected a positive release count")
     writer = None
     for directory in args.roots:
         for record in diagnose(
-            directory, args.frozen, sweep=args.sweep, fallback=args.fallback
+            directory,
+            args.frozen,
+            sweep=args.sweep,
+            fallback=args.fallback,
+            projected=args.projected,
         ):
             if writer is None:
                 writer = csv.DictWriter(

@@ -5,6 +5,7 @@ from pathlib import Path
 from random import Random
 
 import ed
+import projection
 import runner
 import workload
 from checks import require
@@ -275,8 +276,10 @@ def loki(
     pairs, weights, hints, rows = problem
     lines = []
     for ids, coeff, lo, hi in rows:
+        least = sum(c for c in coeff if c < 0)
+        most = sum(coeff) - least
         for sign, rhs in [(1, lo), (-1, -hi)]:
-            if (sign == 1 and lo == 0) or (sign == -1 and hi >= sum(coeff)):
+            if (sign == 1 and lo <= least) or (sign == -1 and hi >= most):
                 continue
             terms = " ".join(
                 f"{sign * c} x{x + 1}" for x, c in zip(ids, coeff, strict=True)
@@ -284,7 +287,7 @@ def loki(
             lines.append(f"{terms} >= {rhs} ;")
     path = root / "repair.opb"
     hint = root / "repair.hints"
-    goal = " ".join(f"-{w} x{x + 1}" for x, w in enumerate(weights) if w)
+    goal = " ".join(f"{-w} x{x + 1}" for x, w in enumerate(weights) if w)
     path.write_text(
         f"* #variable= {len(pairs)} #constraint= {len(lines)}\nmin: {goal} ;\n"
         + "\n".join(lines)
@@ -351,6 +354,47 @@ def cp(problem: tuple, ms: int, *, native: bool, direct: bool = False) -> tuple:
     )
 
 
+def _loki_repair(
+    problem: tuple,
+    s: workload.Schedule,
+    root: Path,
+    ms: int,
+    worker: subprocess.Popen | None,
+    suggestion: dict | None,
+    telemetry: dict | None,
+    *,
+    direct: bool,
+    project: bool,
+) -> tuple:
+    pairs, weights, _, _ = problem
+    if suggestion is not None:
+        # The rounded LP assignment may be infeasible. It influences only
+        # search order, never the incumbent score or the feasible set.
+        preferred = [
+            x for x, (i, p) in enumerate(pairs) if suggestion.get(i, s.roster[i]) == p
+        ]
+        require(len(preferred) == len(problem[2]), "invalid repair hint")
+        problem = pairs, weights, preferred, problem[3]
+    reduced = projection.Projection(problem) if project else None
+    # Keep the original model when elimination makes the objective constant.
+    if reduced is not None and not any(reduced.problem[1]):
+        reduced = None
+    status, bits, score, bound = loki(
+        reduced.problem if reduced else problem,
+        root,
+        ms,
+        direct=direct,
+        worker=worker,
+        guided=suggestion is not None,
+        telemetry=telemetry,
+    )
+    if reduced and status in ("optimal", "feasible"):
+        bits = reduced.restore(bits)
+        score += reduced.offset
+        bound += reduced.offset
+    return status, bits, score, bound
+
+
 def repair(
     s: workload.Schedule,
     team: list,
@@ -361,6 +405,7 @@ def repair(
     worker: subprocess.Popen | None = None,
     *,
     suggestion: dict | None = None,
+    project: bool = False,
     telemetry: dict | None = None,
 ) -> tuple:
     """Solve one neighborhood and return changes, status and local gain bound."""
@@ -370,24 +415,16 @@ def repair(
     direct = arm.endswith("-direct")
     arm = arm.removesuffix("-direct")
     if arm == "loki":
-        if suggestion is not None:
-            # The rounded LP assignment may be infeasible. It influences only
-            # search order, never the incumbent score or the feasible set.
-            preferred = [
-                x
-                for x, (i, p) in enumerate(pairs)
-                if suggestion.get(i, s.roster[i]) == p
-            ]
-            require(len(preferred) == len(released), "invalid repair hint")
-            problem = pairs, weights, preferred, problem[3]
-        status, bits, score, bound = loki(
+        status, bits, score, bound = _loki_repair(
             problem,
+            s,
             root,
             ms,
+            worker,
+            suggestion,
+            telemetry,
             direct=direct,
-            worker=worker,
-            guided=suggestion is not None,
-            telemetry=telemetry,
+            project=project,
         )
     else:
         status, bits, score, bound = cp(

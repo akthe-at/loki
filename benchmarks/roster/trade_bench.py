@@ -29,7 +29,8 @@ ANCHORED = tuple(
     f"{arm}-{policy}" for arm in SOLVERS for policy in ("open", "scarce", "return")
 )
 GUIDED = "loki-priced-guided"
-PRICED = (*(f"{arm}-priced" for arm in SOLVERS), GUIDED)
+PROJECTED = "loki-priced-projected"
+PRICED = (*(f"{arm}-priced" for arm in SOLVERS), GUIDED, PROJECTED)
 RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES + ANCHORED + PRICED
 SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
 COMPACT = FAST + SPLIT
@@ -76,7 +77,8 @@ def step(
         )
     if arm == "bundle":
         return trades.bundle(s, *team[:2]), "pass", None
-    options = {"suggestion": {}} if arm == GUIDED else {}
+    project = arm == PROJECTED
+    options = {"suggestion": {}} if arm in (GUIDED, PROJECTED) else {}
     if arm in SCREENED:
         event["select_s"] = now() - before
         before = now()
@@ -104,6 +106,7 @@ def step(
         ms,
         worker,
         **options,
+        **({"project": True} if project else {}),
     )
 
 
@@ -213,7 +216,10 @@ def trial(
     use_batch = args.batch and (arm.startswith("loki") or arm == "random")
     with (
         trades.batch(
-            args.root, args.ms, direct=arm.endswith("-direct"), guided=arm == GUIDED
+            args.root,
+            args.ms,
+            direct=arm.endswith("-direct"),
+            guided=arm in (GUIDED, PROJECTED),
         )
         if use_batch
         else nullcontext() as worker
