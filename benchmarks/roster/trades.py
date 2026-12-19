@@ -57,6 +57,82 @@ def _ranked(
     return ordered[:prefix] + rng.sample(tail, min(count - prefix, len(tail)))
 
 
+class Scarcity:
+    """Sample a shift with few higher-scoring, calendar-compatible recipients."""
+
+    def __init__(
+        self, s: workload.Schedule, scores: list[list[int]], *, policy: str
+    ) -> None:
+        """Keep the dynamic choices local to one trajectory."""
+        self.s = s
+        self.scores = scores
+        require(policy in ("open", "scarce", "return"), "invalid scarcity policy")
+        self.policy = policy
+        self.roster = s.roster.copy()
+        self.options: dict[int, list[int]] = {}
+
+    def target(self, rng: Random) -> tuple | None:
+        """Rank a random dozen by positive choice count, then incumbent score."""
+        s = self.s
+        if self.roster != s.roster:
+            self.options.clear()
+            self.roster = s.roster.copy()
+        best = None
+        for i in rng.sample(range(len(s.roster)), 12):
+            row = self.scores[i]
+            score = row[s.roster[i]]
+            if score == 3:
+                continue
+            if i not in self.options:
+                w = s.week[i]
+                self.options[i] = [
+                    q
+                    for q, v in enumerate(row)
+                    if v > score
+                    and s.weeks[q][w] < s.case["weekly"]
+                    and s.work[q].isdisjoint(s.conflicts[i])
+                ]
+            options = self.options[i]
+            rank = (0 if self.policy == "open" else len(options), score)
+            if options and (best is None or rank < best[0]):
+                best = rank, i, options
+        if best is None:
+            return None
+        _, i, options = best
+        return i, rng.choice(options), len(options)
+
+    def select(self, rng: Random, count: int) -> tuple:
+        """Reserve release slots only. Every assignment remains reversible."""
+        s = self.s
+        target = self.target(rng)
+        if target is None:
+            team, jobs = select(
+                s, rng, 4, count, targeted=True, scores=self.scores, partial=True
+            )
+            return team, jobs, None
+        i, q, n = target
+        p = s.roster[i]
+        team = [p, q, *rng.sample(sorted(set(range(len(s.work))) - {p, q}), 2)]
+        back = None
+        released = set()
+        for doctor in team:
+            jobs = sorted(s.work[doctor])
+            picks = _ranked(jobs, doctor, team, self.scores, rng, count, partial=True)
+            if doctor == p and i not in picks:
+                picks[-1] = i
+            if doctor == q and self.policy == "return":
+                # Giving up a matching job preserves all four workload totals.
+                back = max(
+                    (j for j in jobs if s.attrs[j] == s.attrs[i] and s.fits(p, j, i)),
+                    key=lambda j: self.scores[j][p] - self.scores[j][q],
+                    default=None,
+                )
+                if back is not None and back not in picks:
+                    picks[-1] = back
+            released.update(picks)
+        return team, released, [i, q, n, back]
+
+
 def select(
     s: workload.Schedule,
     rng: Random,
