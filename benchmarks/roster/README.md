@@ -256,6 +256,29 @@ roster_python "$report" --audit --split --recover --priced --frozen 100 \
 
 `global_upper` and `global_gap` are reported for priced runs. A nonzero gap gives an upper limit on remaining improvement. `index_ms` includes the price fit and selector initialization. Frozen runs sample from the same unchanged fair start and solve every release on all three backends, even for certified skips and recoveries. Gains there can overlap. Use live runs for final preference quality.
 
+### Diagnosing fixed-budget ED proofs
+
+`loki-priced-guided` is an opt-in variant of `loki-priced`. It changes only the Loki fallback after a positive screen without a checked recovery. The adapter uses level two linearization, loads the full root relaxation and uses its values to guide Boolean phases. It prioritizes hints from the screen's rounded root assignment, keeping the current physician on unmarked shifts. Even an infeasible suggestion may guide branching. The roster before repair still determines the gain, and a suggestion cannot justify a skip, a proof or an accepted assignment. The solver cap remains 12 ms. Keep `loki-priced` as the live reference. Faster local proofs can change the incumbent and which opportunities appear later, so compare live scores separately.
+
+Run the diagnostic after building both the adapter and the screen above. Each input directory needs the stored fair starts. Use fresh output directories for live trials.
+
+```sh
+bench=benchmarks/roster/trade_bench.py
+diag=benchmarks/roster/repair_diagnostics.py
+roster_python "$bench" build/proof-a 207101 207102 207103 --batch \
+  --arms loki-priced loki-priced-guided matched-priced native-priced
+roster_python "$bench" build/proof-b 207103 207102 207101 --batch --sample-seed 17 \
+  --arms native-priced matched-priced loki-priced-guided loki-priced
+roster_python "$diag" --frozen 100 --sweep build/proof-{a,b} > build/proof.csv
+roster_python "$diag" --fallback --frozen 50 build/proof-{a,b} > build/fallback.csv
+```
+
+By default the diagnostic draws a fixed number of priced releases from each unchanged fair start. It solves every release, including certified zero and recovered cases. `--fallback` instead follows saved `loki-priced` events and takes up to that many on-time backend calls from each evolving trajectory. For each call all four strategies get the same roster, team, release, objective and constraints. No diagnostic result changes the trajectory. Adapter order rotates, each solve starts fresh and all returned assignments undergo full validation. Elapsed milliseconds cover repair model construction through decoding, excluding shared selection, screening and independent verification.
+
+`reason` distinguishes solver proofs (`proved`), an optimal retained score without solver proof (`proof_only`), a suboptimal positive improvement (`partial`), no improvement despite one existing (`missed`) and insufficient evidence (`unresolved`). The starting assignment remains available on timeout. A known optimum requires a checked witness reaching a valid upper bound. When necessary, a separate matched CP-SAT run of up to one second seeks a reference. Exclude `reference` rows and other budgets from the 12 ms comparison.
+
+`--sweep` revisits the baseline Loki misses at 2, 5, 12, 25, 50 and 100 ms, reusing the baseline result at its existing limit. Separate deterministic trials use 0.005, 0.017 and 0.05 units of Loki work with the wall limit disabled. These conditional trials describe the difficult subset. They do not estimate unconditional success rates. Solver telemetry includes first reported solution, conflicts, decisions, LP and root time and deterministic work. LP times in nanoseconds are included in solve time. Gains on overlapping frozen releases cannot be added to a roster.
+
 ### Preference exchanges
 
 `champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.
