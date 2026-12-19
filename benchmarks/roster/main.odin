@@ -158,7 +158,7 @@ run_trial :: proc(n: int) {
 		}
 		switch os.args[10] {
 		case "default":
-		case "binary-tree":
+		case "binary-tree", "binary-auto":
 			assert(#config(LOKI_EXPERIMENTAL_PB, false), "build the experimental adapter")
 		case "priority-guided":
 			s.prioritize_hints = true
@@ -318,8 +318,13 @@ run_trial :: proc(n: int) {
 		delete(costs)
 	} else if opt {
 		when #config(LOKI_EXPERIMENTAL_PB, false) {
-			if champ && os.args[10] == "binary-tree" {
-				result, cost, bits = loki.experimental_pb(&m, goal, &s)
+			if champ && (os.args[10] == "binary-tree" || os.args[10] == "binary-auto") {
+				result, cost, bits = loki.experimental_pb(
+					&m,
+					goal,
+					&s,
+					adaptive = os.args[10] == "binary-auto",
+				)
 			} else {result, cost, bits = loki.model_minimize(&m, goal, search = &s)}
 		} else {result, cost, bits = loki.model_minimize(&m, goal, search = &s)}
 	} else if champ {

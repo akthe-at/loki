@@ -318,6 +318,26 @@ The experimental build uses Loki's bounded dual simplex for small single-objecti
 
 For the duration bounds, let a physician take `a` short, `b` regular and `c` long released shifts. The total is `n = a + b + c` and the hours are `9*n + 3*(c - a)`. Enumerate triples respecting the residual workload bands, hard hours, hard shift limit and number of available assignments in each length. Join the four physicians in pairs and keep triples participating in a partition of all released duration totals. For each nonempty subset of lengths, bound that physician's assignments by the minimum and maximum count across the surviving triples. Every feasible roster supplies a partition, so these redundant rows preserve all feasible assignments. Calendar, night, weekend and eligibility constraints remain in the model. The bounds are omitted for other durations or team sizes. Time for computing them counts toward both live time and diagnostic elapsed time.
 
+### Experimental Boolean strategy selection
+
+The same experimental adapter accepts `binary-auto` for single-objective Boolean OPBs. The existing ED arms keep their original strategies. For a three-variable weighted cover, run the following from the repository root after building `build/roster-tree` above.
+
+```sh
+cat > build/cover.opb <<'EOF'
+* #variable= 3 #constraint= 2
+min: 3 x1 4 x2 2 x3 ;
+1 x1 1 x2 >= 1 ;
+1 x2 1 x3 >= 1 ;
+EOF
+build/roster-tree build/cover.opb 12 1 hints 3 default portfolio - 0 binary-auto - -
+```
+
+The expected optimum is 4 with only `x2` selected. Replace `binary-auto` with `binary-tree` or `default` for the original tree or ordinary solver. The limit is 12 ms, the seed is 1 and the argument after `hints` is the variable count. The final dash omits the hint file.
+
+When each variable has a direction that can only help feasibility, the selector uses Boolean branching. It tries a greedy start if the initial assignment fails, scores fractional variables by fractionality times row count and tries rounding toward feasibility. All candidates must pass the original formula check. Mixed-polarity clauses alone use ordinary search. Other mixed models use the integer slack tree.
+
+Both experimental tree paths selected by `binary-auto` can fix Boolean values using the integer certificate for strict improvement. If the minimum over the current box is `b <= 0` and the coefficient of a free Boolean is `a`, choosing its more expensive value raises the minimum to `b + abs(a)`. Only a strictly positive result rules out that value. The fixing lasts for the current subtree.
+
 ### Assignment stability and in-process tree solves
 
 These three opt-in arms use the same priced sampler, screening certificates, workload constraints, exact duration rows and projected Boolean tree as `loki-priced-counts`. The packed adapter sends signed integer interval rows directly to a private Odin library. It constructs a fresh model for every solve. Use the standard and experimental executables and screen above for comparison. Build the library separately.
