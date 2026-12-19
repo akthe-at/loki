@@ -13,6 +13,7 @@ import durations
 import ed
 import packed_tree
 import pricing
+import quick
 import runner
 import screening
 import ties
@@ -41,7 +42,8 @@ COUNTS = {
 TREE_ARMS = (TREE, "loki-priced-counts")
 STABLE = "loki-priced-stable"
 POLISH = "loki-priced-polish"
-PACKED = ("loki-priced-packed", STABLE, POLISH)
+QUICK = tuple(f"{arm}-priced-quick" for arm in SOLVERS)
+PACKED = ("loki-priced-packed", STABLE, POLISH, QUICK[0])
 POLISH_SECONDS = 0.3
 PRICED = (
     *(f"{arm}-priced" for arm in SOLVERS),
@@ -50,6 +52,7 @@ PRICED = (
     TREE,
     *COUNTS,
     *PACKED,
+    *QUICK[1:],
 )
 RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES + ANCHORED + PRICED
 SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
@@ -291,7 +294,8 @@ def trial(
     s = workload.Schedule(case, start, bands)
     before = now()
     scores = trades.available_points(s) if arm in INDEXED else None
-    index = screening.Index(s, scores) if arm in COMPACT else None
+    screen = quick.Index if arm in QUICK else screening.Index
+    index = screen(s, scores) if arm in COMPACT else None
     scarcity = (
         trades.Scarcity(s, scores, policy=arm.split("-")[1])
         if arm in ANCHORED
@@ -300,11 +304,13 @@ def trial(
     remaining = None
     if arm in PRICED:
         prices = pricing.Prices(s, pricing.estimate(s))
-        scarcity = pricing.Selector(s, scores, prices)
+        selector = quick.Selector if arm in QUICK else pricing.Selector
+        scarcity = selector(s, scores, prices)
         remaining = prices.upper - sum(s.points[i][p] for i, p in enumerate(start))
         require(remaining >= 0, "start above global upper bound")
     index_s = now() - before
-    rng = Random(args.sample_seed)  # noqa: S311 - repeatable sampling
+    generator = quick.Draws if arm in QUICK else Random
+    rng = generator(args.sample_seed)
     events = []
     end = begin + args.seconds - setup
     use_batch = (

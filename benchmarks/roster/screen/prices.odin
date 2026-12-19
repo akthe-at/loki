@@ -196,11 +196,14 @@ evaluate :: proc(
 	slack: [^][4][2]i32,
 	rest, refine: i32,
 	candidates: [^]Candidate,
+	ordered: bool = false,
 ) -> i32 {
 	assert(0 <= n && n <= 32 && 2 <= size && size <= 4)
 	jobs := data[:n]
 	p: Problem
+	offsets: [33]int
 	for &j, i in jobs {
+		if ordered {offsets[i] = p.n}
 		row := Row {
 			b = 1,
 		}
@@ -213,6 +216,7 @@ evaluate :: proc(
 		}
 		add(&p, row)
 	}
+	if ordered {offsets[n] = p.n}
 	for q in 0 ..< int(size) {
 		for band, dim in slack[q] {
 			lower, upper: Row
@@ -224,7 +228,11 @@ evaluate :: proc(
 			add(&p, lower)
 			add(&p, upper)
 		}
-		if rest >= 0 {calendar(&p, jobs, q, int(rest))}
+		if ordered {
+			ordered_calendar(&p, jobs, q, int(rest), &offsets)
+		} else if rest >= 0 {
+			calendar(&p, jobs, q, int(rest))
+		}
 	}
 	split := -1
 	if refine == 0 {return i32(min(certify(&p, prices(&p)), MAX_GAIN))}

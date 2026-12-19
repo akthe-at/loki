@@ -129,13 +129,16 @@ class Selector:
             q = rng.choice(self.options[i])
             team = [p, q, *rng.sample(sorted(people - {p, q}), 2)]
 
+        return team, self._release(team, i, rng, count), None
+
+    def _release(self, team: list, i: int | None, rng: Random, count: int) -> set:
         released = set()
         for doctor in team:
             picks = self._rank(doctor, team, rng, count)
-            if i is not None and doctor == p and i not in picks:
+            if i is not None and doctor == team[0] and i not in picks:
                 picks[-1] = i
             released.update(picks)
-        return team, released, None
+        return released
 
     def _rank(self, owner: int, team: list, rng: Random, count: int) -> list:
         """Keep one random pick after ranking by best adjusted transfer gain."""

@@ -349,6 +349,26 @@ roster_python -m unittest discover -s benchmarks/roster
 
 The `--stability` diagnostic compares the original Loki and CP-SAT controls with tree-counts, packed-counts and stable. Its fallback stream follows the recorded `loki-priced-counts` trajectory. For each proved secondary optimum it also runs an offline one-second matched CP-SAT check on the unprojected model with only the original constraints and a preference equality. Final restoration is a trajectory policy evaluated live.
 
+### Faster priced selection and screening
+
+The opt-in arms `loki-priced-quick`, `matched-priced-quick` and `native-priced-quick` share the same faster sampler and screen. Loki uses the packed tree with duration rows. The two CP-SAT variants retain their respective matched and native models. Use `loki-priced-packed` to isolate the selection and screening change, and `loki` for the fixed-budget unscreened control.
+
+Build the standard executable, packed library and screen as above. Rebuild the screen after updating the checkout. Use the `roster_python` function above and fresh output directories.
+
+```sh
+odin build benchmarks/roster/screen -build-mode:dll -o:speed -out:build/ed-screen.so
+bench=benchmarks/roster/trade_bench.py
+roster_python "$bench" build/quick-a 263501 263504 --batch --arms \
+  loki loki-priced-packed loki-priced-quick matched-priced-quick native-priced-quick
+roster_python "$bench" build/quick-b 263504 263501 --batch --sample-seed 17 --arms \
+  native-priced-quick matched-priced-quick loki-priced-quick loki-priced-packed loki
+roster_python benchmarks/roster/trade_report.py build/quick-{a,b} > build/quick.csv
+```
+
+On little-endian CPython 3.13 the sampler buffers the same 32-bit generator words used by ordinary Python sampling. The native helper reproduces the shuffle, stable gain sort, random tail choice and mandatory target inclusion. It supports four physicians, at most 40 owned shifts per physician and a release count of 1 to 8. The original selector handles the scarcity fallback.
+
+The screen refreshes each physician's sorted calendar and workload margins after any change to their work set. A chronological scan counts all incumbent work in each week and excludes released intervals from fixed rest checks. Weekly and rest rows only inspect the move columns for their jobs. They enter the same integer certificate in the same order. Offline replay still uses the original Python sampler and reconstructs the screen from the schedule. All setup and buffer refills count toward live time.
+
 ### Preference exchanges
 
 `champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.

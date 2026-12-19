@@ -6,6 +6,7 @@ from pathlib import Path
 from random import Random
 from unittest.mock import patch
 
+import quick
 import screening
 import trades
 import workload
@@ -67,6 +68,10 @@ class ScreeningTest(unittest.TestCase):
             )
             split = index.priced(team, set(release), split=True)
             value, changes, source = index.recover(team, set(release))
+            self.assertEqual(
+                quick.Index(s, trades.available_points(s)).recover(team, set(release)),
+                (value, changes, source),
+            )
             self.assertEqual(value, split)
             self.assertEqual(bool(changes), bool(source))
             if changes:
