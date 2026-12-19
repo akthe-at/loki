@@ -36,7 +36,7 @@ from trade_bench import (
 )
 
 
-def replay(root: Path, row: dict) -> dict:
+def replay(root: Path, row: dict, *, duration_bound: bool = False) -> dict:
     """Recheck the fixture, recorded stages, every proposal and all aggregate gains."""
     seed, arm = row["seed"], row["arm"]
     case = ed.generate(seed)
@@ -53,6 +53,18 @@ def replay(root: Path, row: dict) -> dict:
     events = json.loads((root / f"{seed}-{arm}.json").read_text())
     result = verify(case, start, arm, events, row["seconds"])
     require(all(row[k] == v for k, v in result.items()), "result mismatch")
+    extra = {}
+    if duration_bound:
+        upper = None
+        if arm in PRICED and events:
+            upper = pricing.check(case, bands, events[0]["prices"], duration=True)
+            require(
+                row["final"] <= upper <= result["upper"], "invalid duration certificate"
+            )
+        extra = {
+            "duration_upper": upper,
+            "duration_gap": None if upper is None else upper - row["final"],
+        }
     stats = result["stats"]
     opportunities = (
         _replay_screens(case, start, bands, row, events)
@@ -102,6 +114,7 @@ def replay(root: Path, row: dict) -> dict:
         "gain": gain(row["seconds"]),
         "final": row["final"],
         "fair_cost": 0,
+        **extra,
         "global_upper": result.get("upper"),
         "global_gap": result["upper"] - row["final"] if "upper" in result else None,
         "trials": sum(
@@ -623,7 +636,14 @@ if __name__ == "__main__":
         action="store_true",
         help="use workload prices in the frozen recovery audit",
     )
+    parser.add_argument(
+        "--duration-bound",
+        action="store_true",
+        help="check an extra integer workload upper bound on priced live runs",
+    )
     args = parser.parse_args()
+    if args.duration_bound and (args.audit or args.frozen):
+        parser.error("--duration-bound applies to live replay")
     if args.priced and not args.recover:
         parser.error("--priced requires --recover")
     if args.recover and not (args.audit and args.split and args.frozen > 0):
@@ -650,7 +670,7 @@ if __name__ == "__main__":
                     output.extend(audit(directory, row))
         else:
             output.extend(
-                replay(directory, json.loads(line))
+                replay(directory, json.loads(line), duration_bound=args.duration_bound)
                 for line in (directory / "results.jsonl").read_text().splitlines()
             )
     if not output:

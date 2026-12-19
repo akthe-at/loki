@@ -369,6 +369,14 @@ On little-endian CPython 3.13 the sampler buffers the same 32-bit generator word
 
 The screen refreshes each physician's sorted calendar and workload margins after any change to their work set. A chronological scan counts all incumbent work in each week and excludes released intervals from fixed rest checks. Weekly and rest rows only inspect the move columns for their jobs. They enter the same integer certificate in the same order. Offline replay still uses the original Python sampler and reconstructs the screen from the schedule. All setup and buffer refills count toward live time.
 
+### Checking a tighter global preference bound
+
+Run `roster_python benchmarks/roster/trade_report.py --duration-bound build/quick-{a,b}` to add `duration_upper` and `duration_gap` to replay. These fields are empty for unpriced runs. The additional certificate runs offline and cannot skip live repairs or shorten the benchmark.
+
+For each shift use its integer price from the original global certificate, the best scaled preference minus workload charge over eligible physicians. Because every shift is covered once, total scaled points equal the sum of shift prices plus the sum of individual net points (scaled preference minus shift price). Bound each physician's net points independently. Group eligible shifts into six-hour, nine-hour day, nine-hour night and twelve-hour classes. Enumerate integer class counts satisfying hours, shift and night bands and the hard shift cap. Within each class take the largest eligible net values up to the exact count, including negative values. Every actual physician schedule is covered by this relaxation. Independent maxima may reuse the same shift and omit rest, weekly and weekend restrictions. These relaxations apply only to the upper bound. The roster itself must pass all checks.
+
+Take the lower of both bounds and round down to whole points. A zero gap proves maximum preference conditional on optimal workload fairness. A positive gap may include relaxation error. Offline proofs are separate from proofs reached inside the clock.
+
 ### Preference exchanges
 
 `champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.

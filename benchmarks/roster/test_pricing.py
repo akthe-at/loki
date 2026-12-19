@@ -1,7 +1,7 @@
 """Check global preference certificates independently of the LP optimizer."""
 
 import unittest
-from itertools import product
+from itertools import accumulate, product
 from random import Random
 from unittest.mock import patch
 
@@ -37,9 +37,47 @@ class PricingTest(unittest.TestCase):
             rows = [tuple(rng.randint(-500000, 500000) for _ in band) for band in bands]
             prices = pricing.Prices(s, rows)
             self.assertGreaterEqual(prices.upper, max(feasible))
+            bound = pricing.check(case, bands, rows, duration=True)
+            self.assertGreaterEqual(bound, max(feasible))
+            self.assertLessEqual(bound, prices.upper)
             self.assertEqual(pricing.check(case, bands, rows), prices.upper)
             for i, eligible in enumerate(s.eligible):
                 self.assertEqual(min(prices.cost[i][q] for q in eligible), 0)
+
+    def test_duration_counts(self) -> None:
+        """Compare optimized enumeration with all count tuples on signed rewards."""
+        rng = Random(421)  # noqa: S311 - enumeration
+        for _ in range(200):
+            prefix = []
+            for _ in range(4):
+                rewards = [rng.randrange(-8, 9) for _ in range(rng.randrange(5))]
+                prefix.append(
+                    list(accumulate(sorted(rewards, reverse=True), initial=0))
+                )
+            lo, hi = sorted(rng.sample(range(61), 2))
+            n, m = sorted(rng.sample(range(9), 2))
+            x, y = sorted(rng.sample(range(5), 2))
+            band = [(lo, hi), (n, m), (x, y), (0, 10)]
+            feasible = [
+                prefix[0][a] + prefix[1][b] + prefix[2][c] + prefix[3][d]
+                for a, b, c, d in product(*(range(len(row)) for row in prefix))
+                if lo <= 6 * a + 9 * (b + c) + 12 * d <= hi
+                and n <= a + b + c + d <= min(m, 6)
+                and x <= c <= y
+            ]
+            if feasible:
+                self.assertEqual(pricing._best_load(prefix, band, 6), max(feasible))
+            else:
+                with self.assertRaisesRegex(ValueError, "no feasible"):
+                    pricing._best_load(prefix, band, 6)
+
+    def test_strict_duration_bound(self) -> None:
+        """The same eligible nine-hour jobs cannot supply an extra shift."""
+        case = tiny()
+        bands = [[(9, 9), (1, 2), (0, 1), (0, 1)]] * 4
+        prices = [(0, pricing.SCALE, 0, 0)] * 4
+        self.assertEqual(pricing.check(case, bands, prices), 16)
+        self.assertEqual(pricing.check(case, bands, prices, duration=True), 12)
 
     def test_tight_bound(self) -> None:
         """Every doctor wants the next shift, so a rotation meets the bound."""
