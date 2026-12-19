@@ -10,6 +10,7 @@ from random import Random
 from time import perf_counter as now
 
 import ed
+import pricing
 import runner
 import screening
 import ties
@@ -27,7 +28,8 @@ TIES = SPREAD + tuple(f"{arm}-churn" for arm in SOLVERS)
 ANCHORED = tuple(
     f"{arm}-{policy}" for arm in SOLVERS for policy in ("open", "scarce", "return")
 )
-RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES + ANCHORED
+PRICED = tuple(f"{arm}-priced" for arm in SOLVERS)
+RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES + ANCHORED + PRICED
 SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
 COMPACT = FAST + SPLIT
 PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS) + COMPACT
@@ -48,7 +50,7 @@ def step(
     event: dict,
     scores: list[list[int]] | None = None,
     index: screening.Index | None = None,
-    scarcity: trades.Scarcity | None = None,
+    scarcity: trades.Scarcity | pricing.Selector | None = None,
 ) -> tuple:
     """Return proposed changes plus local solve status and possible gain."""
     if arm == "neutral":
@@ -189,6 +191,12 @@ def trial(
         if arm in ANCHORED
         else None
     )
+    remaining = None
+    if arm in PRICED:
+        prices = pricing.Prices(s, pricing.estimate(s))
+        scarcity = pricing.Selector(s, scores, prices)
+        remaining = prices.upper - sum(s.points[i][p] for i, p in enumerate(start))
+        require(remaining >= 0, "start above global upper bound")
     index_s = now() - before
     rng = Random(args.sample_seed)  # noqa: S311 - repeatable sampling
     events = []
@@ -201,6 +209,8 @@ def trial(
     ):
         while now() < end:
             event = {"index_s": index_s} if scores is not None and not events else {}
+            if remaining is not None and not events:
+                event.update(prices=prices.prices, upper=prices.upper)
             changes, status, ub = step(
                 s,
                 arm,
@@ -235,6 +245,11 @@ def trial(
                     "changes": changes,
                 }
             )
+            if remaining is not None:
+                remaining -= max(0, gain)
+                require(remaining >= 0, "proposal above global upper bound")
+                if not remaining:
+                    break
     return events
 
 
@@ -266,6 +281,10 @@ def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> d
     require(score["penalty"] == 0, "unproven fairness")
     points = score["points"]
     roster = start.copy()
+    upper = None
+    if arm in PRICED and events:
+        upper = pricing.check(case, bands, events[0]["prices"])
+        require(upper == events[0]["upper"] and points <= upper, "global bound drift")
     stats = Counter()
     previous = 0.0
     for e in events:
@@ -283,6 +302,8 @@ def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> d
             )
         else:
             require(e["gain"] == 0, "phantom gain")
+        if upper is not None:
+            require(points + e["gain"] <= upper, "invalid global bound")
         if e["t"] > seconds:
             continue
         stats[e["status"]] += 1
@@ -294,6 +315,7 @@ def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> d
             stats["multi"] += len(changed) > 2
     return {
         "final": points,
+        **({"upper": upper} if upper is not None else {}),
         "stats": dict(stats),
         "overrun": max(0, events[-1]["t"] - seconds) if events else 0,
     }
