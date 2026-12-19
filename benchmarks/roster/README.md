@@ -162,6 +162,33 @@ Live `screen_ms` includes candidate extraction and checking. `recovered` counts 
 
 The frozen recovery audit uses the partial sampler on a fixed starting roster. It alternates timing order for both screens and solves every release with every backend. `screen_ms` times split alone and `recovery_ms` times the full recovery path. Estimate incremental savings with `saved_ms - (recovery_ms - screen_ms)`. Both paths share indexing and zero skips. `proved_recovered` counts recovered optima also proved by the backend. `same_assignment` counts exact matches in changed ownership. Equal scores can lead to different subsequent releases.
 
+### Breaking ties between recovered optima
+
+The opt-in `-churn` and `-spread` arms start with the same `-recover` proposal. They can change only a positive, certified recovery. Zero skips and backend fallbacks follow the existing policy. Neither rule uses extra random draws or a secondary solver objective.
+
+Consider the original recovery and every single exchange of two released shifts touching at least one reassigned shift. Keep only swaps with the same total preference points. Check eligibility, rest against all remaining work, weekly starts and both edges of every fair workload band. Check the winner again against the original roster rules and the unchanged gain certificate. These rules optimize over that small set of alternatives. They do not prove a global minimum number of moves.
+
+- `-churn` minimizes the number of shifts changing owner relative to the incumbent immediately before this repair.
+- `-spread` minimizes the number of physician-weeks at the weekly start limit, then minimizes changes. A week below the limit may still have no useful assignment available.
+
+Keep the original recovery on an exact tie. Otherwise, among equally ranked improvements take the first in recovered shift order then released shift ID order. Every trial pays for its own tie-breaking. Replay regenerates the original recovery and the selected exchange before checking the recorded deltas. The complete roster is independently checked on every changed proposal.
+
+After the build and shell setup above, use fresh output directories.
+
+```sh
+bench=benchmarks/roster/trade_bench.py
+report=benchmarks/roster/trade_report.py
+roster_python "$bench" build/tie-a 148601 148602 148603 --batch --sample-seed 1 \
+  --arms loki-recover matched-churn native-spread loki-churn matched-spread \
+  native-recover loki-spread matched-recover native-churn
+roster_python "$bench" build/tie-b 148603 148602 148601 --batch --sample-seed 17 \
+  --arms native-churn matched-recover loki-spread native-recover matched-spread \
+  loki-churn native-spread matched-churn loki-recover
+roster_python "$report" build/tie-{a,b} > build/tie-live.csv
+```
+
+`tie_ms` includes all tie-breaking time, even for late proposals. `retied` counts changed decisions on time. `churn_delta` and `full_delta` sum the local differences against the original recovery at each decision on that same trajectory. Negative values mean fewer changed shifts or fewer weeks at capacity. `reassignments` counts every accepted ownership change, including repeated changes to a shift. `final_changes` compares the final roster with the fair start and `full_weeks` counts physician-weeks at capacity in the final roster.
+
 ### Preference exchanges
 
 `champ-ed-exchange` pairs Loki priority and native CP-SAT at five seconds each with presolve and LP disabled. Seeds 9201–9203 each have identical ordinary-order models with three suggestion sets. The first suggests 24 weeks, the second all 26 weeks, and the third the complete roster after three passes over pairs of shifts within each week. A swap must improve total preference points, preserve weekly shift counts and satisfy every hard limit. The suggestions remain reversible. Separate Loki trials compare checked first and final solutions at 0.4 work units.

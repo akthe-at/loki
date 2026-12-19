@@ -12,6 +12,7 @@ from time import perf_counter as now
 import ed
 import runner
 import screening
+import ties
 import trades
 import workload
 from checks import require
@@ -21,7 +22,9 @@ SOLVERS = ("loki", "matched", "native")
 DIRECT = tuple(f"{arm}-direct" for arm in SOLVERS)
 RANKED = tuple(f"{arm}-ranked" for arm in SOLVERS)
 FAST = tuple(f"{arm}-fast" for arm in SOLVERS)
-RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS)
+SPREAD = tuple(f"{arm}-spread" for arm in SOLVERS)
+TIES = SPREAD + tuple(f"{arm}-churn" for arm in SOLVERS)
+RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES
 SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
 COMPACT = FAST + SPLIT
 PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS) + COMPACT
@@ -80,12 +83,31 @@ def step(
         if bound == 0:
             return [], "screened", 0
         if source is not None:
-            event["source"] = source
-            return changes, "recovered", bound
+            return _recovered(s, arm, released, changes, bound, source, event)
         arm = arm.split("-", 1)[0]
     return trades.repair(
         s, team, released, "loki" if arm == "random" else arm, root, ms, worker
     )
+
+
+def _recovered(
+    s: workload.Schedule,
+    arm: str,
+    released: set,
+    changes: list,
+    bound: int,
+    source: str,
+    event: dict,
+) -> tuple:
+    """Charge optional tie-breaking separately from certifying the gain."""
+    if arm in TIES:
+        before = now()
+        changes, churn, full = ties.choose(
+            s, released, changes, bound, flexible=arm in SPREAD
+        )
+        event.update(tie_s=now() - before, churn_delta=churn, full_delta=full)
+    event["source"] = source
+    return changes, "recovered", bound
 
 
 def whole(case: dict, start: list, bands: list, root: Path, end: float) -> tuple:

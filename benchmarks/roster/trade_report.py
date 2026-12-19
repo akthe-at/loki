@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 import ed
 import screening
+import ties
 import trades
 import workload
 from checks import require
@@ -24,6 +25,8 @@ from trade_bench import (
     SCREENED,
     SOLVERS,
     SPLIT,
+    SPREAD,
+    TIES,
     verify,
 )
 
@@ -47,25 +50,7 @@ def replay(root: Path, row: dict) -> dict:
     require(all(row[k] == v for k, v in result.items()), "result mismatch")
     stats = result["stats"]
     if arm in SCREENED:
-        index = None
-        for s, team, released, e in releases(case, start, bands, row, events):
-            bound = screening.priced(
-                s, team, released, calendar=True, split=arm in SPLIT
-            )
-            require(bound == e["screen_ub"], "screen replay mismatch")
-            if arm in RECOVER and bound:
-                if index is None:
-                    index = screening.Index(s, trades.available_points(s))
-                value, changes, source = index.recover(team, released)
-                require(
-                    value == bound
-                    and source == e.get("source")
-                    and bool(changes) == (e["status"] == "recovered")
-                    and (
-                        not changes or [list(pair) for pair in changes] == e["changes"]
-                    ),
-                    "recovery replay mismatch",
-                )
+        _replay_screens(case, start, bands, row, events)
 
     def gain(t: float) -> int | None:
         if t < row["setup"]:
@@ -74,6 +59,18 @@ def replay(root: Path, row: dict) -> dict:
             max(e["gain"], 0) for e in events if e["t"] <= min(t, row["seconds"])
         )
 
+    accepted = [
+        e
+        for e in events
+        if (e["gain"] > 0 or arm == "neutral") and e["t"] <= row["seconds"]
+    ]
+    final = start.copy()
+    for e in accepted:
+        for i, p in e["changes"]:
+            final[i] = p
+    weeks = Counter(
+        (p, slot[0] // 168) for p, slot in zip(final, case["slots"], strict=True)
+    )
     at_six = [e for e in events if e["t"] <= min(6, row["seconds"])]
     return {
         "run": root.name,
@@ -109,6 +106,15 @@ def replay(root: Path, row: dict) -> dict:
             for e in events
             if e["status"] == "recovered" and e["t"] <= row["seconds"]
         ),
+        "tie_ms": round(sum(e.get("tie_s", 0) for e in events) * 1000, 3),
+        "retied": sum(
+            bool(e.get("churn_delta") or e.get("full_delta")) for e in accepted
+        ),
+        "churn_delta": sum(e.get("churn_delta", 0) for e in accepted),
+        "full_delta": sum(e.get("full_delta", 0) for e in accepted),
+        "full_weeks": sum(n == case["weekly"] for n in weeks.values()),
+        "reassignments": sum(len(e["changes"]) for e in accepted),
+        "final_changes": sum(p != q for p, q in zip(start, final, strict=True)),
         "screen_ms": round(sum(e.get("screen_s", 0) for e in events) * 1000, 3),
         "index_ms": round(sum(e.get("index_s", 0) for e in events) * 1000, 3),
         "select_ms": (
@@ -121,6 +127,36 @@ def replay(root: Path, row: dict) -> dict:
         "last_return_ms": round(events[-1]["t"] * 1000) if events else None,
         "late_ms": round(result["overrun"] * 1000, 2),
     }
+
+
+def _replay_screens(
+    case: dict, start: list, bands: list, row: dict, events: list
+) -> None:
+    """Rebuild each bound and any subsequent choice between tied optima."""
+    arm = row["arm"]
+    index = None
+    for s, team, released, e in releases(case, start, bands, row, events):
+        bound = screening.priced(s, team, released, calendar=True, split=arm in SPLIT)
+        require(bound == e["screen_ub"], "screen replay mismatch")
+        if arm in RECOVER and bound:
+            if index is None:
+                index = screening.Index(s, trades.available_points(s))
+            value, changes, source = index.recover(team, released)
+            if changes and arm in TIES:
+                changes, churn, full = ties.choose(
+                    s, released, changes, value, flexible=arm in SPREAD
+                )
+                require(
+                    (churn, full) == (e["churn_delta"], e["full_delta"]),
+                    "tie score drift",
+                )
+            require(
+                value == bound
+                and source == e.get("source")
+                and bool(changes) == (e["status"] == "recovered")
+                and (not changes or [list(pair) for pair in changes] == e["changes"]),
+                "recovery replay mismatch",
+            )
 
 
 def releases(
