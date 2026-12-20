@@ -560,6 +560,8 @@ pb_cdcl :: proc(t: ^PB_Tree, original: ^Model) -> (PB_Route, Result, int, []bool
 	s.phase_saving = false
 	_ = initial_search(&s, &m, t.goal, .Coefficients)
 	hints_apply(&m, &s)
+	flips: PB_Flips
+	defer pb_flips_destroy(&flips)
 	bits := make([]bool, m.formula.num_vars)
 	defer delete(bits)
 	for {
@@ -579,6 +581,16 @@ pb_cdcl :: proc(t: ^PB_Tree, original: ^Model) -> (PB_Route, Result, int, []bool
 		pb_offer(t, bits)
 		ensure(t.cost < prev, "loki: invalid Boolean optimization witness")
 		if t.cost == low {return pb_finish(t, true)}
+
+		// Only clauses may constrain a private penalty literal. Presolve
+		// can introduce additional rows, in which case skip the heuristic.
+		if con == 0 && !pb_interrupt(t) {
+			if prev == max(int) {flips = pb_flips_make(t, m.formula.clauses[:], row)}
+			pb_improve(t, &flips, row, bits)
+			s.search_work += flips.work
+			flips.work = 0
+			if t.cost == low {return pb_finish(t, true)}
+		}
 
 		// Remove non-root charges before changing k. Recheck immediately:
 		// a new cap can force literals without a new trail event.
