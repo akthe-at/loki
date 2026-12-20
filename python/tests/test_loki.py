@@ -58,8 +58,8 @@ class Counting:
     def __getattr__(self, name: str) -> Callable[..., object]:
         """Return lib's function name, wrapped to count or check it."""
         f = getattr(self._lib, name)
-        if name.startswith("loki_stop_"):
-            return f  # a stop flag, not a model
+        if name.startswith(("loki_stop_", "loki_roster_")):
+            return f  # These calls have no model handle.
         if name == "loki_model_new":
 
             def new() -> int:

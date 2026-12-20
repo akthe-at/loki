@@ -1,4 +1,4 @@
-package screen
+package roster_screen
 
 import "core:testing"
 
