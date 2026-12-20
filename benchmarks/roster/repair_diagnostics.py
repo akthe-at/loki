@@ -54,7 +54,14 @@ class Comparison:
     """Keep the incumbent fixed and the adapter processes warm across releases."""
 
     def __init__(
-        self, data: dict, scratch: Path, stack: ExitStack, *, projected: bool = False
+        self,
+        data: dict,
+        scratch: Path,
+        stack: ExitStack,
+        *,
+        projected: bool = False,
+        tree: bool = False,
+        stability: bool = False,
     ) -> None:
         """Rebuild the common start and verify the original roster."""
         case = ed.generate(data["seed"])
@@ -73,16 +80,29 @@ class Comparison:
         self.stack = stack
         self.workers = {}
         self.arms = ["loki", "guided", "matched", "native"]
+        self.stability = stability
+        if stability:
+            self.arms = [
+                "loki",
+                "tree-counts",
+                "packed-counts",
+                "stable",
+                "matched",
+                "native",
+            ]
         if projected:
             self.arms.append("projected")
+        if tree:
+            self.arms.extend(("tree", "tree-counts", "matched-counts", "native-counts"))
 
     def fallback(self, directory: Path, data: dict) -> Iterator[tuple]:
         """Freeze the original Loki trajectory before each on-time fallback solve."""
         seed = data["seed"]
-        events = json.loads((directory / f"{seed}-loki-priced.json").read_text())
+        control = "loki-priced-counts" if self.stability else "loki-priced"
+        events = json.loads((directory / f"{seed}-{control}.json").read_text())
         case, start, bands = self.s.case, self.s.roster, self.s.bands
-        result = verify(case, start, "loki-priced", events, data["seconds"])
-        row = dict(data, arm="loki-priced", **result)
+        result = verify(case, start, control, events, data["seconds"])
+        row = dict(data, arm=control, **result)
         stream = releases(case, start, bands, row, events)
         for j, (s, team, released, event) in enumerate(stream):
             if event["t"] > data["seconds"]:
@@ -98,9 +118,12 @@ class Comparison:
         """Measure through result decoding, then verify the complete assignment."""
         arm, ms, work = trial
         guided = arm in ("guided", "projected")
-        if (arm == "loki" or guided) and trial not in self.workers:
+        tree = arm in ("tree", "tree-counts")
+        if (arm == "loki" or guided or tree) and trial not in self.workers:
             self.workers[trial] = self.stack.enter_context(
-                trades.batch(self.scratch, ms, direct=False, guided=guided, work=work)
+                trades.batch(
+                    self.scratch, ms, direct=False, guided=guided, work=work, tree=tree
+                )
             )
         stats = {}
         begin = perf_counter()
@@ -108,11 +131,12 @@ class Comparison:
             self.s,
             team,
             released,
-            "loki" if guided else arm,
+            "packed-counts" if arm == "stable" else "loki" if guided else arm,
             self.scratch,
             ms,
             self.workers.get(trial),
             suggestion=hint if guided else None,
+            reference=self.s.roster if arm == "stable" else None,
             telemetry=stats,
             project=arm == "projected",
         )
@@ -129,7 +153,18 @@ class Comparison:
             require(
                 gain <= bound and (status != "optimal" or gain == bound), "score drift"
             )
+        if stats.get("tie_status"):
+            self._check_tie(team, released, changes, gain, stats)
+        details = {}
+        if self.stability:
+            details = {
+                "changes": len(changes),
+                "tie_status": stats.get("tie_status"),
+                "saved": stats.get("tie_after", 0) - stats.get("tie_before", 0),
+                "tie_ms": 1000 * stats.get("tie_s", 0),
+            }
         return dict(
+            **details,
             arm=arm,
             ms=ms if not work else None,
             work_limit=work or None,
@@ -152,6 +187,44 @@ class Comparison:
                     "conflicts",
                 )
             },
+        )
+
+    def _check_tie(
+        self, team: list, released: set, changes: list, gain: int, stats: dict
+    ) -> None:
+        """Independently minimize changes in the unprojected model, outside timing."""
+        self._check_points(stats["primary"], gain)
+        if stats["tie_status"] != "optimal":
+            require(changes == stats["primary"], "lost primary witness")
+            return
+        pairs, w, hints, rows = trades.model(self.s, team, released)
+        target = sum(w[x] for x in hints) + gain
+        rows.append((list(range(len(w))), w, target, target))
+        loyalty = [int(x in hints) for x in range(len(w))]
+        status, bits, score, upper = trades.cp(
+            (pairs, loyalty, hints, rows), 1000, native=False
+        )
+        require(
+            status == "optimal"
+            and score == upper == len(released) - len(changes) == stats["tie_after"],
+            "independent tie proof failed",
+        )
+        require(
+            len(bits) == len(released)
+            and {pairs[x][0] for x in bits} == released
+            and sum(loyalty[x] for x in bits) == score,
+            "invalid tie reference",
+        )
+        self._check_points([pairs[x] for x in bits], gain)
+
+    def _check_points(self, changes: list, gain: int) -> None:
+        roster = self.s.roster.copy()
+        for i, p in changes:
+            roster[i] = p
+        score = workload.measure(self.s.case, roster, self.s.bands)
+        require(
+            score["penalty"] == 0 and score["points"] == self.points + gain,
+            "invalid tie roster",
         )
 
     def release(
@@ -204,6 +277,8 @@ def diagnose(
     sweep: bool,
     fallback: bool = False,
     projected: bool = False,
+    tree: bool = False,
+    stability: bool = False,
 ) -> Iterator[dict]:
     """Use private scratch files, leaving each input directory untouched."""
     for path in sorted(directory.glob("[0-9]*.json")):
@@ -212,7 +287,14 @@ def diagnose(
         data = json.loads(path.read_text())
         require(data["size"] == 4 and 1 <= data["count"] <= 8, "unsupported release")
         with TemporaryDirectory() as tmp, ExitStack() as stack:
-            comparison = Comparison(data, Path(tmp), stack, projected=projected)
+            comparison = Comparison(
+                data,
+                Path(tmp),
+                stack,
+                projected=projected,
+                tree=tree,
+                stability=stability,
+            )
             stream = (
                 comparison.fallback(directory, data)
                 if fallback
@@ -245,14 +327,26 @@ if __name__ == "__main__":
     parser.add_argument(
         "--fallback",
         action="store_true",
-        help="use actual fallback releases from saved loki-priced events",
+        help="use saved fallback releases from the corresponding live control",
     )
     parser.add_argument(
         "--projected",
         action="store_true",
         help="also eliminate fixed and binary choices in guided Loki",
     )
+    parser.add_argument(
+        "--tree",
+        action="store_true",
+        help="compare the LP tree and duration bounds across backends",
+    )
+    parser.add_argument(
+        "--stability",
+        action="store_true",
+        help="compare the packed adapter and check minimum-change proofs with CP-SAT",
+    )
     args = parser.parse_args()
+    if args.stability and (args.tree or args.projected):
+        parser.error("--stability selects a separate set of backends")
     if args.frozen < 1:
         parser.error("expected a positive release count")
     writer = None
@@ -263,6 +357,8 @@ if __name__ == "__main__":
             sweep=args.sweep,
             fallback=args.fallback,
             projected=args.projected,
+            tree=args.tree,
+            stability=args.stability,
         ):
             if writer is None:
                 writer = csv.DictWriter(

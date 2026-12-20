@@ -9,8 +9,11 @@ from pathlib import Path
 from random import Random
 from time import perf_counter as now
 
+import durations
 import ed
+import packed_tree
 import pricing
+import quick
 import runner
 import screening
 import ties
@@ -30,7 +33,27 @@ ANCHORED = tuple(
 )
 GUIDED = "loki-priced-guided"
 PROJECTED = "loki-priced-projected"
-PRICED = (*(f"{arm}-priced" for arm in SOLVERS), GUIDED, PROJECTED)
+TREE = "loki-priced-tree"
+COUNTS = {
+    "loki-priced-counts": "tree-counts",
+    "matched-priced-counts": "matched-counts",
+    "native-priced-counts": "native-counts",
+}
+TREE_ARMS = (TREE, "loki-priced-counts")
+STABLE = "loki-priced-stable"
+POLISH = "loki-priced-polish"
+QUICK = tuple(f"{arm}-priced-quick" for arm in SOLVERS)
+PACKED = ("loki-priced-packed", STABLE, POLISH, QUICK[0])
+POLISH_SECONDS = 0.3
+PRICED = (
+    *(f"{arm}-priced" for arm in SOLVERS),
+    GUIDED,
+    PROJECTED,
+    TREE,
+    *COUNTS,
+    *PACKED,
+    *QUICK[1:],
+)
 RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES + ANCHORED + PRICED
 SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
 COMPACT = FAST + SPLIT
@@ -82,21 +105,19 @@ def step(
     if arm in SCREENED:
         event["select_s"] = now() - before
         before = now()
-        source = None
-        if arm in RECOVER:
-            require(index is not None, "missing recovery index")
-            bound, changes, source = index.recover(team, released, **options)
-        elif index is not None:
-            bound = index.priced(team, released, split=arm in SPLIT)
-        else:
-            bound = screening.priced(s, team, released, calendar=True)
+        bound, changes, source = _screen(s, arm, team, released, index, options)
         event["screen_s"] = now() - before
         event["screen_ub"] = bound
         if bound == 0:
             return [], "screened", 0
         if source is not None:
             return _recovered(s, arm, released, changes, bound, source, event)
-        arm = arm.split("-", 1)[0]
+        if arm in PACKED:
+            options = {
+                "reference": s.roster if arm == STABLE else None,
+                "telemetry": event,
+            }
+        arm = _backend(arm)
     return trades.repair(
         s,
         team,
@@ -108,6 +129,28 @@ def step(
         **options,
         **({"project": True} if project else {}),
     )
+
+
+def _screen(
+    s: workload.Schedule,
+    arm: str,
+    team: list,
+    released: set,
+    index: screening.Index | None,
+    options: dict,
+) -> tuple:
+    if arm in RECOVER:
+        require(index is not None, "missing recovery index")
+        return index.recover(team, released, **options)
+    if index is not None:
+        return index.priced(team, released, split=arm in SPLIT), [], None
+    return screening.priced(s, team, released, calendar=True), [], None
+
+
+def _backend(arm: str) -> str:
+    if arm in PACKED:
+        return "packed-counts"
+    return "tree" if arm == TREE else COUNTS.get(arm, arm.split("-", 1)[0])
 
 
 def _recovered(
@@ -171,6 +214,60 @@ def whole(case: dict, start: list, bands: list, root: Path, end: float) -> tuple
     )
 
 
+def restoration_release(
+    s: workload.Schedule, start: list, changed: set, rng: Random, count: int
+) -> tuple:
+    """Link current owners to former owners, releasing only changed shifts."""
+    i = rng.choice(sorted(changed))
+    team = [s.roster[i], start[i]]
+    while len(team) < 4:
+        linked = [
+            start[j]
+            for p in team
+            for j in sorted(s.work[p] & changed)
+            if start[j] not in team
+        ]
+        team.append(rng.choice(linked or sorted(set(range(len(s.work))) - set(team))))
+    released = set()
+    for p in team:
+        jobs = sorted(s.work[p] & changed)
+        rng.shuffle(jobs)
+        jobs.sort(key=lambda j: start[j] not in team)
+        released.update(jobs[:count])
+    return team, released
+
+
+def _polish(
+    s: workload.Schedule,
+    start: list,
+    args: argparse.Namespace,
+    events: list,
+    end: float,
+    arm: str,
+) -> None:
+    """Spend at most the reserved time on equal-score restorations."""
+    if arm != POLISH or not events or events[-1]["t"] > args.seconds:
+        return
+    until = min(end, now() + POLISH_SECONDS)
+    rng = Random(args.sample_seed)  # noqa: S311 - independent replayable sequence
+    changed = {i for i, p in enumerate(s.roster) if p != start[i]}
+    while changed and now() < until:
+        begin = now()
+        team, released = restoration_release(s, start, changed, rng, args.count)
+        event = {"status": "polish", "gain": 0, "ub": None, "select_s": now() - begin}
+        problem = trades.model(s, team, released)
+        problem[3].extend(durations.bounds(s, team, released, problem[0]))
+        changes = packed_tree.restore(problem, start, args.ms, event)
+        for i, p in changes:
+            s.move(i, p)
+            if start[i] == p:
+                changed.remove(i)
+        event.update(
+            t=args.seconds + (now() - end), changes=changes, polish_s=now() - begin
+        )
+        events.append(event)
+
+
 def trial(
     case: dict,
     start: list,
@@ -197,7 +294,8 @@ def trial(
     s = workload.Schedule(case, start, bands)
     before = now()
     scores = trades.available_points(s) if arm in INDEXED else None
-    index = screening.Index(s, scores) if arm in COMPACT else None
+    screen = quick.Index if arm in QUICK else screening.Index
+    index = screen(s, scores) if arm in COMPACT else None
     scarcity = (
         trades.Scarcity(s, scores, policy=arm.split("-")[1])
         if arm in ANCHORED
@@ -206,25 +304,35 @@ def trial(
     remaining = None
     if arm in PRICED:
         prices = pricing.Prices(s, pricing.estimate(s))
-        scarcity = pricing.Selector(s, scores, prices)
+        selector = quick.Selector if arm in QUICK else pricing.Selector
+        scarcity = selector(s, scores, prices)
         remaining = prices.upper - sum(s.points[i][p] for i, p in enumerate(start))
         require(remaining >= 0, "start above global upper bound")
     index_s = now() - before
-    rng = Random(args.sample_seed)  # noqa: S311 - repeatable sampling
+    generator = quick.Draws if arm in QUICK else Random
+    rng = generator(args.sample_seed)
     events = []
     end = begin + args.seconds - setup
-    use_batch = args.batch and (arm.startswith("loki") or arm == "random")
+    use_batch = (
+        args.batch and arm not in PACKED and (arm.startswith("loki") or arm == "random")
+    )
     with (
         trades.batch(
             args.root,
             args.ms,
             direct=arm.endswith("-direct"),
             guided=arm in (GUIDED, PROJECTED),
+            tree=arm in TREE_ARMS,
         )
         if use_batch
         else nullcontext() as worker
     ):
-        while now() < end:
+        primary_end = (
+            end - min(POLISH_SECONDS, max(0, (end - now()) / 2))
+            if arm == POLISH
+            else end
+        )
+        while now() < primary_end:
             event = {"index_s": index_s} if scores is not None and not events else {}
             if remaining is not None and not events:
                 event.update(prices=prices.prices, upper=prices.upper)
@@ -267,11 +375,17 @@ def trial(
                 require(remaining >= 0, "proposal above global upper bound")
                 if not remaining:
                     break
+    _polish(s, start, args, events, end, arm)
     return events
 
 
 def check_bounds(arm: str, e: dict) -> None:
     """Keep skip certificates separate from local solver proofs."""
+    if e["status"] == "polish":
+        require(
+            arm == POLISH and e["gain"] == 0 and e["ub"] is None, "invalid restoration"
+        )
+        return
     if arm in SCREENED:
         require(e["screen_ub"] >= max(0, e["gain"]), "invalid screen bound")
         require((e["status"] == "screened") == (e["screen_ub"] == 0), "unsafe skip")
@@ -289,6 +403,42 @@ def check_bounds(arm: str, e: dict) -> None:
         require(e["gain"] == e["ub"], "invalid local optimum")
     if e["status"] == "feasible":
         require(e["gain"] <= e["ub"], "invalid local bound")
+
+
+def _check_tie(
+    case: dict, bands: list, arm: str, roster: list, start: list, points: int, e: dict
+) -> None:
+    if "tie_status" not in e:
+        require(e["status"] != "polish", "missing restoration proof status")
+        return
+    changed = e["changes"]
+    if e["status"] == "polish":
+        restored = sum(start[i] == p for i, p in changed)
+        require(
+            all(roster[i] != start[i] for i, _ in changed)
+            and restored == e["tie_after"]
+            and (not changed or restored > 0),
+            "restoration drift",
+        )
+    if "primary" in e:
+        first = roster.copy()
+        for i, p in e["primary"]:
+            first[i] = p
+        original = workload.measure(case, first, bands)
+        require(
+            arm == STABLE
+            and e["status"] == "optimal"
+            and e["gain"] > 0
+            and original["penalty"] == 0
+            and original["points"] == points + e["gain"]
+            and len(changed) <= len(e["primary"]),
+            "primary score drift",
+        )
+    require(
+        e["tie_status"] in ("optimal", "timeout", "fixed")
+        and (e["tie_status"] == "optimal" or changed == e.get("primary", [])),
+        "unproved tie change",
+    )
 
 
 def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> dict:
@@ -309,6 +459,7 @@ def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> d
         previous = e["t"]
         check_bounds(arm, e)
         changed = e["changes"]
+        _check_tie(case, bands, arm, roster, start, points, e)
         proposal = roster.copy()
         for i, p in changed:
             proposal[i] = p
@@ -324,7 +475,7 @@ def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> d
         if e["t"] > seconds:
             continue
         stats[e["status"]] += 1
-        if e["gain"] > 0 or arm == "neutral":
+        if e["gain"] > 0 or arm == "neutral" or e["status"] == "polish":
             roster = proposal
             points += e["gain"]
         if e["gain"] > 0:

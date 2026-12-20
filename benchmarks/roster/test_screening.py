@@ -6,6 +6,7 @@ from pathlib import Path
 from random import Random
 from unittest.mock import patch
 
+import quick
 import screening
 import trades
 import workload
@@ -67,6 +68,10 @@ class ScreeningTest(unittest.TestCase):
             )
             split = index.priced(team, set(release), split=True)
             value, changes, source = index.recover(team, set(release))
+            self.assertEqual(
+                quick.Index(s, trades.available_points(s)).recover(team, set(release)),
+                (value, changes, source),
+            )
             self.assertEqual(value, split)
             self.assertEqual(bool(changes), bool(source))
             if changes:
@@ -94,7 +99,17 @@ class ScreeningTest(unittest.TestCase):
 
     def test_recovery(self) -> None:
         """Only a checked bound match can replace a positive-bound solve."""
-        from trade_bench import GUIDED, PROJECTED, RECOVER, check_bounds, step
+        from trade_bench import (
+            COUNTS,
+            GUIDED,
+            PACKED,
+            PROJECTED,
+            RECOVER,
+            STABLE,
+            TREE,
+            check_bounds,
+            step,
+        )
 
         case = tiny()
         bands = [[(9, 9), (1, 1), (0, 0), (0, 0)]] * 4
@@ -124,11 +139,27 @@ class ScreeningTest(unittest.TestCase):
                 select.return_value = (team, set(team))
                 with patch("screening.attains", return_value=False):
                     self.assertEqual(step(*args, index=index), ([], "unknown", None))
+                if arm in PACKED:
+                    repair.assert_called_once_with(
+                        s,
+                        team,
+                        set(team),
+                        "packed-counts",
+                        Path(),
+                        12,
+                        None,
+                        reference=s.roster if arm == STABLE else None,
+                        telemetry=event,
+                    )
+                    continue
+                backend = (
+                    "tree" if arm in (TREE, "loki-priced-counts") else arm.split("-")[0]
+                )
                 repair.assert_called_once_with(
                     s,
                     team,
                     set(team),
-                    arm.split("-")[0],
+                    backend + "-counts" if arm in COUNTS else backend,
                     Path(),
                     12,
                     None,

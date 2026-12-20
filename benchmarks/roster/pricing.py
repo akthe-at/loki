@@ -1,6 +1,7 @@
 """Workload prices for zero-penalty ED preference repairs."""
 
 from collections import defaultdict
+from itertools import accumulate
 from random import Random
 
 import trades
@@ -129,13 +130,16 @@ class Selector:
             q = rng.choice(self.options[i])
             team = [p, q, *rng.sample(sorted(people - {p, q}), 2)]
 
+        return team, self._release(team, i, rng, count), None
+
+    def _release(self, team: list, i: int | None, rng: Random, count: int) -> set:
         released = set()
         for doctor in team:
             picks = self._rank(doctor, team, rng, count)
-            if i is not None and doctor == p and i not in picks:
+            if i is not None and doctor == team[0] and i not in picks:
                 picks[-1] = i
             released.update(picks)
-        return team, released, None
+        return released
 
     def _rank(self, owner: int, team: list, rng: Random, count: int) -> list:
         """Keep one random pick after ranking by best adjusted transfer gain."""
@@ -153,7 +157,7 @@ class Selector:
         return [*jobs[: count - 1], rng.choice(jobs[count - 1 :])]
 
 
-def check(case: dict, bands: list, prices: list) -> int:
+def check(case: dict, bands: list, prices: list, *, duration: bool = False) -> int:
     """Verify a saved certificate directly from ungrouped ED shifts and eligibility."""
     import ed
 
@@ -163,6 +167,7 @@ def check(case: dict, bands: list, prices: list) -> int:
         for (lo, hi), v in zip(band, row, strict=True):
             total += v * (hi if v > 0 else lo)
         require(band[0][0] % 3 == band[0][1] % 3 == 0, "unaligned band")
+    tariffs = []
     for slot in case["slots"]:
         a, b, site = slot
         require((b - a) % 3 == 0, "unaligned duration")
@@ -177,4 +182,51 @@ def check(case: dict, bands: list, prices: list) -> int:
                 best = value if best is None else max(best, value)
         require(best is not None, "uncovered shift")
         total += best
+        if duration:
+            tariffs.append(best)
+    if duration:
+        total = min(total, _duration_bound(case, bands, tariffs))
     return total // SCALE
+
+
+def _duration_bound(case: dict, bands: list, tariffs: list) -> int:
+    """Price coverage once, then maximize each physician's net points separately."""
+    import ed
+
+    # Every eligible job belongs to one of these four disjoint classes.
+    kinds = {(6, 0): 0, (9, 0): 1, (9, 1): 2, (12, 0): 3}
+    values = [[[] for _ in kinds] for _ in bands]
+    for slot, price in zip(case["slots"], tariffs, strict=True):
+        a, _b, site = slot
+        length, _, night, _ = workload.attributes(slot)
+        require((length, night) in kinds, "unsupported ED shift class")
+        k = kinds[length, night]
+        for p, (preferred, band) in enumerate(case["preferred"]):
+            if ed._available(case, slot, p):
+                points = (site == preferred) + 2 * (a % 24 // 8 == band)
+                values[p][k].append(SCALE * points - price)
+    total = sum(tariffs)
+    for groups, band in zip(values, bands, strict=True):
+        prefix = [list(accumulate(sorted(g, reverse=True), initial=0)) for g in groups]
+        total += _best_load(prefix, band, case["capacity"])
+    return total
+
+
+def _best_load(prefix: list, band: list, capacity: int) -> int:
+    """Maximize top-k sums under integer hours, shifts and night limits."""
+    (lo, hi), (few, many), (nlo, nhi), _ = band
+    short, day, night, long = prefix
+    best = None
+    for n in range(few, min(many, capacity) + 1):
+        # Hours = 9*n + 3*(long count - short count).
+        for delta in range(-((9 * n - lo) // 3), (hi - 9 * n) // 3 + 1):
+            for a in range(max(0, -delta), min(len(short), len(long) - delta)):
+                regular = n - 2 * a - delta
+                for c in range(
+                    max(nlo, regular - len(day) + 1),
+                    min(nhi + 1, len(night), regular + 1),
+                ):
+                    score = short[a] + long[a + delta] + night[c] + day[regular - c]
+                    best = score if best is None else max(score, best)
+    require(best is not None, "no feasible duration counts")
+    return best

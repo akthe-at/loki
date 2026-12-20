@@ -29,12 +29,14 @@ from trade_bench import (
     SOLVERS,
     SPLIT,
     SPREAD,
+    STABLE,
     TIES,
+    restoration_release,
     verify,
 )
 
 
-def replay(root: Path, row: dict) -> dict:
+def replay(root: Path, row: dict, *, duration_bound: bool = False) -> dict:
     """Recheck the fixture, recorded stages, every proposal and all aggregate gains."""
     seed, arm = row["seed"], row["arm"]
     case = ed.generate(seed)
@@ -51,6 +53,18 @@ def replay(root: Path, row: dict) -> dict:
     events = json.loads((root / f"{seed}-{arm}.json").read_text())
     result = verify(case, start, arm, events, row["seconds"])
     require(all(row[k] == v for k, v in result.items()), "result mismatch")
+    extra = {}
+    if duration_bound:
+        upper = None
+        if arm in PRICED and events:
+            upper = pricing.check(case, bands, events[0]["prices"], duration=True)
+            require(
+                row["final"] <= upper <= result["upper"], "invalid duration certificate"
+            )
+        extra = {
+            "duration_upper": upper,
+            "duration_gap": None if upper is None else upper - row["final"],
+        }
     stats = result["stats"]
     opportunities = (
         _replay_screens(case, start, bands, row, events)
@@ -68,7 +82,8 @@ def replay(root: Path, row: dict) -> dict:
     accepted = [
         e
         for e in events
-        if (e["gain"] > 0 or arm == "neutral") and e["t"] <= row["seconds"]
+        if (e["gain"] > 0 or arm == "neutral" or e["status"] == "polish")
+        and e["t"] <= row["seconds"]
     ]
     final = start.copy()
     for e in accepted:
@@ -78,6 +93,7 @@ def replay(root: Path, row: dict) -> dict:
         (p, slot[0] // 168) for p, slot in zip(final, case["slots"], strict=True)
     )
     at_six = [e for e in events if e["t"] <= min(6, row["seconds"])]
+    on_time = [e for e in events if e["t"] <= row["seconds"]]
     return {
         "run": root.name,
         "seed": seed,
@@ -98,6 +114,7 @@ def replay(root: Path, row: dict) -> dict:
         "gain": gain(row["seconds"]),
         "final": row["final"],
         "fair_cost": 0,
+        **extra,
         "global_upper": result.get("upper"),
         "global_gap": result["upper"] - row["final"] if "upper" in result else None,
         "trials": sum(
@@ -114,6 +131,10 @@ def replay(root: Path, row: dict) -> dict:
             for e in events
             if e["status"] == "recovered" and e["t"] <= row["seconds"]
         ),
+        "restored": sum(e["tie_after"] for e in on_time if e["status"] == "polish"),
+        "polish_ms": round(1000 * sum(e.get("polish_s", 0) for e in events), 3),
+        "tie_optimal": sum(e.get("tie_status") == "optimal" for e in on_time),
+        "tie_timeouts": sum(e.get("tie_status") == "timeout" for e in on_time),
         "tie_ms": round(sum(e.get("tie_s", 0) for e in events) * 1000, 3),
         "retied": sum(
             bool(e.get("churn_delta") or e.get("full_delta")) for e in accepted
@@ -206,6 +227,9 @@ def _replay_screens(
         if scarce is None:
             scarce = {i for i in range(len(start)) if 1 <= len(_options(s, i)) <= 3}
             opportunities["initial_scarce"] = len(scarce)
+        if e["status"] == "polish":
+            require(e["tie_before"] == 0, "invalid restoration start")
+            continue
         bound = screening.priced(s, team, released, calendar=True, split=arm in SPLIT)
         require(bound == e["screen_ub"], "screen replay mismatch")
         if e["t"] <= row["seconds"]:
@@ -239,6 +263,16 @@ def _replay_screens(
     return opportunities
 
 
+def _check_primary(arm: str, e: dict, released: set, team: list) -> None:
+    if arm == STABLE and e["status"] == "optimal" and e["gain"] > 0:
+        require(
+            all(i in released and p in team for i, p in e["primary"])
+            and e["tie_before"] == len(released) - len(e["primary"])
+            and e["tie_after"] == len(released) - len(e["changes"]),
+            "invalid primary witness",
+        )
+
+
 def releases(
     case: dict, start: list, bands: list, row: dict, events: list
 ) -> Iterator[tuple]:
@@ -258,8 +292,12 @@ def releases(
         scarcity = pricing.Selector(s, scores, prices)
     reference = Random(row.get("sample_seed", 1)) if arm in RANKED else None  # noqa: S311 - exact baseline
     size, count = row["size"], row["count"]
+    restore_rng = Random(row.get("sample_seed", 1))  # noqa: S311 - separate replay
     for e in events:
-        if scarcity is not None:
+        if e["status"] == "polish":
+            changed = {i for i, p in enumerate(s.roster) if start[i] != p}
+            team, released = restoration_release(s, start, changed, restore_rng, count)
+        elif scarcity is not None:
             team, released, target = scarcity.select(rng, count)
             require(target == e["target"], "scarcity target drift")
         else:
@@ -278,8 +316,9 @@ def releases(
         require(
             all(i in released and p in team for i, p in e["changes"]), "wrong release"
         )
+        _check_primary(arm, e, released, team)
         yield s, team, released, e
-        if e["gain"] > 0 and e["t"] <= row["seconds"]:
+        if (e["gain"] > 0 or e["status"] == "polish") and e["t"] <= row["seconds"]:
             for i, p in e["changes"]:
                 s.move(i, p)
     if reference is not None:
@@ -597,7 +636,14 @@ if __name__ == "__main__":
         action="store_true",
         help="use workload prices in the frozen recovery audit",
     )
+    parser.add_argument(
+        "--duration-bound",
+        action="store_true",
+        help="check an extra integer workload upper bound on priced live runs",
+    )
     args = parser.parse_args()
+    if args.duration_bound and (args.audit or args.frozen):
+        parser.error("--duration-bound applies to live replay")
     if args.priced and not args.recover:
         parser.error("--priced requires --recover")
     if args.recover and not (args.audit and args.split and args.frozen > 0):
@@ -624,7 +670,7 @@ if __name__ == "__main__":
                     output.extend(audit(directory, row))
         else:
             output.extend(
-                replay(directory, json.loads(line))
+                replay(directory, json.loads(line), duration_bound=args.duration_bound)
                 for line in (directory / "results.jsonl").read_text().splitlines()
             )
     if not output:

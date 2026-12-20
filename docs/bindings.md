@@ -139,6 +139,10 @@ with Model() as m:
 | `LOKI_PROFILE_BOUNDS` | `ProfileBounds` | `profile="bounds"` | Adaptive search with stronger LP bounds for weighted Boolean and ranked goals |
 | `LOKI_PROFILE_PARTITION` | `ProfilePartition` | `profile="partition"` | Bounds plus a first-priority probe for disjoint choices in ranked goals |
 | `LOKI_PROFILE_BRANCH` | `ProfileBranch` | `profile="branch"` | Partition plus LP branching on a weighted final Boolean goal |
+| `LOKI_PROFILE_BINARY_TREE` | `ProfileBinaryTree` | `profile="binary_tree"` | Opt-in LP tree with integer slack branching |
+| `LOKI_PROFILE_BINARY_AUTO` | `ProfileBinaryAuto` | `profile="binary_auto"` | Choose Boolean branching, slack branching or ordinary search by constraint structure |
+
+The two experimental binary profiles optimize one Boolean goal with at most 128 Boolean variables and 256 normalized rows. Both accept hints, a wall limit and cancellation. Use a wall limit on difficult models. Deterministic work and conflict limits, explicit initial guidance or hint priority, multiple goals, rules, guarded rows, integer variables and unsupported model sizes or coefficients use ordinary search. The auto profile also uses ordinary search for mixed-polarity clauses. It tries a greedy start and feasible rounding when every variable has a consistent direction that helps feasibility. Only integer certificates and exhaustive search establish tree proofs.
 
 Once earlier goals are proved, read the last ranked cost’s lower bound with `loki_final_bound`, `m.FinalBound()` or `m.final_bound()`.
 

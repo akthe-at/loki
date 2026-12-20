@@ -29,19 +29,24 @@ class Projection:
             for x in range(len(pairs))
             if x not in self.fixed and x not in self.opposite
         ]
-        positions = {x: k for k, x in enumerate(self.kept)}
-        self.offset = sum(weights[x] for x in self.fixed) + sum(
+        self.positions = {x: k for k, x in enumerate(self.kept)}
+        objective, self.offset = self.objective(weights)
+        self.problem = (
+            [pairs[x] for x in self.kept],
+            objective,
+            [self.positions[x] for x in hints if x in self.positions],
+            self._rows(rows, self.positions),
+        )
+
+    def objective(self, weights: list) -> tuple[list, int]:
+        """Substitute the same constants and complements into another objective."""
+        offset = sum(weights[x] for x in self.fixed) + sum(
             weights[x] for x in self.opposite
         )
         objective = [weights[x] for x in self.kept]
         for x, y in self.opposite.items():
-            objective[positions[y]] -= weights[x]
-        self.problem = (
-            [pairs[x] for x in self.kept],
-            objective,
-            [positions[x] for x in hints if x in positions],
-            self._rows(rows, positions),
-        )
+            objective[self.positions[y]] -= weights[x]
+        return objective, offset
 
     def _rows(self, rows: list, positions: dict) -> list:
         """Substitute constants and complements in both sides of every interval."""
