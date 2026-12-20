@@ -781,7 +781,7 @@ class Model:
         plus a probe of disjoint choices on the first ranked priority) or
         "branch" (partition plus LP branching on a weighted final Boolean goal).
         "binary_tree" uses integer slack branching on small Boolean models.
-        "binary_auto" chooses the search by constraint structure. Both use
+        "binary_auto" selects exact presolve, SAT search or LP branching. Both use
         ordinary search for unsupported models, multiple goals, work or
         conflict limits, and explicit initial guidance.
         Non-default initial_search

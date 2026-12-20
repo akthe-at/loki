@@ -591,7 +591,11 @@ read_options :: proc(
 		return fail(h, ERR_ARGUMENT, caller, "negative max_conflicts %d", opts.max_conflicts)
 	}
 	switch opts.profile {
-	case PROFILE_DEFAULT, PROFILE_BINARY_TREE, PROFILE_BINARY_AUTO:
+	case PROFILE_DEFAULT:
+	case PROFILE_BINARY_TREE:
+		search.binary_search = .Tree
+	case PROFILE_BINARY_AUTO:
+		search.binary_search = .Auto
 	case PROFILE_COVERAGE:
 		loki.search_coverage_profile(search)
 	case PROFILE_FULL_ROOT:
@@ -1091,37 +1095,7 @@ optimize :: proc(
 	forget_solution(h)
 	result: loki.Result
 	solution: []bool
-	binary :=
-		opts != nil && (opts.profile == PROFILE_BINARY_TREE || opts.profile == PROFILE_BINARY_AUTO)
-	if binary && len(goals) == 1 && len(goals[0].vars) == 0 {
-		goal := goals[0]
-		// The tree minimizes. Keep all reported values in the caller's direction,
-		// including bounds and the first incumbent when a limit is reached.
-		neg: []int
-		defer delete(neg)
-		if maximize {
-			neg = make([]int, len(goal.lits))
-			for &w, i in neg {w = -(goal.weights[i] if goal.weights != nil else 1)}
-			goal.weights = neg
-		}
-		value: int
-		result, value, solution = loki.experimental_pb(
-			&h.model,
-			goal,
-			&search,
-			adaptive = opts.profile == PROFILE_BINARY_AUTO,
-		)
-		if maximize {
-			value = -value
-			search.bound = -search.bound
-			search.first_objective = -search.first_objective
-			if final, ok := search.final_bound.?; ok {search.final_bound = -final}
-		}
-		if result == .Sat {
-			h.costs = make([]int, 1)
-			h.costs[0] = value
-		}
-	} else if maximize {
+	if maximize {
 		value: int
 		result, value, solution = loki.model_maximize(
 			&h.model,

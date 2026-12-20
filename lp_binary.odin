@@ -1,22 +1,36 @@
 package loki
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:math"
 import "core:time"
 
-// Opt-in dual simplex tree for small Boolean optimization models.
+// Binary_Search selects an opt-in optimizer for a single Boolean objective.
+// Unsupported inputs stay in the ordinary solver with all limits intact.
+Binary_Search :: enum {
+	Default,
+	Tree,
+	Auto,
+}
+
+@(private)
+PB_Route :: enum {
+	Ordinary,
+	Solved,
+}
+
 @(private)
 PB_Method :: enum {
 	Slack,
 	Boolean,
-	Default,
+	Clausal,
 }
 
 // A clause and a normalized <= row have opposite literal conventions.
 // In a unate model each variable has one direction that can only help.
 // For mixed polarities keep CDCL on clauses and slack splits on linear rows.
 @(private)
-pb_method :: proc(f: Formula, direction: ^[128]int) -> PB_Method {
+pb_method :: proc(f: Formula, direction: []int) -> PB_Method {
 	mixed, clausal := false, true
 	for clause in f.clauses {
 		for l in clause {
@@ -37,7 +51,7 @@ pb_method :: proc(f: Formula, direction: ^[128]int) -> PB_Method {
 		}
 	}
 	if !mixed {return .Boolean}
-	return .Default if clausal else .Slack
+	return .Clausal if clausal else .Slack
 }
 
 @(private)
@@ -48,6 +62,8 @@ PB_Tree :: struct {
 	direction: [128]int,
 	start:     time.Tick,
 	search:    ^Search,
+	sign:      int,
+	allocator: runtime.Allocator,
 	f:         Formula,
 	goal:      Goal,
 	best:      []bool,
@@ -69,19 +85,24 @@ pb_interrupt :: proc(data: rawptr) -> bool {
 
 @(private)
 pb_candidate :: proc(t: ^PB_Tree) {
-	bits := t.bits[:t.lp.n]
+	pb_offer(t, t.bits[:t.lp.n])
+}
+
+@(private)
+pb_offer :: proc(t: ^PB_Tree, bits: []bool) {
 	cost := goal_cost(t.goal, Snapshot{bools = bits})
 	if cost >= t.cost || !formula_satisfied(t.f, bits) {return}
 	if t.best == nil {
-		t.best = make([]bool, len(bits))
+		t.best = make([]bool, len(bits), t.allocator)
 		t.search.first_incumbent_time = time.tick_since(t.start)
-		t.search.first_incumbent_work = f64(t.lp.work) * LP_WORK_SECONDS
-		t.search.first_objective = cost
+		t.search.first_incumbent_work =
+			t.search.deterministic_time + f64(t.lp.work) * LP_WORK_SECONDS
+		t.search.first_objective = t.sign * cost
 	}
 	copy(t.best, bits)
 	t.cost = cost
 	t.search.solutions += 1
-	if t.search.on_solution != nil {t.search.on_solution(t.search.data, []int{cost})}
+	if t.search.on_solution != nil {t.search.on_solution(t.search.data, []int{t.sign * cost})}
 }
 
 // For a monotone formula, each variable has one direction that
@@ -253,8 +274,7 @@ pb_visit :: proc(t: ^PB_Tree, depth: int) -> bool {
 	return true
 }
 
-// Minimize with a fresh Search. Unsupported models and search options
-// retain ordinary optimization semantics, including every guard and limit.
+// Keep the original experimental entry point for existing Odin callers.
 experimental_pb :: proc(
 	m: ^Model,
 	goal: Goal,
@@ -265,19 +285,44 @@ experimental_pb :: proc(
 	int,
 	[]bool,
 ) {
+	old := s.binary_search
+	defer s.binary_search = old
+	s.binary_search = .Auto if adaptive else .Tree
+	return model_minimize(m, goal, search = s)
+}
+
+// Called before adding objective slack variables. A declined route leaves the
+// model untouched and the caller retains its original start time.
+@(private)
+pb_try :: proc(
+	m: ^Model,
+	goal: Goal,
+	s: ^Search,
+	sign: int,
+	allocator: runtime.Allocator,
+	start: time.Tick,
+) -> (
+	PB_Route,
+	Result,
+	int,
+	[]bool,
+) {
+	adaptive := s.binary_search == .Auto
 	t := PB_Tree {
-		fix    = adaptive,
-		start  = time.tick_now(),
-		search = s,
-		f      = m.formula,
-		goal   = goal,
-		cost   = max(int),
+		fix       = adaptive,
+		start     = start,
+		sign      = sign,
+		allocator = allocator,
+		search    = s,
+		f         = m.formula,
+		goal      = goal,
+		cost      = max(int),
 	}
 	n := int(t.f.num_vars)
 	nr := len(t.f.linears) + len(t.f.clauses)
 	if n < 1 ||
-	   n > len(t.bits) ||
-	   nr > len(t.rhs) ||
+	   n > 4096 ||
+	   nr > 4096 ||
 	   len(m.ints) != 0 ||
 	   len(m.rules) != 0 ||
 	   len(goal.vars) != 0 ||
@@ -287,22 +332,49 @@ experimental_pb :: proc(
 	   s.max_deterministic_time != 0 ||
 	   s.max_conflicts != 0 ||
 	   s.prioritize_hints ||
-	   s.initial_search != .Default {
-		return model_minimize(m, goal, search = s)
+	   s.initial_search != .Default ||
+	   s.linearization_level != nil ||
+	   s.on_initial_decision != nil {
+		return .Ordinary, .Unknown, 0, nil
 	}
-	if !goal_fits(m, goal) {panic("loki: objective weights too large: see SUM_LIMIT")}
+
 	for row in t.f.linears {
-		if len(row.enforcement) != 0 {return model_minimize(m, goal, search = s)}
+		if len(row.enforcement) != 0 {return .Ordinary, .Unknown, 0, nil}
 	}
 	if pb_interrupt(&t) {
 		low, _, _ := goal_range(m, goal)
-		s.bound = int(low)
-		return .Unknown, 0, nil
+		s.bound = sign * int(low)
+		return .Solved, .Unknown, 0, nil
 	}
+	// Disjoint sums do not need the fixed-size LP workspace. Check
+	// the number of terms before allocating component storage.
+	if adaptive && len(t.f.clauses) == 0 && nr > 0 {
+		terms := 0
+		for row in t.f.linears {terms += len(row.lits)}
+		sums: [dynamic]PB_Sum
+		defer delete(sums)
+		if terms <= 2 * n && pb_sums(t.f.linears[:], n, &sums) {
+			return pb_independent(&t, m.hints[:], sums[:])
+		}
+	}
+	rows := t.f
+	reduced: Model
+	defer model_destroy(&reduced)
 	if adaptive {
-		t.method = pb_method(t.f, &t.direction)
-		if t.method == .Default {return model_minimize(m, goal, search = s)}
+		direction := t.direction[:]
+		if n > len(direction) {direction = make([]int, n)}
+		defer if n > len(t.direction) {delete(direction)}
+		t.method = pb_method(t.f, direction)
+		if t.method == .Clausal {return pb_cdcl(&t, m)}
 	}
+	if n > len(t.bits) {return .Ordinary, .Unknown, 0, nil}
+	if adaptive {
+		if t.method == .Boolean && nr >= 3 && pb_cliques(t.f, &reduced, len(t.rhs)) {
+			rows = reduced.formula
+			nr = len(rows.linears)
+		}
+	}
+	if nr > len(t.rhs) {return .Ordinary, .Unknown, 0, nil}
 	r, c: [dynamic]int
 	a: [dynamic]f64
 	defer delete(r)
@@ -310,8 +382,8 @@ experimental_pb :: proc(
 	defer delete(a)
 	// Divide by the row gcd before branching on integer slacks.
 	maximum: [256]int
-	for row, i in t.f.linears {
-		if row.k < 0 {return .Unsat, 0, nil}
+	for row, i in rows.linears {
+		if row.k < 0 {return .Solved, .Unsat, 0, nil}
 		divisor := 1
 		if len(row.weights) > 0 {
 			divisor = row.weights[0]
@@ -321,22 +393,22 @@ experimental_pb :: proc(
 		t.rhs[i] = maximum[i]
 		for l, k in row.lits {
 			w := row.weights[k] / divisor
-			if w > 1000000 {return model_minimize(m, goal, search = s)}
+			if w > 1000000 {return .Ordinary, .Unknown, 0, nil}
 			if lit_is_neg(l) {t.rhs[i] -= w; w = -w}
 			append(&r, i)
 			append(&c, int(lit_var(l)))
 			append(&a, f64(w))
 		}
 	}
-	for clause, j in t.f.clauses {
-		i := j + len(t.f.linears)
-		if len(clause) == 0 {return .Unsat, 0, nil}
+	for clause, j in rows.clauses {
+		i := j + len(rows.linears)
+		if len(clause) == 0 {return .Solved, .Unsat, 0, nil}
 		// At least one true literal, slack = number true minus one.
 		maximum[i] = len(clause) - 1
 		t.rhs[i] = -1
 		seen: [128]bool
 		for l in clause {
-			if seen[lit_var(l)] {return model_minimize(m, goal, search = s)}
+			if seen[lit_var(l)] {return .Ordinary, .Unknown, 0, nil}
 			seen[lit_var(l)] = true
 			if lit_is_neg(l) {t.rhs[i] += 1}
 			append(&r, i)
@@ -354,18 +426,14 @@ experimental_pb :: proc(
 		lp.b[i] = f64(t.rhs[i])
 		lp.hi[n + i] = f64(maximum[i])
 	}
-	for l, k in goal.lits {
-		w := goal.weights[k] if goal.weights != nil else 1
-		if lit_is_neg(l) {t.constant += w; w = -w}
-		t.objective[lit_var(l)] += w
-	}
-	s.bound = t.constant
+	t.constant = pb_objective(goal, t.objective[:n])
+	s.bound = sign * t.constant
 	for a, j in t.objective[:n] {
 		lp.cost[j] = f64(a)
 		lp.hi[j] = 1
-		s.bound += min(0, a)
+		s.bound += sign * min(0, a)
 	}
-	if pb_interrupt(&t) {return .Unknown, 0, nil}
+	if pb_interrupt(&t) {return .Solved, .Unknown, 0, nil}
 	for l in m.hints {t.bits[lit_var(l)] = !lit_is_neg(l)}
 	pb_candidate(&t)
 	if t.method == .Boolean && t.best == nil {pb_start(&t)}
@@ -373,9 +441,151 @@ experimental_pb :: proc(
 	complete := pb_visit(&t, 0)
 	s.lp_work = f64(lp.work) * LP_WORK_SECONDS
 	s.deterministic_time = s.lp_work
-	if t.best == nil {return (.Unsat if complete else .Unknown), 0, nil}
+	return pb_finish(&t, complete)
+}
+
+@(private)
+pb_objective :: proc(goal: Goal, objective: []int) -> (constant: int) {
+	for l, k in goal.lits {
+		w := goal.weights[k] if goal.weights != nil else 1
+		if lit_is_neg(l) {constant += w; w = -w}
+		objective[lit_var(l)] += w
+	}
+	return
+}
+
+@(private)
+pb_finish :: proc(t: ^PB_Tree, complete: bool) -> (PB_Route, Result, int, []bool) {
+	s := t.search
+	if t.best == nil {return .Solved, (.Unsat if complete else .Unknown), 0, nil}
 	s.optimal = complete
-	if complete {s.bound = t.cost; s.proven_goals = 1}
+	if complete {s.bound = t.sign * t.cost; s.proven_goals = 1}
 	s.final_bound = s.bound
-	return .Sat, t.cost, t.best
+	return .Solved, .Sat, t.cost, t.best
+}
+
+// All pair conflicts must be covered before replacing the LP rows.
+// Every output group is pairwise incompatible, so its at-most-one row is
+// valid. Incumbents still have to satisfy the original formula.
+@(private)
+pb_cliques :: proc(f: Formula, reduced: ^Model, limit: int) -> bool {
+	for c in f.clauses {if len(c) != 2 {return false}}
+	for row in f.linears {
+		if len(row.lits) != 2 ||
+		   row.k != 1 ||
+		   row.weights[0] != 1 ||
+		   row.weights[1] != 1 {return false}
+	}
+	pairs := make([][2]Literal, len(f.linears))
+	defer delete(pairs)
+	graph := Formula {
+		num_vars = f.num_vars,
+	}
+	defer delete(graph.clauses)
+	append(&graph.clauses, ..f.clauses[:])
+	for row, i in f.linears {
+		pairs[i] = {lit_not(row.lits[0]), lit_not(row.lits[1])}
+		append(&graph.clauses, pairs[i][:])
+	}
+	groups, _ := find_cliques(&graph)
+	defer cliques_destroy(&groups)
+	count := len(groups.start) - 1
+	if count >= len(graph.clauses) || count > limit {return false}
+	for covered in groups.covered {if !covered {return false}}
+	reduced.formula.num_vars = f.num_vars
+	for i in 0 ..< count {
+		add_linear(reduced, groups.lits[groups.start[i]:groups.start[i + 1]], nil, .Le, 1)
+	}
+	return true
+}
+
+// For a unit-weight sum <= n-1, at least one literal must be false.
+// The temporary copy owns both the watched clauses and the changing
+// objective cutoff. The caller's model can be solved again unchanged.
+@(private)
+pb_clausal_model :: proc(m: ^Model) -> (out: Model) {
+	out.formula.num_vars = m.formula.num_vars
+	append(&out.hints, ..m.hints[:])
+	for clause in m.formula.clauses {add_clause(&out, ..clause)}
+	for row in m.formula.linears {
+		c := make([]Literal, len(row.lits))
+		for l, i in row.lits {c[i] = lit_not(l)}
+		append(&out.formula.clauses, c)
+	}
+	return
+}
+
+// A single objective on a private solver only ever needs tighter bounds.
+// Keep the cutoff at the root. All learned clauses and root assignments
+// implied by the previous problem remain valid after each tightening.
+@(private)
+pb_cdcl :: proc(t: ^PB_Tree, original: ^Model) -> (PB_Route, Result, int, []bool) {
+	search := t.search
+	m := pb_clausal_model(original)
+	defer model_destroy(&m)
+	if search.presolve {
+		deadline :=
+			time.tick_add(t.start, search.time_limit) if search.time_limit > 0 else time.Tick{}
+		reduced, report := formula_presolve(&m.formula, deadline = deadline, stop = search.stop)
+		formula_destroy(&m.formula)
+		m.formula = reduced
+		search.presolve_report = report
+	}
+
+	// Normalization absorbs the objective constant into the RHS, even
+	// for repeated variables and complementary literals. The initial
+	// cutoff admits every assignment, so we can install watches once.
+	minimum, span, _ := goal_range(original, t.goal)
+	high := int(minimum + span)
+	con := u32(len(m.formula.linears))
+	add_linear_le(&m, t.goal.lits, t.goal.weights, 1, high, nil, keep_redundant = true)
+	row := &m.formula.linears[con]
+	low := high - row.k
+	search.bound = t.sign * low
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+	defer {
+		search.conflicts = s.conflicts
+		search.decisions = s.decisions
+		search.restarts = s.restarts
+		search.propagated = s.propagated
+		search.deterministic_time = search_work_used(&s, search)
+	}
+	s.stop = search.stop
+	s.linearization_level = 0
+	// Only presolve can add rows besides the cutoff. Keep SAT
+	// restarts and try the cheaper polarity again after backtracking.
+	// Explicit hints take precedence over the objective preference.
+	s.restart_schedule = .Geometric
+	s.phase_saving = false
+	_ = initial_search(&s, &m, t.goal, .Coefficients)
+	hints_apply(&m, &s)
+	bits := make([]bool, m.formula.num_vars)
+	defer delete(bits)
+	for {
+		status := search_round(&s, search, t.start, nil, 0)
+		if status != .Sat {
+			// At level zero every improving assignment pays at least the
+			// already charged terms. The saved witness may be outside the cutoff.
+			if status == .Unknown {
+				charged := row.k - s.slack[con]
+				search.bound = t.sign * min(t.cost, low + charged)
+			}
+			return pb_finish(t, status == .Unsat)
+		}
+		for &bit, j in bits {bit = s.values[j] == .True}
+		search.deterministic_time = search_work_used(&s, search)
+		prev := t.cost
+		pb_offer(t, bits)
+		ensure(t.cost < prev, "loki: invalid Boolean optimization witness")
+		if t.cost == low {return pb_finish(t, true)}
+
+		// Remove non-root charges before changing k. Recheck immediately:
+		// a new cap can force literals without a new trail event.
+		backtrack(&s, 0)
+		k := t.cost - low - 1
+		s.slack[con] -= row.k - k
+		row.k = k
+		if linear_check(&s, con) != NO_REASON {return pb_finish(t, true)}
+	}
 }

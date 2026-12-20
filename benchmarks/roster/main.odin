@@ -160,6 +160,7 @@ run_trial :: proc(n: int) {
 		case "default":
 		case "binary-tree", "binary-auto":
 			assert(#config(LOKI_EXPERIMENTAL_PB, false), "build the experimental adapter")
+			s.binary_search = .Auto if os.args[10] == "binary-auto" else .Tree
 		case "priority-guided":
 			s.prioritize_hints = true
 			s.lp_root = .Full_Guided
@@ -317,16 +318,7 @@ run_trial :: proc(n: int) {
 		if result == .Sat {cost = costs[0]}
 		delete(costs)
 	} else if opt {
-		when #config(LOKI_EXPERIMENTAL_PB, false) {
-			if champ && (os.args[10] == "binary-tree" || os.args[10] == "binary-auto") {
-				result, cost, bits = loki.experimental_pb(
-					&m,
-					goal,
-					&s,
-					adaptive = os.args[10] == "binary-auto",
-				)
-			} else {result, cost, bits = loki.model_minimize(&m, goal, search = &s)}
-		} else {result, cost, bits = loki.model_minimize(&m, goal, search = &s)}
+		result, cost, bits = loki.model_minimize(&m, goal, search = &s)
 	} else if champ {
 		// model_solve exports only conflicts and work. Read the remaining
 		// counters before destroying the same one-shot solver.

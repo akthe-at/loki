@@ -415,6 +415,7 @@ LP_Stats :: struct {
 // Repair is available for a single coverage objective (minimize the negative
 // sum of positive Booleans), with no user integers, rules or conflict limit.
 Search :: struct {
+	binary_search:                  Binary_Search, // optional solver selection for one Boolean objective
 	// Try hinted Booleans in first-occurrence order until the first conflict
 	// or solution. Only the variable order changes. Saved and LP phases still
 	// apply. Each model_solver_solve call gets a fresh pass.
@@ -505,8 +506,8 @@ search_adaptive_profile :: proc(search: ^Search, goal_count: int) {
 
 // model_minimize_lex minimizes several goals in priority order: goals[0]
 // first, then goals[1] among the solutions where goals[0] is at its optimum,
-// and so on. It adds one constraint and one integer variable per goal to m,
-// so m grows with every call. It uses one solver: each round assumes an
+// and so on. Ordinary search adds one constraint and one integer variable
+// per goal to m, so m grows with every such call. It uses one solver: each round assumes an
 // upper bound on the cost (below the best so far), and a finished goal is held
 // at its optimum the same way. With LNS on (the default; see Search and
 // lns.odin), tries that free part of the model take turns with the main
@@ -566,6 +567,17 @@ minimize_lex :: proc(
 	search.decisions, search.lns_build_time = 0, 0
 	search.lns_reused, search.lns_main_reused, search.lp_work = 0, 0, 0
 	search.lns_tries, search.lns_improvements, search.lns_deterministic_time = 0, 0, 0
+
+	if len(goals) == 1 && search.binary_search != .Default {
+		route, status, cost, bits := pb_try(m, goals[0], search, sign, allocator, start)
+		if route == .Solved {
+			if status == .Sat {
+				costs = make([]int, 1, allocator)
+				costs[0] = cost
+			}
+			return status, costs, bits
+		}
+	}
 
 	bounds := make([]Goal_Bound, len(goals))
 	defer delete(bounds)
@@ -1330,7 +1342,8 @@ Linear_Term :: struct {
 }
 
 // add_linear_le normalizes "sum of sign * weights[i] over the true lits[i] <= k"
-// and appends it to m.formula.linears, unless it can never be broken.
+// and appends it to m.formula.linears. Only a mutable objective cutoff
+// needs an initially redundant row.
 @(private)
 add_linear_le :: proc(
 	m: ^Model,
@@ -1339,6 +1352,7 @@ add_linear_le :: proc(
 	sign: int,
 	k: int,
 	enforcement: []Literal,
+	keep_redundant := false,
 ) {
 	k := k
 
@@ -1389,7 +1403,7 @@ add_linear_le :: proc(
 	resize(&terms, j)
 
 	// 4. Even with every literal true it fits: nothing to add.
-	if total <= k {
+	if total <= k && !keep_redundant {
 		return
 	}
 
