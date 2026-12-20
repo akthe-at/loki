@@ -10,10 +10,9 @@ I'm working toward a general-purpose CP-SAT solver. A couple of the problems I w
 
 ## Try it
 
-You'll need [Odin](https://odin-lang.org/) `dev-2026-12` and [Zig](https://ziglang.org/) 0.17 to build from source. From the repository root, run these commands in Bash.
+I use [Odin](https://odin-lang.org/) `dev-2026-12`. Your usual Odin setup is enough for the examples and the CLI. Try this from the repository root.
 
 ```sh
-source scripts/env.sh
 odin run examples/nights -- 4
 ```
 
@@ -32,9 +31,11 @@ Try `odin run examples/nights -- 3`. Now the doctors can cover only six nights b
 | Language | Getting started |
 | --- | --- |
 | [Odin](docs/modeling.md) | Import the `loki` folder. The guide walks through ordering a pizza on a budget. |
-| [Go](docs/bindings.md#go) | Run `go get github.com/akthe-at/loki/go`. Linux amd64 and arm64 builds include the static library. You'll need cgo. |
+| [Go](docs/bindings.md#go) | Run `go get github.com/akthe-at/loki/go`. On Linux amd64 and arm64 the static library is included, so you just need Go and a C compiler for cgo. |
 | [Python](docs/bindings.md#python) | Run `scripts/test_python.sh` to build the shared library, then set `PYTHONPATH=python` from the repository root. |
 | [C](docs/bindings.md#c) | Run `scripts/test_c.sh`, include [loki.h](include/loki.h) and link with `-lloki`. |
+
+**When do I need Zig?** The binding tests and SAT benchmark script use [Zig](https://ziglang.org/) 0.17 as the C compiler and linker. You'll also need Zig to rebuild the Go archives. If you already have `libloki.so`, you can use it from C or Python without Zig.
 
 Models can mix Boolean and integer variables. You can write clauses and weighted sums, require [distinct values or a particular sequence](docs/bindings.md#distinct-values-and-sequences), and optimize several goals in priority order.
 
@@ -54,7 +55,6 @@ odin run examples/fairness -o:speed # split 28 nights among four doctors
 If you already have a DIMACS CNF or OPB file, you can skip the modeling API.
 
 ```sh
-source scripts/env.sh
 odin build cmd/loki -o:speed -out:loki
 ./loki tests/data/test.cnf
 ```
@@ -86,8 +86,9 @@ For plain SAT, here are some earlier timings on my machine. Each entry is the me
 
 ## Running the tests
 
+The first two commands use your usual Odin setup. The binding tests load [scripts/env.sh](scripts/env.sh) themselves and require Zig.
+
 ```sh
-source scripts/env.sh
 odin test . -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 odin test tests -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 scripts/test_c.sh

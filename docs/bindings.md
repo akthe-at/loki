@@ -2,7 +2,7 @@
 
 ## C
 
-Run the build scripts from the repository root with [Odin and Zig installed](../README.md#try-it).
+If you need to build `libloki.so`, run the following script from the repository root with [Odin and Zig installed](../README.md#use-it-in-a-project).
 
 ```sh
 scripts/test_c.sh # builds build/libloki.so and runs the C tests
@@ -27,7 +27,7 @@ Use `loki_add_max_equality`, `loki_add_min_equality` and `loki_add_abs_equality`
 
 ## Python
 
-The [Python binding](../python/loki.py) uses `ctypes`. Build the library from the repository root and put the module on your Python path.
+The [Python binding](../python/loki.py) uses `ctypes`. From the repository root, run the first command with Odin and Zig to build and test the library. Skip it if you already have `libloki.so`.
 
 ```sh
 scripts/test_python.sh
@@ -66,7 +66,7 @@ go get github.com/akthe-at/loki/go
 
 Try `go -C go run ./examples/nqueens 8` from the repository root. The [complete example](../go/examples/nqueens/main.go) checks each placement independently.
 
-If you change the Odin code or `loki.h`, rebuild the archives with `scripts/build_go_lib.sh`. The Go tests in `scripts/test_go.sh` check that the archives are up to date. Module tags use the `go/` prefix.
+If you change the Odin code or `loki.h`, rebuild the archives with `scripts/build_go_lib.sh`. The Go tests in `scripts/test_go.sh` check that the archives are up to date. Both scripts require Odin and Zig. Module tags use the `go/` prefix.
 
 ```go
 m := loki.NewModel()
