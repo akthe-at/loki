@@ -568,10 +568,6 @@ minimize_lex :: proc(
 	search.lns_reused, search.lns_main_reused, search.lp_work = 0, 0, 0
 	search.lns_tries, search.lns_improvements, search.lns_deterministic_time = 0, 0, 0
 
-	m := m
-	clausal: Model
-	direct := false
-	defer if direct {model_destroy(&clausal)}
 	if len(goals) == 1 && search.binary_search != .Default {
 		route, status, cost, bits := pb_try(m, goals[0], search, sign, allocator, start)
 		if route == .Solved {
@@ -580,11 +576,6 @@ minimize_lex :: proc(
 				costs[0] = cost
 			}
 			return status, costs, bits
-		}
-		direct = route == .Direct
-		if direct {
-			clausal = pb_clausal_model(m)
-			m = &clausal
 		}
 	}
 
@@ -631,9 +622,6 @@ minimize_lex :: proc(
 	initial_lp := len(goals) > 0 && initial_search(&s, m, goals[0], search.initial_search)
 	hints_apply(m, &s)
 	lp_configure_bounds(&s, search, bounds)
-	// On mixed clauses the Boolean propagator sees the full constraint.
-	// Keep this local so a reused Search retains its configuration.
-	if direct {s.linearization_level = 0}
 	s.lp_phase = search.lp_phase || initial_lp
 	s.lp_root = search.lp_root
 	s.stop = search.stop
@@ -1354,7 +1342,8 @@ Linear_Term :: struct {
 }
 
 // add_linear_le normalizes "sum of sign * weights[i] over the true lits[i] <= k"
-// and appends it to m.formula.linears, unless it can never be broken.
+// and appends it to m.formula.linears. Only a mutable objective cutoff
+// needs an initially redundant row.
 @(private)
 add_linear_le :: proc(
 	m: ^Model,
@@ -1363,6 +1352,7 @@ add_linear_le :: proc(
 	sign: int,
 	k: int,
 	enforcement: []Literal,
+	keep_redundant := false,
 ) {
 	k := k
 
@@ -1413,7 +1403,7 @@ add_linear_le :: proc(
 	resize(&terms, j)
 
 	// 4. Even with every literal true it fits: nothing to add.
-	if total <= k {
+	if total <= k && !keep_redundant {
 		return
 	}
 

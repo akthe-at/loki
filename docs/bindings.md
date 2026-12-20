@@ -145,10 +145,10 @@ with Model() as m:
 For a single Boolean objective you can try `./loki --opt-profile binary-auto --time-limit 1 problem.opb` or set `loki.Search{binary_search = .Auto}` in Odin. The same selector runs through all four APIs. Its rules are experimental.
 
 - Independent weighted sums can use exact dynamic programming. Each variable belongs to at most one sum. Upper and lower bounds can share a table when their normalized terms match. This path considers up to 4,096 variables and rows, with a total budget of two million table entries.
-- Mixed-polarity disjunctions use watched clauses and CDCL with the LP disabled for that solve. This includes unit-weight linear rows equivalent to disjunctions.
+- Mixed-polarity disjunctions use watched clauses and CDCL. This includes unit-weight linear rows equivalent to disjunctions. After each improvement the solver tightens one Boolean objective bound at the root. It keeps learned clauses, tries lower-cost values first and honors explicit hints. This path runs without LP or neighborhood search.
 - If every variable has a direction that can only help feasibility, the LP tree uses Boolean branching, a greedy start and feasible rounding. On pairwise conflicts it can replace all edges with equivalent at-most-one groups. Other eligible models use integer slack branching.
 
-The LP tree fits 128 Boolean variables and 256 normalized rows after grouping. The clause and grouping paths consider up to 128 variables and 4,096 input rows. Use `--opt-profile binary-tree` or `.Tree` for the original slack tree. Tree proofs rely on integer certificates and exhaustive branching. A heuristic candidate must satisfy the original formula.
+The LP tree fits 128 Boolean variables and 256 normalized rows after grouping. Conflict grouping considers up to 128 variables and 4,096 input rows. The mixed-clause path considers up to 4,096 variables and 4,096 input rows. Use `--opt-profile binary-tree` or `.Tree` for the original slack tree. Tree proofs rely on integer certificates and exhaustive branching. A heuristic candidate must satisfy the original formula.
 
 Both binary profiles support hints, a wall limit and cancellation. Set a wall limit on difficult models. Deterministic work or conflict limits, explicit initial guidance or hint priority, ranked goals, rules, guarded rows, integer variables and unsupported inputs use ordinary search. The default profile is unchanged.
 

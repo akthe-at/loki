@@ -16,7 +16,6 @@ Binary_Search :: enum {
 @(private)
 PB_Route :: enum {
 	Ordinary,
-	Direct,
 	Solved,
 }
 
@@ -31,7 +30,7 @@ PB_Method :: enum {
 // In a unate model each variable has one direction that can only help.
 // For mixed polarities keep CDCL on clauses and slack splits on linear rows.
 @(private)
-pb_method :: proc(f: Formula, direction: ^[128]int) -> PB_Method {
+pb_method :: proc(f: Formula, direction: []int) -> PB_Method {
 	mixed, clausal := false, true
 	for clause in f.clauses {
 		for l in clause {
@@ -358,13 +357,18 @@ pb_try :: proc(
 			return pb_independent(&t, m.hints[:], sums[:])
 		}
 	}
-	if n > len(t.bits) {return .Ordinary, .Unknown, 0, nil}
 	rows := t.f
 	reduced: Model
 	defer model_destroy(&reduced)
 	if adaptive {
-		t.method = pb_method(t.f, &t.direction)
-		if t.method == .Clausal {return .Direct, .Unknown, 0, nil}
+		direction := t.direction[:]
+		if n > len(direction) {direction = make([]int, n)}
+		defer if n > len(t.direction) {delete(direction)}
+		t.method = pb_method(t.f, direction)
+		if t.method == .Clausal {return pb_cdcl(&t, m)}
+	}
+	if n > len(t.bits) {return .Ordinary, .Unknown, 0, nil}
+	if adaptive {
 		if t.method == .Boolean && nr >= 3 && pb_cliques(t.f, &reduced, len(t.rhs)) {
 			rows = reduced.formula
 			nr = len(rows.linears)
@@ -496,8 +500,8 @@ pb_cliques :: proc(f: Formula, reduced: ^Model, limit: int) -> bool {
 }
 
 // For a unit-weight sum <= n-1, at least one literal must be false.
-// Use watched clauses in a temporary model so the objective slack
-// never makes a second call on the original model look like a MIP.
+// The temporary copy owns both the watched clauses and the changing
+// objective cutoff. The caller's model can be solved again unchanged.
 @(private)
 pb_clausal_model :: proc(m: ^Model) -> (out: Model) {
 	out.formula.num_vars = m.formula.num_vars
@@ -509,4 +513,79 @@ pb_clausal_model :: proc(m: ^Model) -> (out: Model) {
 		append(&out.formula.clauses, c)
 	}
 	return
+}
+
+// A single objective on a private solver only ever needs tighter bounds.
+// Keep the cutoff at the root. All learned clauses and root assignments
+// implied by the previous problem remain valid after each tightening.
+@(private)
+pb_cdcl :: proc(t: ^PB_Tree, original: ^Model) -> (PB_Route, Result, int, []bool) {
+	search := t.search
+	m := pb_clausal_model(original)
+	defer model_destroy(&m)
+	if search.presolve {
+		deadline :=
+			time.tick_add(t.start, search.time_limit) if search.time_limit > 0 else time.Tick{}
+		reduced, report := formula_presolve(&m.formula, deadline = deadline, stop = search.stop)
+		formula_destroy(&m.formula)
+		m.formula = reduced
+		search.presolve_report = report
+	}
+
+	// Normalization absorbs the objective constant into the RHS, even
+	// for repeated variables and complementary literals. The initial
+	// cutoff admits every assignment, so we can install watches once.
+	minimum, span, _ := goal_range(original, t.goal)
+	high := int(minimum + span)
+	con := u32(len(m.formula.linears))
+	add_linear_le(&m, t.goal.lits, t.goal.weights, 1, high, nil, keep_redundant = true)
+	row := &m.formula.linears[con]
+	low := high - row.k
+	search.bound = t.sign * low
+	s := solver_make(&m.formula)
+	defer solver_destroy(&s)
+	defer {
+		search.conflicts = s.conflicts
+		search.decisions = s.decisions
+		search.restarts = s.restarts
+		search.propagated = s.propagated
+		search.deterministic_time = search_work_used(&s, search)
+	}
+	s.stop = search.stop
+	s.linearization_level = 0
+	// Only presolve can add rows besides the cutoff. Keep SAT
+	// restarts and try the cheaper polarity again after backtracking.
+	// Explicit hints take precedence over the objective preference.
+	s.restart_schedule = .Geometric
+	s.phase_saving = false
+	_ = initial_search(&s, &m, t.goal, .Coefficients)
+	hints_apply(&m, &s)
+	bits := make([]bool, m.formula.num_vars)
+	defer delete(bits)
+	for {
+		status := search_round(&s, search, t.start, nil, 0)
+		if status != .Sat {
+			// At level zero every improving assignment pays at least the
+			// already charged terms. The saved witness may be outside the cutoff.
+			if status == .Unknown {
+				charged := row.k - s.slack[con]
+				search.bound = t.sign * min(t.cost, low + charged)
+			}
+			return pb_finish(t, status == .Unsat)
+		}
+		for &bit, j in bits {bit = s.values[j] == .True}
+		search.deterministic_time = search_work_used(&s, search)
+		prev := t.cost
+		pb_offer(t, bits)
+		ensure(t.cost < prev, "loki: invalid Boolean optimization witness")
+		if t.cost == low {return pb_finish(t, true)}
+
+		// Remove non-root charges before changing k. Recheck immediately:
+		// a new cap can force literals without a new trail event.
+		backtrack(&s, 0)
+		k := t.cost - low - 1
+		s.slack[con] -= row.k - k
+		row.k = k
+		if linear_check(&s, con) != NO_REASON {return pb_finish(t, true)}
+	}
 }

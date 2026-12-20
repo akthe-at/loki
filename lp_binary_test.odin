@@ -70,7 +70,7 @@ pb_shape :: proc(t: ^testing.T) {
 	// y OR !z encoded as !y + z <= 1.
 	add_linear(&m, []Literal{lit_not(y), z}, nil, .Le, 1)
 	direction: [128]int
-	testing.expect_value(t, pb_method(m.formula, &direction), PB_Method.Boolean)
+	testing.expect_value(t, pb_method(m.formula, direction[:]), PB_Method.Boolean)
 	testing.expect_value(t, direction[lit_var(y)], 1)
 	testing.expect_value(t, direction[lit_var(z)], -1)
 	goal := Goal {
@@ -87,10 +87,10 @@ pb_shape :: proc(t: ^testing.T) {
 	testing.expect(t, search.optimal && formula_satisfied(m.formula, solution))
 	add_clause(&m, lit_not(x), z)
 	direction = {}
-	testing.expect_value(t, pb_method(m.formula, &direction), PB_Method.Clausal)
+	testing.expect_value(t, pb_method(m.formula, direction[:]), PB_Method.Clausal)
 	add_linear(&m, []Literal{x, y, z}, []int{2, 3, 5}, .Le, 6)
 	direction = {}
-	testing.expect_value(t, pb_method(m.formula, &direction), PB_Method.Slack)
+	testing.expect_value(t, pb_method(m.formula, direction[:]), PB_Method.Slack)
 }
 
 // Half the instances have one helpful direction per variable.
@@ -317,4 +317,113 @@ pb_clause_conversion :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(m.formula.clauses), 1)
 		testing.expect_value(t, len(m.formula.linears), 260)
 	}
+}
+
+// The private cutoff must survive backtracking and leave the source
+// formula reusable in either objective direction, even after a proof.
+@(test)
+pb_cdcl_enumeration :: proc(t: ^testing.T) {
+	rand.reset(904471)
+	for trial in 0 ..< 300 {
+		m: Model
+		defer model_destroy(&m)
+		x: [8]Literal
+		for &l in x {
+			l = new_bool_var(&m)
+			if trial % 3 == 0 {add_hint(&m, l, rand.int_max(2) == 1)}
+		}
+		add_clause(&m, x[0], x[1])
+		add_clause(&m, lit_not(x[0]), x[2])
+		for i in 0 ..< trial % 42 {
+			a, b, c := rand.int_max(8), rand.int_max(7), rand.int_max(6)
+			if b >= a {b += 1}
+			if c >= min(a, b) {c += 1}
+			if c >= max(a, b) {c += 1}
+			clause := [3]Literal{x[a], x[b], x[c]}
+			for &l in clause {if rand.int_max(2) == 1 {l = lit_not(l)}}
+			if i % 2 ==
+			   0 {add_clause(&m, ..clause[:])} else {add_linear(&m, clause[:], nil, .Ge, 1)}
+		}
+		terms: [15]Literal
+		w: [15]int
+		for &l, i in terms {
+			l = x[rand.int_max(8)]
+			if rand.int_max(2) == 1 {l = lit_not(l)}
+			w[i] = rand.int_max(101) - 50
+		}
+		g := Goal {
+			lits    = terms[:],
+			weights = w[:],
+		}
+		if trial % 10 == 0 {g = Goal {
+				lits = {x[0], lit_not(x[0])},
+			}}
+		lo, hi := max(int), min(int)
+		for mask in 0 ..< 256 {
+			v: [8]bool
+			for &b, j in v {b = mask & (1 << uint(j)) != 0}
+			if !formula_satisfied(m.formula, v[:]) {continue}
+			val := goal_cost(g, Snapshot{bools = v[:]})
+			lo, hi = min(lo, val), max(hi, val)
+		}
+		for maximize in ([]bool{false, true}) {
+			s := Search {
+				binary_search = .Auto,
+				presolve      = trial % 4 == 0,
+			}
+			solve := model_maximize if maximize else model_minimize
+			status, value, bits := solve(&m, g, search = &s)
+			defer delete(bits)
+			testing.expect_value(t, len(m.ints), 0)
+			if lo > hi {testing.expect_value(t, status, Result.Unsat); continue}
+			if !testing.expect_value(t, status, Result.Sat) {continue}
+			testing.expect(t, s.optimal && formula_satisfied(m.formula, bits))
+			testing.expect_value(t, value, hi if maximize else lo)
+			testing.expect_value(t, goal_cost(g, Snapshot{bools = bits}), value)
+			testing.expect_value(t, s.bound, value)
+			testing.expect_value(t, s.proven_goals, 1)
+		}
+	}
+}
+
+@(test)
+pb_cdcl_interrupted_cutoff :: proc(t: ^testing.T) {
+	stop_first :: proc(data: rawptr, values: []int) {(^bool)(data)^ = true}
+	m: Model
+	defer model_destroy(&m)
+	x: [160]Literal
+	for &l in x {l = new_bool_var(&m)}
+	add_clause(&m, x[0], x[1])
+	add_clause(&m, lit_not(x[0]), x[1])
+	add_clause(&m, x[2])
+	for l in x {add_hint(&m, l, false)}
+	g := Goal {
+		lits = x[:],
+	}
+	stop := false
+	s := Search {
+		binary_search = .Auto,
+		stop          = &stop,
+		data          = &stop,
+		on_solution   = stop_first,
+	}
+	status, cost, bits := model_maximize(&m, g, search = &s)
+	defer delete(bits)
+	testing.expect_value(t, status, Result.Sat)
+	testing.expect(t, stop && !s.optimal && s.proven_goals == 0)
+	testing.expect(t, formula_satisfied(m.formula, bits))
+	testing.expect_value(t, goal_cost(g, Snapshot{bools = bits}), cost)
+	testing.expect_value(t, s.first_objective, cost)
+	testing.expect(t, cost < len(x) && s.bound >= len(x))
+	testing.expect_value(t, len(m.formula.linears), 0)
+	testing.expect_value(t, len(m.ints), 0)
+	// A new solve must not inherit the previous cutoff or its learned units.
+	s = Search {
+		binary_search = .Auto,
+	}
+	result, value, witness := model_minimize(&m, g, search = &s)
+	defer delete(witness)
+	testing.expect_value(t, result, Result.Sat)
+	testing.expect(t, s.optimal && formula_satisfied(m.formula, witness))
+	testing.expect_value(t, value, 2)
 }
