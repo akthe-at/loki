@@ -39,6 +39,8 @@ The fair start minimizes squared deviations outside individual target ranges for
 
 The repair benchmark starts from a checked zero-cost roster. Each targeted repair reopens up to eight shifts each for four physicians and fixes the rest. The six-second deadline includes roster construction. Replay checks proposed changes against the original roster rules. An optimal repair proves only that the selected jobs cannot do better with the other assignments fixed.
 
+For the six-month, three-site ED benchmark, start with [`loki-priced`](#workload-prices-and-global-preference-certificates) when maximizing total preference after achieving zero workload penalty. This opt-in recipe needs the screening helper and OR-Tools GLOP. Compare with `loki-recover` and `loki-return` when reassignment counts matter. Keep the original `loki` arm as the unscreened fixed-budget control.
+
 Keep generated results in `build/` and local notes in `bench/`. Build the adapter with `scripts/roster-bench.sh tiny` before running these commands.
 
 ```sh
@@ -188,6 +190,98 @@ roster_python "$report" build/tie-{a,b} > build/tie-live.csv
 ```
 
 `tie_ms` includes all tie-breaking time, even for late proposals. `retied` counts changed decisions on time. `churn_delta` and `full_delta` sum the local differences against the original recovery at each decision on that same trajectory. Negative values mean fewer changed shifts or fewer weeks at capacity. `reassignments` counts every accepted ownership change, including repeated changes to a shift. `final_changes` compares the final roster with the fair start and `full_weeks` counts physician-weeks at capacity in the final roster.
+
+### Targeting scarce preference improvements
+
+Three opt-in arms change which shifts and physicians enter the ordinary `-recover` release. They use the same indexed screening certificate, checked recovery, four physicians and fixed 12 ms solver fallback. No assignment is forced. A rank or an empty set of alternatives cannot justify skipping a solve.
+
+Sample 12 shifts. For each, count other physicians who would score strictly higher on that shift, are eligible and available, have room that week and have enough rest from their current assignments. Counts are cached only while the roster stays unchanged. This is a heuristic for choosing the team. A transfer might still need compensating work to preserve fair workloads. A blocked physician might become available after other shifts move.
+
+| Suffix | Choice among sampled shifts with at least one alternative |
+|---|---|
+| `-open` | Lowest incumbent score. |
+| `-scarce` | Fewest alternatives, then lowest incumbent score. |
+| `-return` | Same choice as `-scarce`, plus a compensating shift when available. |
+
+Break remaining ties by sample order. Choose a recipient uniformly from the alternatives, then sample two other physicians. Use the partial sampler and ensure the target is released, replacing the last pick for its owner if necessary. If no sampled shift qualifies, use ordinary partial selection. The return variant also releases a shift owned by the recipient with identical hours, night and weekend contributions that the original owner could take in exchange. Maximize the return shift's preference change, then take the lowest ID. It displaces at most one pick, without changing the random draws. The solver can use either, both or neither side of this exchange.
+
+After building the helper and defining `roster_python` above, run from the repository root with fresh directories.
+
+```sh
+bench=benchmarks/roster/trade_bench.py
+report=benchmarks/roster/trade_report.py
+roster_python "$bench" build/sc-a 159701 159702 159703 --batch --sample-seed 1 \
+  --arms loki-recover matched-scarce native-return loki-open loki-scarce \
+  matched-return native-recover loki-return matched-recover native-scarce
+roster_python "$bench" build/sc-b 159703 159702 159701 --batch --sample-seed 17 \
+  --arms native-scarce matched-recover loki-return native-recover matched-return \
+  loki-scarce loki-open native-return matched-scarce loki-recover
+roster_python "$report" build/sc-{a,b} > build/sc-live.csv
+```
+
+Replay independently recounts the on-time targets without the selector cache. `targets` counts nominated shifts and `few_options` counts those with one to three alternatives. `transfers` counts accepted transfers to the nominated physician. `returns` counts nominated compensating shifts and `exchanges` counts accepted moves using both nominated transfers. `upgrades` counts individual shifts gaining points in accepted repairs. `scarce_upgrades` restricts that count to shifts with one to three alternatives immediately before the repair. To compare the **same shifts** across trajectories, use `scarce_gain`, the net preference change including losses on the `initial_scarce` shifts with one to three alternatives at the common fair start. These metrics are for screened arms.
+
+### Workload prices and global preference certificates
+
+Use `loki-priced`, `matched-priced` or `native-priced` for an experimental selector with a global upper bound. These arms share the recovery screen, original objective, workload bands, repair models and fixed 12 ms limit. Each uses OR-Tools GLOP once during timed setup to suggest workload prices. The chosen backend still handles the repair solves. Only the roster benchmark imports GLOP.
+
+Group shifts by site, start band, duration, night and weekend indicators. The relaxation assigns fractional counts from each group to physicians allowed at that site. It covers the group and preserves workload bands, dropping date-specific restrictions. Scale and round the workload row multipliers to integers. The proof works for **any** integer multipliers, even if the relaxation fails to optimize and we use zeros.
+
+Let `S` be the positive integer scale, `y[p]` the four signed prices for physician `p`, `a[i]` the workload contributions of shift `i`, and `v[i,p]` the original preference points. Compute the following in integer arithmetic.
+
+```text
+adjusted[i,p] = S * v[i,p] - dot(y[p], a[i])
+best[i] = max over eligible, available p of adjusted[i,p]
+work[p,k] = max(y[p,k] * lo[p,k], y[p,k] * hi[p,k])
+upper = floor((sum(best) + sum(work)) / S)
+```
+
+Every assignment adds its adjusted score plus its workload charge to the scaled objective. Each adjusted score is at most the shift maximum. Each physician's total charge is at most the sum of the four endpoint maxima. The ED hours and band endpoints are multiples of three, so a zero workload penalty enforces every band. This proves the bound for the entire fair roster. Equality with a checked roster proves global preference optimality and allows an early finish. Integer prices are stored with the first event. Replay checks the bound from the original shifts without solving the relaxation again.
+
+A positive difference between a shift's best and current adjusted score contributes to the gap. Sample one such shift uniformly and pick a better adjusted recipient who can currently fit it. Add two other physicians. If the sampled shift has no such recipient, use the `-return` policy. One quarter of the time when possible, target a physician with room to move towards a more expensive workload endpoint and select three others. Always take this route if only workload slack remains. For each team member rank jobs by the best adjusted gain to another eligible team member, shuffle ties, and leave one random pick. Include the nominated shift if necessary. All transfers remain optional. A rank or a failed nomination never certifies a skip.
+
+Run with fresh output directories after building the adapter and screen as above.
+
+```sh
+bench=benchmarks/roster/trade_bench.py
+report=benchmarks/roster/trade_report.py
+roster_python "$bench" build/price-a 181801 181802 181803 --seconds 15 --batch \
+  --arms loki-priced loki-recover matched-priced native-priced loki-return
+roster_python "$bench" build/price-b 181803 181802 181801 --seconds 15 --batch \
+  --sample-seed 17 --arms loki-return native-priced matched-priced loki-recover loki-priced
+roster_python "$report" build/price-{a,b} > build/price-live.csv
+roster_python "$report" --audit --split --recover --priced --frozen 100 \
+  build/price-{a,b} > build/price-frozen.csv
+```
+
+`global_upper` and `global_gap` are reported for priced runs. A nonzero gap gives an upper limit on remaining improvement. `index_ms` includes the price fit and selector initialization. Frozen runs sample from the same unchanged fair start and solve every release on all three backends, even for certified skips and recoveries. Gains there can overlap. Use live runs for final preference quality.
+
+### Diagnosing fixed-budget ED proofs
+
+`loki-priced-guided` is an opt-in variant of `loki-priced`. It changes only the Loki fallback after a positive screen without a checked recovery. The adapter uses level two linearization, loads the full root relaxation and uses its values to guide Boolean phases. It prioritizes hints from the screen's rounded root assignment, keeping the current physician on unmarked shifts. Even an infeasible suggestion may guide branching. The roster before repair still determines the gain, and a suggestion cannot justify a skip, a proof or an accepted assignment. The solver cap remains 12 ms. Keep `loki-priced` as the live reference. Faster local proofs can change the incumbent and which opportunities appear later, so compare live scores separately.
+
+The optional `loki-priced-projected` arm uses the same guidance and eliminates assignments before serializing the local model. A shift with one remaining eligible physician is forced. For a shift with two choices, retain the hinted Boolean `x` and substitute `1 - x` for its alternative. Apply the substitutions to both endpoints of every row and to the objective. Restore the constant to the reported score and bound and reconstruct the original assignment IDs before checking the roster. If the reduced objective is constant, solve the original model. This changes the encoding only. The full roster constraints and gain calculation are identical.
+
+Run the diagnostic after building both the adapter and the screen above. Each input directory needs the stored fair starts. Use fresh output directories for live trials.
+
+```sh
+bench=benchmarks/roster/trade_bench.py
+diag=benchmarks/roster/repair_diagnostics.py
+roster_python "$bench" build/proof-a 207101 207102 207103 --batch \
+  --arms loki-priced loki-priced-guided matched-priced native-priced
+roster_python "$bench" build/proof-b 207103 207102 207101 --batch --sample-seed 17 \
+  --arms native-priced matched-priced loki-priced-guided loki-priced
+roster_python "$diag" --frozen 100 --sweep build/proof-{a,b} > build/proof.csv
+roster_python "$diag" --fallback --frozen 50 build/proof-{a,b} > build/fallback.csv
+```
+
+To include the smaller model in a frozen comparison, add `--projected` to the diagnostic command. This adds a fifth arm, `projected`. For live timing include `loki-priced-projected` in the benchmark arm list. Projection time counts toward elapsed time.
+
+By default the diagnostic draws a fixed number of priced releases from each unchanged fair start. It solves every release, including certified zero and recovered cases. `--fallback` instead follows saved `loki-priced` events and takes up to that many on-time backend calls from each evolving trajectory. For each call all strategies get the same roster, team, release, objective and constraints. No diagnostic result changes the trajectory. Adapter order rotates, each solve starts fresh and all returned assignments undergo full validation. Elapsed milliseconds cover repair model construction through decoding, excluding shared selection, screening and independent verification.
+
+`reason` distinguishes solver proofs (`proved`), an optimal retained score without solver proof (`proof_only`), a suboptimal positive improvement (`partial`), no improvement despite one existing (`missed`) and insufficient evidence (`unresolved`). The starting assignment remains available on timeout. A known optimum requires a checked witness reaching a valid upper bound. When necessary, a separate matched CP-SAT run of up to one second seeks a reference. Exclude `reference` rows and other budgets from the 12 ms comparison.
+
+`--sweep` revisits the baseline Loki misses at 2, 5, 12, 25, 50 and 100 ms, reusing the baseline result at its existing limit. Separate deterministic trials use 0.005, 0.017 and 0.05 units of Loki work with the wall limit disabled. These conditional trials describe the difficult subset. They do not estimate unconditional success rates. Solver telemetry includes first reported solution, conflicts, decisions, LP and root time and deterministic work. LP times in nanoseconds are included in solve time. Gains on overlapping frozen releases cannot be added to a roster.
 
 ### Preference exchanges
 

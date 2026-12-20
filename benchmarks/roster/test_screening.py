@@ -94,7 +94,7 @@ class ScreeningTest(unittest.TestCase):
 
     def test_recovery(self) -> None:
         """Only a checked bound match can replace a positive-bound solve."""
-        from trade_bench import RECOVER, check_bounds, step
+        from trade_bench import GUIDED, PROJECTED, RECOVER, check_bounds, step
 
         case = tiny()
         bands = [[(9, 9), (1, 1), (0, 0), (0, 0)]] * 4
@@ -125,7 +125,19 @@ class ScreeningTest(unittest.TestCase):
                 with patch("screening.attains", return_value=False):
                     self.assertEqual(step(*args, index=index), ([], "unknown", None))
                 repair.assert_called_once_with(
-                    s, team, set(team), arm.split("-")[0], Path(), 12, None
+                    s,
+                    team,
+                    set(team),
+                    arm.split("-")[0],
+                    Path(),
+                    12,
+                    None,
+                    **(
+                        {"suggestion": dict(changes)}
+                        if arm in (GUIDED, PROJECTED)
+                        else {}
+                    ),
+                    **({"project": True} if arm == PROJECTED else {}),
                 )
 
     def test_split_candidates(self) -> None:

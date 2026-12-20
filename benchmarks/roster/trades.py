@@ -5,6 +5,7 @@ from pathlib import Path
 from random import Random
 
 import ed
+import projection
 import runner
 import workload
 from checks import require
@@ -55,6 +56,82 @@ def _ranked(
         ordered.extend(bucket)
     tail = ordered[prefix:]
     return ordered[:prefix] + rng.sample(tail, min(count - prefix, len(tail)))
+
+
+class Scarcity:
+    """Sample a shift with few higher-scoring, calendar-compatible recipients."""
+
+    def __init__(
+        self, s: workload.Schedule, scores: list[list[int]], *, policy: str
+    ) -> None:
+        """Keep the dynamic choices local to one trajectory."""
+        self.s = s
+        self.scores = scores
+        require(policy in ("open", "scarce", "return"), "invalid scarcity policy")
+        self.policy = policy
+        self.roster = s.roster.copy()
+        self.options: dict[int, list[int]] = {}
+
+    def target(self, rng: Random) -> tuple | None:
+        """Rank a random dozen by positive choice count, then incumbent score."""
+        s = self.s
+        if self.roster != s.roster:
+            self.options.clear()
+            self.roster = s.roster.copy()
+        best = None
+        for i in rng.sample(range(len(s.roster)), 12):
+            row = self.scores[i]
+            score = row[s.roster[i]]
+            if score == 3:
+                continue
+            if i not in self.options:
+                w = s.week[i]
+                self.options[i] = [
+                    q
+                    for q, v in enumerate(row)
+                    if v > score
+                    and s.weeks[q][w] < s.case["weekly"]
+                    and s.work[q].isdisjoint(s.conflicts[i])
+                ]
+            options = self.options[i]
+            rank = (0 if self.policy == "open" else len(options), score)
+            if options and (best is None or rank < best[0]):
+                best = rank, i, options
+        if best is None:
+            return None
+        _, i, options = best
+        return i, rng.choice(options), len(options)
+
+    def select(self, rng: Random, count: int) -> tuple:
+        """Reserve release slots only. Every assignment remains reversible."""
+        s = self.s
+        target = self.target(rng)
+        if target is None:
+            team, jobs = select(
+                s, rng, 4, count, targeted=True, scores=self.scores, partial=True
+            )
+            return team, jobs, None
+        i, q, n = target
+        p = s.roster[i]
+        team = [p, q, *rng.sample(sorted(set(range(len(s.work))) - {p, q}), 2)]
+        back = None
+        released = set()
+        for doctor in team:
+            jobs = sorted(s.work[doctor])
+            picks = _ranked(jobs, doctor, team, self.scores, rng, count, partial=True)
+            if doctor == p and i not in picks:
+                picks[-1] = i
+            if doctor == q and self.policy == "return":
+                # Giving up a matching job preserves all four workload totals.
+                back = max(
+                    (j for j in jobs if s.attrs[j] == s.attrs[i] and s.fits(p, j, i)),
+                    key=lambda j: self.scores[j][p] - self.scores[j][q],
+                    default=None,
+                )
+                if back is not None and back not in picks:
+                    picks[-1] = back
+            released.update(picks)
+        return team, released, [i, q, n, back]
 
 
 def select(
@@ -155,7 +232,11 @@ def _limits(s: workload.Schedule, p: int, fixed: set, work: list, pairs: list) -
     return rows
 
 
-def _command(root: Path, ms: int, n: str, *, direct: bool) -> list:
+def _command(
+    root: Path, ms: int, n: str, *, direct: bool, guided: bool = False, work: float = 0
+) -> list:
+    require(not (guided and direct), "guided repairs require LP")
+    strategy = "priority-direct" if direct else "priority"
     return [
         str(runner.BINARY),
         str(root / "repair.opb"),
@@ -166,16 +247,18 @@ def _command(root: Path, ms: int, n: str, *, direct: bool) -> list:
         "default",
         "portfolio",
         "-",
-        "0",
-        "priority-direct" if direct else "priority",
+        str(work),
+        "priority-guided" if guided else strategy,
         "-",
         str(root / "repair.hints"),
     ]
 
 
-def batch(root: Path, ms: int, *, direct: bool) -> subprocess.Popen:
+def batch(
+    root: Path, ms: int, *, direct: bool, guided: bool = False, work: float = 0
+) -> subprocess.Popen:
     """Start a resident adapter. Closing stdin ends the request loop."""
-    cmd = _command(root, ms, "batch", direct=direct)
+    cmd = _command(root, ms, "batch", direct=direct, guided=guided, work=work)
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)  # noqa: S603
 
 
@@ -185,14 +268,18 @@ def loki(
     ms: int,
     *,
     direct: bool = False,
+    guided: bool = False,
+    telemetry: dict | None = None,
     worker: subprocess.Popen | None = None,
 ) -> tuple:
     """Use the existing speed-built championship adapter with hint priority."""
     pairs, weights, hints, rows = problem
     lines = []
     for ids, coeff, lo, hi in rows:
+        least = sum(c for c in coeff if c < 0)
+        most = sum(coeff) - least
         for sign, rhs in [(1, lo), (-1, -hi)]:
-            if (sign == 1 and lo == 0) or (sign == -1 and hi >= sum(coeff)):
+            if (sign == 1 and lo <= least) or (sign == -1 and hi >= most):
                 continue
             terms = " ".join(
                 f"{sign * c} x{x + 1}" for x, c in zip(ids, coeff, strict=True)
@@ -200,7 +287,7 @@ def loki(
             lines.append(f"{terms} >= {rhs} ;")
     path = root / "repair.opb"
     hint = root / "repair.hints"
-    goal = " ".join(f"-{w} x{x + 1}" for x, w in enumerate(weights) if w)
+    goal = " ".join(f"{-w} x{x + 1}" for x, w in enumerate(weights) if w)
     path.write_text(
         f"* #variable= {len(pairs)} #constraint= {len(lines)}\nmin: {goal} ;\n"
         + "\n".join(lines)
@@ -208,7 +295,7 @@ def loki(
     )
     hint.write_text(" ".join(str(x + 1) for x in hints))
     if worker is None:
-        cmd = _command(root, ms, str(len(pairs)), direct=direct)
+        cmd = _command(root, ms, str(len(pairs)), direct=direct, guided=guided)
         raw = subprocess.check_output(cmd, text=True)  # noqa: S603 - local championship binary
     else:
         worker.stdin.write(len(pairs).to_bytes(4, "little"))
@@ -220,6 +307,8 @@ def loki(
                 break
         raw = b"".join(lines).decode()
     stats, _, bits, cost, bound = runner.decode(raw)
+    if telemetry is not None:
+        telemetry.update(stats)
     return stats["status"], [x - 1 for x in bits or []], -cost, -bound
 
 
@@ -265,6 +354,47 @@ def cp(problem: tuple, ms: int, *, native: bool, direct: bool = False) -> tuple:
     )
 
 
+def _loki_repair(
+    problem: tuple,
+    s: workload.Schedule,
+    root: Path,
+    ms: int,
+    worker: subprocess.Popen | None,
+    suggestion: dict | None,
+    telemetry: dict | None,
+    *,
+    direct: bool,
+    project: bool,
+) -> tuple:
+    pairs, weights, _, _ = problem
+    if suggestion is not None:
+        # The rounded LP assignment may be infeasible. It influences only
+        # search order, never the incumbent score or the feasible set.
+        preferred = [
+            x for x, (i, p) in enumerate(pairs) if suggestion.get(i, s.roster[i]) == p
+        ]
+        require(len(preferred) == len(problem[2]), "invalid repair hint")
+        problem = pairs, weights, preferred, problem[3]
+    reduced = projection.Projection(problem) if project else None
+    # Keep the original model when elimination makes the objective constant.
+    if reduced is not None and not any(reduced.problem[1]):
+        reduced = None
+    status, bits, score, bound = loki(
+        reduced.problem if reduced else problem,
+        root,
+        ms,
+        direct=direct,
+        worker=worker,
+        guided=suggestion is not None,
+        telemetry=telemetry,
+    )
+    if reduced and status in ("optimal", "feasible"):
+        bits = reduced.restore(bits)
+        score += reduced.offset
+        bound += reduced.offset
+    return status, bits, score, bound
+
+
 def repair(
     s: workload.Schedule,
     team: list,
@@ -273,6 +403,10 @@ def repair(
     root: Path,
     ms: int,
     worker: subprocess.Popen | None = None,
+    *,
+    suggestion: dict | None = None,
+    project: bool = False,
+    telemetry: dict | None = None,
 ) -> tuple:
     """Solve one neighborhood and return changes, status and local gain bound."""
     problem = model(s, team, released)
@@ -281,8 +415,16 @@ def repair(
     direct = arm.endswith("-direct")
     arm = arm.removesuffix("-direct")
     if arm == "loki":
-        status, bits, score, bound = loki(
-            problem, root, ms, direct=direct, worker=worker
+        status, bits, score, bound = _loki_repair(
+            problem,
+            s,
+            root,
+            ms,
+            worker,
+            suggestion,
+            telemetry,
+            direct=direct,
+            project=project,
         )
     else:
         status, bits, score, bound = cp(

@@ -10,6 +10,7 @@ from random import Random
 from time import perf_counter as now
 
 import ed
+import pricing
 import runner
 import screening
 import ties
@@ -24,7 +25,13 @@ RANKED = tuple(f"{arm}-ranked" for arm in SOLVERS)
 FAST = tuple(f"{arm}-fast" for arm in SOLVERS)
 SPREAD = tuple(f"{arm}-spread" for arm in SOLVERS)
 TIES = SPREAD + tuple(f"{arm}-churn" for arm in SOLVERS)
-RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES
+ANCHORED = tuple(
+    f"{arm}-{policy}" for arm in SOLVERS for policy in ("open", "scarce", "return")
+)
+GUIDED = "loki-priced-guided"
+PROJECTED = "loki-priced-projected"
+PRICED = (*(f"{arm}-priced" for arm in SOLVERS), GUIDED, PROJECTED)
+RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES + ANCHORED + PRICED
 SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
 COMPACT = FAST + SPLIT
 PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS) + COMPACT
@@ -45,6 +52,7 @@ def step(
     event: dict,
     scores: list[list[int]] | None = None,
     index: screening.Index | None = None,
+    scarcity: trades.Scarcity | pricing.Selector | None = None,
 ) -> tuple:
     """Return proposed changes plus local solve status and possible gain."""
     if arm == "neutral":
@@ -55,25 +63,29 @@ def step(
         jobs = rng.sample(range(len(s.roster)), 45)
         return trades.cycles(s, jobs, 3 if arm == "three" else 4), "pass", None
     before = now()
-    team, released = trades.select(
-        s,
-        rng,
-        size,
-        count,
-        targeted=arm != "random",
-        scores=scores,
-        partial=arm in PARTIAL,
-    )
-    if arm in SCREENED:
-        event["select_s"] = now() - before
+    if scarcity is not None:
+        team, released, event["target"] = scarcity.select(rng, count)
+    else:
+        team, released = trades.select(
+            s,
+            rng,
+            size,
+            count,
+            targeted=arm != "random",
+            scores=scores,
+            partial=arm in PARTIAL,
+        )
     if arm == "bundle":
         return trades.bundle(s, *team[:2]), "pass", None
+    project = arm == PROJECTED
+    options = {"suggestion": {}} if arm in (GUIDED, PROJECTED) else {}
     if arm in SCREENED:
+        event["select_s"] = now() - before
         before = now()
         source = None
         if arm in RECOVER:
             require(index is not None, "missing recovery index")
-            bound, changes, source = index.recover(team, released)
+            bound, changes, source = index.recover(team, released, **options)
         elif index is not None:
             bound = index.priced(team, released, split=arm in SPLIT)
         else:
@@ -86,7 +98,15 @@ def step(
             return _recovered(s, arm, released, changes, bound, source, event)
         arm = arm.split("-", 1)[0]
     return trades.repair(
-        s, team, released, "loki" if arm == "random" else arm, root, ms, worker
+        s,
+        team,
+        released,
+        "loki" if arm == "random" else arm,
+        root,
+        ms,
+        worker,
+        **options,
+        **({"project": True} if project else {}),
     )
 
 
@@ -178,18 +198,36 @@ def trial(
     before = now()
     scores = trades.available_points(s) if arm in INDEXED else None
     index = screening.Index(s, scores) if arm in COMPACT else None
+    scarcity = (
+        trades.Scarcity(s, scores, policy=arm.split("-")[1])
+        if arm in ANCHORED
+        else None
+    )
+    remaining = None
+    if arm in PRICED:
+        prices = pricing.Prices(s, pricing.estimate(s))
+        scarcity = pricing.Selector(s, scores, prices)
+        remaining = prices.upper - sum(s.points[i][p] for i, p in enumerate(start))
+        require(remaining >= 0, "start above global upper bound")
     index_s = now() - before
     rng = Random(args.sample_seed)  # noqa: S311 - repeatable sampling
     events = []
     end = begin + args.seconds - setup
     use_batch = args.batch and (arm.startswith("loki") or arm == "random")
     with (
-        trades.batch(args.root, args.ms, direct=arm.endswith("-direct"))
+        trades.batch(
+            args.root,
+            args.ms,
+            direct=arm.endswith("-direct"),
+            guided=arm in (GUIDED, PROJECTED),
+        )
         if use_batch
         else nullcontext() as worker
     ):
         while now() < end:
             event = {"index_s": index_s} if scores is not None and not events else {}
+            if remaining is not None and not events:
+                event.update(prices=prices.prices, upper=prices.upper)
             changes, status, ub = step(
                 s,
                 arm,
@@ -202,6 +240,7 @@ def trial(
                 event,
                 scores,
                 index,
+                scarcity,
             )
             if arm == "neutral":
                 gain = sum(s.points[i][p] - s.points[i][start[i]] for i, p in changes)
@@ -223,6 +262,11 @@ def trial(
                     "changes": changes,
                 }
             )
+            if remaining is not None:
+                remaining -= max(0, gain)
+                require(remaining >= 0, "proposal above global upper bound")
+                if not remaining:
+                    break
     return events
 
 
@@ -254,6 +298,10 @@ def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> d
     require(score["penalty"] == 0, "unproven fairness")
     points = score["points"]
     roster = start.copy()
+    upper = None
+    if arm in PRICED and events:
+        upper = pricing.check(case, bands, events[0]["prices"])
+        require(upper == events[0]["upper"] and points <= upper, "global bound drift")
     stats = Counter()
     previous = 0.0
     for e in events:
@@ -271,6 +319,8 @@ def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> d
             )
         else:
             require(e["gain"] == 0, "phantom gain")
+        if upper is not None:
+            require(points + e["gain"] <= upper, "invalid global bound")
         if e["t"] > seconds:
             continue
         stats[e["status"]] += 1
@@ -282,6 +332,7 @@ def verify(case: dict, start: list, arm: str, events: list, seconds: float) -> d
             stats["multi"] += len(changed) > 2
     return {
         "final": points,
+        **({"upper": upper} if upper is not None else {}),
         "stats": dict(stats),
         "overrun": max(0, events[-1]["t"] - seconds) if events else 0,
     }

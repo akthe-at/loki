@@ -171,11 +171,15 @@ class Index:
             candidates,
         )
 
-    def recover(self, team: list[int], released: set[int]) -> tuple:
+    def recover(
+        self, team: list[int], released: set[int], *, suggestion: dict | None = None
+    ) -> tuple:
         """Try root and split assignments against the same integer certificate."""
         ids = sorted(released)
         candidates = Candidates()
         bound = self._evaluate(team, ids, split=True, candidates=candidates)
+        if suggestion is not None:
+            suggestion.clear()
         if bound:
             for k, source in enumerate(SOURCES):
                 offset = CANDIDATE_BYTES * k
@@ -186,6 +190,8 @@ class Index:
                     )
                     if q
                 }
+                if k == 0 and suggestion is not None:
+                    suggestion.update(changes)
                 if changes and attains(self.schedule, changes, bound):
                     if candidates[offset + 32]:
                         source += "-rounded"
