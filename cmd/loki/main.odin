@@ -20,7 +20,7 @@ USAGE :: `usage: loki [options] <file.cnf | file.opb>
   --max-work S         stop after S seconds of deterministic time: counted work,
                        about a second each on a typical machine, the same on every run
   --time-limit S       stop after S seconds (like 2 or 0.5)
-  --opt-profile P      OPB optimization profile: default or coverage
+  --opt-profile P      OPB profile: default, coverage, binary-tree or binary-auto
   --seed N             OPB optimization seed for neighbourhood search (default 0)
 
 A .opb file is read as OPB, anything else as DIMACS CNF. An OPB file with a
@@ -66,7 +66,7 @@ main :: proc() {
 	path := ""
 	format := Format.Stats
 	search: loki.Search
-	coverage_profile := false
+	profile := "default"
 	requires_objective := false
 	for i := 1; i < len(os.args); i += 1 {
 		arg := os.args[i]
@@ -110,12 +110,17 @@ main :: proc() {
 			}
 			i += 1
 		case "--opt-profile":
-			if i + 1 >= len(os.args) ||
-			   (os.args[i + 1] != "default" && os.args[i + 1] != "coverage") {
-				fmt.eprintf("loki: --opt-profile needs default or coverage\n\n%s", USAGE)
+			if i + 1 >= len(os.args) {
+				fmt.eprintf("loki: missing optimization profile\n\n%s", USAGE)
 				os.exit(2)
 			}
-			coverage_profile = os.args[i + 1] == "coverage"
+			profile = os.args[i + 1]
+			switch profile {
+			case "default", "coverage", "binary-tree", "binary-auto":
+			case:
+				fmt.eprintf("loki: unknown optimization profile %s\n\n%s", profile, USAGE)
+				os.exit(2)
+			}
 			requires_objective = true
 			i += 1
 		case "--seed":
@@ -166,7 +171,12 @@ main :: proc() {
 			defer loki.model_destroy(&m)
 			libc.signal(libc.SIGINT, on_signal)
 			libc.signal(libc.SIGTERM, on_signal)
-			if coverage_profile {
+			switch profile {
+			case "binary-tree":
+				search.binary_search = .Tree
+			case "binary-auto":
+				search.binary_search = .Auto
+			case "coverage":
 				loki.search_coverage_profile(&search)
 			}
 			optimize(&m, objective, &search, format)

@@ -415,6 +415,7 @@ LP_Stats :: struct {
 // Repair is available for a single coverage objective (minimize the negative
 // sum of positive Booleans), with no user integers, rules or conflict limit.
 Search :: struct {
+	binary_search:                  Binary_Search, // optional solver selection for one Boolean objective
 	// Try hinted Booleans in first-occurrence order until the first conflict
 	// or solution. Only the variable order changes. Saved and LP phases still
 	// apply. Each model_solver_solve call gets a fresh pass.
@@ -567,6 +568,19 @@ minimize_lex :: proc(
 	search.lns_reused, search.lns_main_reused, search.lp_work = 0, 0, 0
 	search.lns_tries, search.lns_improvements, search.lns_deterministic_time = 0, 0, 0
 
+	direct := false
+	if len(goals) == 1 && search.binary_search != .Default {
+		route, status, cost, bits := pb_try(m, goals[0], search, sign, allocator, start)
+		if route == .Solved {
+			if status == .Sat {
+				costs = make([]int, 1, allocator)
+				costs[0] = cost
+			}
+			return status, costs, bits
+		}
+		direct = route == .Direct
+	}
+
 	bounds := make([]Goal_Bound, len(goals))
 	defer delete(bounds)
 	int_cons := len(m.formula.int_linears)
@@ -610,6 +624,9 @@ minimize_lex :: proc(
 	initial_lp := len(goals) > 0 && initial_search(&s, m, goals[0], search.initial_search)
 	hints_apply(m, &s)
 	lp_configure_bounds(&s, search, bounds)
+	// On mixed clauses the Boolean propagator sees the full constraint.
+	// Keep this local so a reused Search retains its configuration.
+	if direct {s.linearization_level = 0}
 	s.lp_phase = search.lp_phase || initial_lp
 	s.lp_root = search.lp_root
 	s.stop = search.stop

@@ -1,10 +1,25 @@
 package loki
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:math"
 import "core:time"
 
-// Opt-in dual simplex tree for small Boolean optimization models.
+// Binary_Search selects an opt-in optimizer for a single Boolean objective.
+// Unsupported inputs stay in the ordinary solver with all limits intact.
+Binary_Search :: enum {
+	Default,
+	Tree,
+	Auto,
+}
+
+@(private)
+PB_Route :: enum {
+	Ordinary,
+	Direct,
+	Solved,
+}
+
 @(private)
 PB_Method :: enum {
 	Slack,
@@ -48,6 +63,8 @@ PB_Tree :: struct {
 	direction: [128]int,
 	start:     time.Tick,
 	search:    ^Search,
+	sign:      int,
+	allocator: runtime.Allocator,
 	f:         Formula,
 	goal:      Goal,
 	best:      []bool,
@@ -73,15 +90,15 @@ pb_candidate :: proc(t: ^PB_Tree) {
 	cost := goal_cost(t.goal, Snapshot{bools = bits})
 	if cost >= t.cost || !formula_satisfied(t.f, bits) {return}
 	if t.best == nil {
-		t.best = make([]bool, len(bits))
+		t.best = make([]bool, len(bits), t.allocator)
 		t.search.first_incumbent_time = time.tick_since(t.start)
 		t.search.first_incumbent_work = f64(t.lp.work) * LP_WORK_SECONDS
-		t.search.first_objective = cost
+		t.search.first_objective = t.sign * cost
 	}
 	copy(t.best, bits)
 	t.cost = cost
 	t.search.solutions += 1
-	if t.search.on_solution != nil {t.search.on_solution(t.search.data, []int{cost})}
+	if t.search.on_solution != nil {t.search.on_solution(t.search.data, []int{t.sign * cost})}
 }
 
 // For a monotone formula, each variable has one direction that
@@ -253,8 +270,7 @@ pb_visit :: proc(t: ^PB_Tree, depth: int) -> bool {
 	return true
 }
 
-// Minimize with a fresh Search. Unsupported models and search options
-// retain ordinary optimization semantics, including every guard and limit.
+// Keep the original experimental entry point for existing Odin callers.
 experimental_pb :: proc(
 	m: ^Model,
 	goal: Goal,
@@ -265,13 +281,38 @@ experimental_pb :: proc(
 	int,
 	[]bool,
 ) {
+	old := s.binary_search
+	defer s.binary_search = old
+	s.binary_search = .Auto if adaptive else .Tree
+	return model_minimize(m, goal, search = s)
+}
+
+// Called before adding objective slack variables. A declined route leaves the
+// model untouched and the caller retains its original start time.
+@(private)
+pb_try :: proc(
+	m: ^Model,
+	goal: Goal,
+	s: ^Search,
+	sign: int,
+	allocator: runtime.Allocator,
+	start: time.Tick,
+) -> (
+	PB_Route,
+	Result,
+	int,
+	[]bool,
+) {
+	adaptive := s.binary_search == .Auto
 	t := PB_Tree {
-		fix    = adaptive,
-		start  = time.tick_now(),
-		search = s,
-		f      = m.formula,
-		goal   = goal,
-		cost   = max(int),
+		fix       = adaptive,
+		start     = start,
+		sign      = sign,
+		allocator = allocator,
+		search    = s,
+		f         = m.formula,
+		goal      = goal,
+		cost      = max(int),
 	}
 	n := int(t.f.num_vars)
 	nr := len(t.f.linears) + len(t.f.clauses)
@@ -287,21 +328,23 @@ experimental_pb :: proc(
 	   s.max_deterministic_time != 0 ||
 	   s.max_conflicts != 0 ||
 	   s.prioritize_hints ||
-	   s.initial_search != .Default {
-		return model_minimize(m, goal, search = s)
+	   s.initial_search != .Default ||
+	   s.linearization_level != nil ||
+	   s.on_initial_decision != nil {
+		return .Ordinary, .Unknown, 0, nil
 	}
-	if !goal_fits(m, goal) {panic("loki: objective weights too large: see SUM_LIMIT")}
+
 	for row in t.f.linears {
-		if len(row.enforcement) != 0 {return model_minimize(m, goal, search = s)}
+		if len(row.enforcement) != 0 {return .Ordinary, .Unknown, 0, nil}
 	}
 	if pb_interrupt(&t) {
 		low, _, _ := goal_range(m, goal)
-		s.bound = int(low)
-		return .Unknown, 0, nil
+		s.bound = sign * int(low)
+		return .Solved, .Unknown, 0, nil
 	}
 	if adaptive {
 		t.method = pb_method(t.f, &t.direction)
-		if t.method == .Default {return model_minimize(m, goal, search = s)}
+		if t.method == .Default {return .Direct, .Unknown, 0, nil}
 	}
 	r, c: [dynamic]int
 	a: [dynamic]f64
@@ -311,7 +354,7 @@ experimental_pb :: proc(
 	// Divide by the row gcd before branching on integer slacks.
 	maximum: [256]int
 	for row, i in t.f.linears {
-		if row.k < 0 {return .Unsat, 0, nil}
+		if row.k < 0 {return .Solved, .Unsat, 0, nil}
 		divisor := 1
 		if len(row.weights) > 0 {
 			divisor = row.weights[0]
@@ -321,7 +364,7 @@ experimental_pb :: proc(
 		t.rhs[i] = maximum[i]
 		for l, k in row.lits {
 			w := row.weights[k] / divisor
-			if w > 1000000 {return model_minimize(m, goal, search = s)}
+			if w > 1000000 {return .Ordinary, .Unknown, 0, nil}
 			if lit_is_neg(l) {t.rhs[i] -= w; w = -w}
 			append(&r, i)
 			append(&c, int(lit_var(l)))
@@ -330,13 +373,13 @@ experimental_pb :: proc(
 	}
 	for clause, j in t.f.clauses {
 		i := j + len(t.f.linears)
-		if len(clause) == 0 {return .Unsat, 0, nil}
+		if len(clause) == 0 {return .Solved, .Unsat, 0, nil}
 		// At least one true literal, slack = number true minus one.
 		maximum[i] = len(clause) - 1
 		t.rhs[i] = -1
 		seen: [128]bool
 		for l in clause {
-			if seen[lit_var(l)] {return model_minimize(m, goal, search = s)}
+			if seen[lit_var(l)] {return .Ordinary, .Unknown, 0, nil}
 			seen[lit_var(l)] = true
 			if lit_is_neg(l) {t.rhs[i] += 1}
 			append(&r, i)
@@ -359,13 +402,13 @@ experimental_pb :: proc(
 		if lit_is_neg(l) {t.constant += w; w = -w}
 		t.objective[lit_var(l)] += w
 	}
-	s.bound = t.constant
+	s.bound = sign * t.constant
 	for a, j in t.objective[:n] {
 		lp.cost[j] = f64(a)
 		lp.hi[j] = 1
-		s.bound += min(0, a)
+		s.bound += sign * min(0, a)
 	}
-	if pb_interrupt(&t) {return .Unknown, 0, nil}
+	if pb_interrupt(&t) {return .Solved, .Unknown, 0, nil}
 	for l in m.hints {t.bits[lit_var(l)] = !lit_is_neg(l)}
 	pb_candidate(&t)
 	if t.method == .Boolean && t.best == nil {pb_start(&t)}
@@ -373,9 +416,9 @@ experimental_pb :: proc(
 	complete := pb_visit(&t, 0)
 	s.lp_work = f64(lp.work) * LP_WORK_SECONDS
 	s.deterministic_time = s.lp_work
-	if t.best == nil {return (.Unsat if complete else .Unknown), 0, nil}
+	if t.best == nil {return .Solved, (.Unsat if complete else .Unknown), 0, nil}
 	s.optimal = complete
-	if complete {s.bound = t.cost; s.proven_goals = 1}
+	if complete {s.bound = sign * t.cost; s.proven_goals = 1}
 	s.final_bound = s.bound
-	return .Sat, t.cost, t.best
+	return .Solved, .Sat, t.cost, t.best
 }
