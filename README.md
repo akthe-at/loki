@@ -76,13 +76,15 @@ The optional `coverage` profile uses presolve, a full root LP and LP-guided deci
 
 I'm interested in how long it takes to find a usable answer and how much longer it takes to prove it's the best one. The [three-site emergency department benchmark](benchmarks/roster/README.md#three-site-ed) compares Loki and OR-Tools CP-SAT on 26 weeks of shifts for 70 physicians.
 
-For plain SAT, here are some earlier timings on my machine. Each entry is the median of ten runs over the set, solving one file at a time. I ran [MiniSat](https://github.com/niklasso/minisat) 2.2 with `-no-pre`.
+For plain SAT, I built Loki from [`28c4687`](https://github.com/akthe-at/loki/commit/28c46875f406f5ff6ad471367920df34db9cbbd1), four commits after `v0.9.0`. I ran all four solvers on the same 21 SATLIB files, one solve at a time on a single core of an Intel i5-1135G7. Each row shows the median time to finish that set over ten runs, including startup and file I/O.
 
-| SAT set | Loki | gophersat | MiniSat |
-| --- | ---: | ---: | ---: |
-| bmc (13 hardware verification files) | 4.6 s | 10.7 s | 2.5 s |
-| uuf250 (5 random unsatisfiable files) | 8.4 s | 19.3 s | 15.0 s |
-| qg (3 quasigroup files) | 3.3 s | 6.8 s | 3.3 s |
+| SAT set | Loki | CP-SAT 9.15.6755 | gophersat 1.4.0 | [MiniSat](https://github.com/niklasso/minisat) 2.2.1 |
+| --- | ---: | ---: | ---: | ---: |
+| bmc (13 hardware verification files) | 5.9 s | 55.3 s | 14.8 s | 2.8 s |
+| uuf250 (5 random unsatisfiable files) | 8.9 s | 17.4 s | 22.1 s | 15.4 s |
+| qg (3 quasigroup files) | 3.7 s | 9.7 s | 8.2 s | 3.7 s |
+
+The [comparison script](benchmarks/sat/compare.py) rotates solver order, runs OR-Tools' `sat_runner` with one worker and passes `-no-pre` to MiniSat. All four solvers agreed on every file. The script checks each SAT assignment against the original clauses after timing stops.
 
 ## Running the tests
 
@@ -102,6 +104,13 @@ To run the SAT benchmarks, download the inputs into `bench/` first.
 scripts/fetch_bench.sh
 scripts/fetch_bench.sh structured
 scripts/bench.sh
+```
+
+To rerun the four-way comparison on Linux, [build the CLI](#command-line) and put `sat_runner` from the OR-Tools C++ distribution, `gophersat` and `minisat` on your `PATH`. Pick an available CPU in place of `2` if needed.
+
+```sh
+scripts/fetch_bench.sh bmc uuf250-1065 qg
+taskset -c 2 python3 benchmarks/sat/compare.py
 ```
 
 ## License
