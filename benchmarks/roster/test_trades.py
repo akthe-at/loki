@@ -129,17 +129,17 @@ class TradeTest(unittest.TestCase):
             verify(case, start, "neutral", [event], 6)
 
     def test_skip(self) -> None:
-        """Only a zero certificate bypasses model construction on every backend."""
+        """A zero certificate bypasses model construction on every backend."""
         from random import Random
         from unittest.mock import patch
 
-        from trade_bench import SCREENED, check_bounds, step
+        from trade_bench import RECOVER, SCREENED, check_bounds, step
 
         s = workload.Schedule(
             tiny(), list(range(4)), [[(9, 9), (1, 1), (0, 0), (0, 0)]] * 4
         )
         rng = Random(1)  # noqa: S311 - fixed selection
-        for arm in SCREENED:
+        for arm in set(SCREENED) - set(RECOVER):
             with (
                 patch("trades.select", return_value=([0, 1], {1})),
                 patch("screening.priced", return_value=0) as bound,

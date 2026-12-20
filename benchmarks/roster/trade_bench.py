@@ -12,6 +12,7 @@ from time import perf_counter as now
 import ed
 import runner
 import screening
+import ties
 import trades
 import workload
 from checks import require
@@ -20,7 +21,13 @@ from workload_bench import construct, lock
 SOLVERS = ("loki", "matched", "native")
 DIRECT = tuple(f"{arm}-direct" for arm in SOLVERS)
 RANKED = tuple(f"{arm}-ranked" for arm in SOLVERS)
-PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS)
+FAST = tuple(f"{arm}-fast" for arm in SOLVERS)
+SPREAD = tuple(f"{arm}-spread" for arm in SOLVERS)
+TIES = SPREAD + tuple(f"{arm}-churn" for arm in SOLVERS)
+RECOVER = tuple(f"{arm}-recover" for arm in SOLVERS) + TIES
+SPLIT = tuple(f"{arm}-split" for arm in SOLVERS) + RECOVER
+COMPACT = FAST + SPLIT
+PARTIAL = tuple(f"{arm}-partial" for arm in SOLVERS) + COMPACT
 INDEXED = RANKED + PARTIAL
 SCREENED = tuple(f"{arm}-bound" for arm in SOLVERS) + INDEXED
 ARMS = ("neutral", "three", "four", "bundle", "random", *SOLVERS)
@@ -37,6 +44,7 @@ def step(
     worker: subprocess.Popen | None,
     event: dict,
     scores: list[list[int]] | None = None,
+    index: screening.Index | None = None,
 ) -> tuple:
     """Return proposed changes plus local solve status and possible gain."""
     if arm == "neutral":
@@ -62,15 +70,44 @@ def step(
         return trades.bundle(s, *team[:2]), "pass", None
     if arm in SCREENED:
         before = now()
-        bound = screening.priced(s, team, released, calendar=True)
+        source = None
+        if arm in RECOVER:
+            require(index is not None, "missing recovery index")
+            bound, changes, source = index.recover(team, released)
+        elif index is not None:
+            bound = index.priced(team, released, split=arm in SPLIT)
+        else:
+            bound = screening.priced(s, team, released, calendar=True)
         event["screen_s"] = now() - before
         event["screen_ub"] = bound
         if bound == 0:
             return [], "screened", 0
+        if source is not None:
+            return _recovered(s, arm, released, changes, bound, source, event)
         arm = arm.split("-", 1)[0]
     return trades.repair(
         s, team, released, "loki" if arm == "random" else arm, root, ms, worker
     )
+
+
+def _recovered(
+    s: workload.Schedule,
+    arm: str,
+    released: set,
+    changes: list,
+    bound: int,
+    source: str,
+    event: dict,
+) -> tuple:
+    """Charge optional tie-breaking separately from certifying the gain."""
+    if arm in TIES:
+        before = now()
+        changes, churn, full = ties.choose(
+            s, released, changes, bound, flexible=arm in SPREAD
+        )
+        event.update(tie_s=now() - before, churn_delta=churn, full_delta=full)
+    event["source"] = source
+    return changes, "recovered", bound
 
 
 def whole(case: dict, start: list, bands: list, root: Path, end: float) -> tuple:
@@ -140,8 +177,9 @@ def trial(
     s = workload.Schedule(case, start, bands)
     before = now()
     scores = trades.available_points(s) if arm in INDEXED else None
+    index = screening.Index(s, scores) if arm in COMPACT else None
     index_s = now() - before
-    rng = Random(1)  # noqa: S311 - repeatable sampling
+    rng = Random(args.sample_seed)  # noqa: S311 - repeatable sampling
     events = []
     end = begin + args.seconds - setup
     use_batch = args.batch and (arm.startswith("loki") or arm == "random")
@@ -163,6 +201,7 @@ def trial(
                 worker,
                 event,
                 scores,
+                index,
             )
             if arm == "neutral":
                 gain = sum(s.points[i][p] - s.points[i][start[i]] for i, p in changes)
@@ -194,6 +233,14 @@ def check_bounds(arm: str, e: dict) -> None:
         require((e["status"] == "screened") == (e["screen_ub"] == 0), "unsafe skip")
     if e["status"] == "screened":
         require(arm in SCREENED and not e["changes"] and e["ub"] == 0, "invalid skip")
+    if e["status"] == "recovered":
+        require(
+            arm in RECOVER
+            and e["changes"]
+            and e.get("source")
+            and e["gain"] == e["ub"] == e["screen_ub"] > 0,
+            "invalid recovered optimum",
+        )
     if e["status"] == "optimal":
         require(e["gain"] == e["ub"], "invalid local optimum")
     if e["status"] == "feasible":
@@ -259,6 +306,7 @@ def run(args: argparse.Namespace) -> None:
         )
         data = {
             "seed": seed,
+            "sample_seed": args.sample_seed,
             "start": score["points"],
             "setup": setup,
             "seconds": args.seconds,
@@ -291,6 +339,7 @@ if __name__ == "__main__":
         nargs="+",
         default=list(ARMS),
     )
+    parser.add_argument("--sample-seed", type=int, default=1)
     parser.add_argument("--seconds", type=float, default=6)
     parser.add_argument("--size", type=int, default=4)
     parser.add_argument("--count", type=int, default=8)

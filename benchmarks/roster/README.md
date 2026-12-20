@@ -86,7 +86,7 @@ The last step allows at most one transfer per shift. Divide by S and round down 
 
 Replay regenerates screened releases and checks their bounds. It independently checks all returned assignments, including rejected and late proposals. `screened` counts on-time skips separately from solver calls (`trials`) and local proofs (`optimal`). `screen_ms` includes every check, even a late one. `wins_per_s` divides on-time improving repairs by the full budget. `elapsed_ms` includes shared construction and adapter teardown. Validation and saving logs are offline.
 
-- `--audit` replays unscreened targeted arms and times four bounds on the same on-time releases. These use eligibility and leave, then fixed rest, then workload prices, then weekly and pair compatibility. `caught / no_gain` measures recall among solver-proven zero gains. `tight / proofs` measures exact bounds among proven optima. Any bound below a returned gain fails verification.
+- `--audit` replays unscreened targeted arms and times five bounds on the same on-time releases. These use eligibility and leave, then fixed rest, then workload prices, then weekly and pair compatibility, then a binary transfer split. `caught / no_gain` measures recall among solver-proven zero gains. `tight / proofs` measures exact bounds among proven optima. Any bound below a returned gain fails verification.
 - `--audit --frozen N` holds the starting roster fixed and solves all N releases per seed with all three backends, including would-be skips. Compare `avoided_ms` (observed model and solve time on skipped releases) with `screen_ms` (all checks). `confirmed` counts would-be skips independently proved optimal by that backend. Overlapping frozen gains cannot be added to a single roster.
 
 ### Faster targeted selection
@@ -113,6 +113,81 @@ roster_python benchmarks/roster/trade_report.py build/selection > build/selectio
 ```
 
 All arms pay for their own indexing and selection under the deadline. `index_ms` measures the extra score table. `select_ms` totals selection time including any late check. The six-second columns count only events returned by that checkpoint or an earlier deadline. Compare those gains with the final `gain`. For every `-ranked` trial, replay also runs the original selector against the same evolving incumbent, checks each team and release, and compares the final random-generator states. This equivalence applies to selection on identical inputs. Solver timeouts can still change subsequent trials.
+
+### Indexed screening and binary transfer bounds
+
+Rebuild `ed-screen.so` after changing the private benchmark helper. Both new arms use the same teams, partial sampler, four physicians, up to eight jobs each and 12 ms cap as `-partial`. All three solvers support both suffixes.
+
+- `-fast` packs immutable times, workload contributions and eligible scores once per trial. Each check sends the current team, released IDs, all work owned by those physicians and their workload slack. The helper counts all weekly starts and excludes rest conflicts with fixed work only. Replay regenerates each bound with the original Python projection.
+- `-split` also tries to tighten a positive calendar bound. The price search suggests a transfer with a fractional value near one half. Its value need not be accurate. For original gain G and binary transfer x, compute integer certificates U− for G − 96x and U+ for G + 96x on the same relaxation. If x is zero, G ≤ U−. If x is one, G ≤ U+ − 96. Thus `min(original, max(U−, U+ − 96))` is valid even when one case is impossible. The maximum original gain is 3 × 32, so a modified objective can earn at most 192. Only a certified zero skips a solve. Bonuses never enter repair models or scores.
+
+Use `--sample-seed` to vary release selection independently of solver seed 1. Older runs default to sample seed 1. Compare `loki` with `loki-bound` for screening alone, `loki-partial` with `loki-fast` for projection cost, and `loki-fast` with `loki-split` for the extra certificate. Timeout differences can change later incumbents even with identical random draws.
+
+After the build and shell setup above, use fresh directories for both passes.
+
+```sh
+roster_python "$bench" build/ns2-a 126401 126402 126403 --batch --sample-seed 1 \
+  --arms loki matched-bound native-split loki-fast matched native-bound \
+  loki-split matched-split native loki-bound loki-partial
+roster_python "$bench" build/ns2-b 126403 126402 126401 --batch --sample-seed 17 \
+  --arms loki-partial loki-bound native matched-split loki-split native-bound \
+  matched loki-fast native-split matched-bound loki
+roster_python "$report" build/ns2-{a,b} > build/ns2-live.csv
+roster_python "$report" --audit build/ns2-{a,b} > build/ns2-audit.csv
+roster_python "$report" --audit --split --frozen 100 build/ns2-{a,b} > build/ns2-frozen.csv
+```
+
+The evolving audit evaluates the split bound as a fifth level using the reference projection. Frozen audits with `--split` time the indexed implementation and check it against that reference outside the timer. They retain the original targeted sampler so all solvers face identical releases. Subtract both `index_ms` and `screen_ms` from `avoided_ms` to estimate net savings for that sample.
+
+### Recovering a locally optimal assignment
+
+The opt-in `loki-recover`, `matched-recover` and `native-recover` arms use the same partial sampler, split certificate and 12 ms solver fallback as `-split`. Rebuild the private helper after updating. Use the build commands and `roster_python` function above.
+
+Each pricing dictionary proposes transfers with value greater than one half. Other jobs keep their current owner. Try the original dictionary, then the two split dictionaries if available. These are suggestions. A rounded assignment can violate constraints even when the LP solution is integral because the relaxation can omit rows.
+
+For a positive bound, recompute the proposed change in original preference points without split bonuses. Accept only if it equals the certified upper bound and all constraints pass. Each released shift retains one owner by replacement. Starting from a checked roster, only physicians giving up or receiving shifts can change feasibility. The timed check rebuilds their complete schedules from the roster, including fixed work, calls the original ED checker and checks both ends of all workload bands. Every other physician retains a checked schedule. A match proves optimality for that release. On failure, solve the unchanged repair model. Zero bounds retain the ordinary screen.
+
+```sh
+bench=benchmarks/roster/trade_bench.py
+report=benchmarks/roster/trade_report.py
+roster_python "$bench" build/rec-a 137501 137502 137503 --batch --sample-seed 1 \
+  --arms loki-split matched-recover native-split loki-recover matched-split native-recover
+roster_python "$bench" build/rec-b 137503 137502 137501 --batch --sample-seed 17 \
+  --arms native-recover matched-split loki-recover native-split matched-recover loki-split
+roster_python "$report" build/rec-{a,b} > build/rec-live.csv
+roster_python "$report" --audit --split --recover --frozen 100 build/rec-{a,b} > build/rec-frozen.csv
+```
+
+Live `screen_ms` includes candidate extraction and checking. `recovered` counts on-time positive certificates separately from zero skips (`screened`) and backend calls (`trials`). `wins` and `gain` include recoveries. Replay checks full rosters, including late results, regenerates the certificate with the reference projection and checks the recovered assignment and source.
+
+The frozen recovery audit uses the partial sampler on a fixed starting roster. It alternates timing order for both screens and solves every release with every backend. `screen_ms` times split alone and `recovery_ms` times the full recovery path. Estimate incremental savings with `saved_ms - (recovery_ms - screen_ms)`. Both paths share indexing and zero skips. `proved_recovered` counts recovered optima also proved by the backend. `same_assignment` counts exact matches in changed ownership. Equal scores can lead to different subsequent releases.
+
+### Breaking ties between recovered optima
+
+The opt-in `-churn` and `-spread` arms start with the same `-recover` proposal. They can change only a positive, certified recovery. Zero skips and backend fallbacks follow the existing policy. Neither rule uses extra random draws or a secondary solver objective.
+
+Consider the original recovery and every single exchange of two released shifts touching at least one reassigned shift. Keep only swaps with the same total preference points. Check eligibility, rest against all remaining work, weekly starts and both edges of every fair workload band. Check the winner again against the original roster rules and the unchanged gain certificate. These rules optimize over that small set of alternatives. They do not prove a global minimum number of moves.
+
+- `-churn` minimizes the number of shifts changing owner relative to the incumbent immediately before this repair.
+- `-spread` minimizes the number of physician-weeks at the weekly start limit, then minimizes changes. A week below the limit may still have no useful assignment available.
+
+Keep the original recovery on an exact tie. Otherwise, among equally ranked improvements take the first in recovered shift order then released shift ID order. Every trial pays for its own tie-breaking. Replay regenerates the original recovery and the selected exchange before checking the recorded deltas. The complete roster is independently checked on every changed proposal.
+
+After the build and shell setup above, use fresh output directories.
+
+```sh
+bench=benchmarks/roster/trade_bench.py
+report=benchmarks/roster/trade_report.py
+roster_python "$bench" build/tie-a 148601 148602 148603 --batch --sample-seed 1 \
+  --arms loki-recover matched-churn native-spread loki-churn matched-spread \
+  native-recover loki-spread matched-recover native-churn
+roster_python "$bench" build/tie-b 148603 148602 148601 --batch --sample-seed 17 \
+  --arms native-churn matched-recover loki-spread native-recover matched-spread \
+  loki-churn native-spread matched-churn loki-recover
+roster_python "$report" build/tie-{a,b} > build/tie-live.csv
+```
+
+`tie_ms` includes all tie-breaking time, even for late proposals. `retied` counts changed decisions on time. `churn_delta` and `full_delta` sum the local differences against the original recovery at each decision on that same trajectory. Negative values mean fewer changed shifts or fewer weeks at capacity. `reassignments` counts every accepted ownership change, including repeated changes to a shift. `final_changes` compares the final roster with the fair start and `full_weeks` counts physician-weeks at capacity in the final roster.
 
 ### Preference exchanges
 
