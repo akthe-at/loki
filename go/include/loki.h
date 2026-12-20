@@ -252,7 +252,8 @@ int32_t loki_roster_repair(const loki_shift *shifts, int32_t n, const loki_worke
 /* Partition plus LP branching on a final weighted Boolean objective. */
 #define LOKI_PROFILE_BRANCH 6
 /* Opt-in LP tree for single Boolean goals up to 128 variables and 256
- * normalized rows. AUTO chooses the search by constraint structure.
+ * normalized rows. AUTO also supports exact presolve of independent sums,
+ * grouping of pairwise conflicts and direct SAT search on mixed clauses.
  * Unsupported models, work/conflict limits and explicit initial search
  * or hint priority use the ordinary solver. Wall limits and stops apply. */
 #define LOKI_PROFILE_BINARY_TREE 7

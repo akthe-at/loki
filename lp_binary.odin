@@ -24,7 +24,7 @@ PB_Route :: enum {
 PB_Method :: enum {
 	Slack,
 	Boolean,
-	Default,
+	Clausal,
 }
 
 // A clause and a normalized <= row have opposite literal conventions.
@@ -52,7 +52,7 @@ pb_method :: proc(f: Formula, direction: ^[128]int) -> PB_Method {
 		}
 	}
 	if !mixed {return .Boolean}
-	return .Default if clausal else .Slack
+	return .Clausal if clausal else .Slack
 }
 
 @(private)
@@ -86,13 +86,18 @@ pb_interrupt :: proc(data: rawptr) -> bool {
 
 @(private)
 pb_candidate :: proc(t: ^PB_Tree) {
-	bits := t.bits[:t.lp.n]
+	pb_offer(t, t.bits[:t.lp.n])
+}
+
+@(private)
+pb_offer :: proc(t: ^PB_Tree, bits: []bool) {
 	cost := goal_cost(t.goal, Snapshot{bools = bits})
 	if cost >= t.cost || !formula_satisfied(t.f, bits) {return}
 	if t.best == nil {
 		t.best = make([]bool, len(bits), t.allocator)
 		t.search.first_incumbent_time = time.tick_since(t.start)
-		t.search.first_incumbent_work = f64(t.lp.work) * LP_WORK_SECONDS
+		t.search.first_incumbent_work =
+			t.search.deterministic_time + f64(t.lp.work) * LP_WORK_SECONDS
 		t.search.first_objective = t.sign * cost
 	}
 	copy(t.best, bits)
@@ -317,8 +322,8 @@ pb_try :: proc(
 	n := int(t.f.num_vars)
 	nr := len(t.f.linears) + len(t.f.clauses)
 	if n < 1 ||
-	   n > len(t.bits) ||
-	   nr > len(t.rhs) ||
+	   n > 4096 ||
+	   nr > 4096 ||
 	   len(m.ints) != 0 ||
 	   len(m.rules) != 0 ||
 	   len(goal.vars) != 0 ||
@@ -342,10 +347,30 @@ pb_try :: proc(
 		s.bound = sign * int(low)
 		return .Solved, .Unknown, 0, nil
 	}
+	// Disjoint sums do not need the fixed-size LP workspace. Check
+	// the number of terms before allocating component storage.
+	if adaptive && len(t.f.clauses) == 0 && nr > 0 {
+		terms := 0
+		for row in t.f.linears {terms += len(row.lits)}
+		sums: [dynamic]PB_Sum
+		defer delete(sums)
+		if terms <= 2 * n && pb_sums(t.f.linears[:], n, &sums) {
+			return pb_independent(&t, m.hints[:], sums[:])
+		}
+	}
+	if n > len(t.bits) {return .Ordinary, .Unknown, 0, nil}
+	rows := t.f
+	reduced: Model
+	defer model_destroy(&reduced)
 	if adaptive {
 		t.method = pb_method(t.f, &t.direction)
-		if t.method == .Default {return .Direct, .Unknown, 0, nil}
+		if t.method == .Clausal {return .Direct, .Unknown, 0, nil}
+		if t.method == .Boolean && nr >= 3 && pb_cliques(t.f, &reduced, len(t.rhs)) {
+			rows = reduced.formula
+			nr = len(rows.linears)
+		}
 	}
+	if nr > len(t.rhs) {return .Ordinary, .Unknown, 0, nil}
 	r, c: [dynamic]int
 	a: [dynamic]f64
 	defer delete(r)
@@ -353,7 +378,7 @@ pb_try :: proc(
 	defer delete(a)
 	// Divide by the row gcd before branching on integer slacks.
 	maximum: [256]int
-	for row, i in t.f.linears {
+	for row, i in rows.linears {
 		if row.k < 0 {return .Solved, .Unsat, 0, nil}
 		divisor := 1
 		if len(row.weights) > 0 {
@@ -371,8 +396,8 @@ pb_try :: proc(
 			append(&a, f64(w))
 		}
 	}
-	for clause, j in t.f.clauses {
-		i := j + len(t.f.linears)
+	for clause, j in rows.clauses {
+		i := j + len(rows.linears)
 		if len(clause) == 0 {return .Solved, .Unsat, 0, nil}
 		// At least one true literal, slack = number true minus one.
 		maximum[i] = len(clause) - 1
@@ -397,11 +422,7 @@ pb_try :: proc(
 		lp.b[i] = f64(t.rhs[i])
 		lp.hi[n + i] = f64(maximum[i])
 	}
-	for l, k in goal.lits {
-		w := goal.weights[k] if goal.weights != nil else 1
-		if lit_is_neg(l) {t.constant += w; w = -w}
-		t.objective[lit_var(l)] += w
-	}
+	t.constant = pb_objective(goal, t.objective[:n])
 	s.bound = sign * t.constant
 	for a, j in t.objective[:n] {
 		lp.cost[j] = f64(a)
@@ -416,9 +437,76 @@ pb_try :: proc(
 	complete := pb_visit(&t, 0)
 	s.lp_work = f64(lp.work) * LP_WORK_SECONDS
 	s.deterministic_time = s.lp_work
+	return pb_finish(&t, complete)
+}
+
+@(private)
+pb_objective :: proc(goal: Goal, objective: []int) -> (constant: int) {
+	for l, k in goal.lits {
+		w := goal.weights[k] if goal.weights != nil else 1
+		if lit_is_neg(l) {constant += w; w = -w}
+		objective[lit_var(l)] += w
+	}
+	return
+}
+
+@(private)
+pb_finish :: proc(t: ^PB_Tree, complete: bool) -> (PB_Route, Result, int, []bool) {
+	s := t.search
 	if t.best == nil {return .Solved, (.Unsat if complete else .Unknown), 0, nil}
 	s.optimal = complete
-	if complete {s.bound = sign * t.cost; s.proven_goals = 1}
+	if complete {s.bound = t.sign * t.cost; s.proven_goals = 1}
 	s.final_bound = s.bound
 	return .Solved, .Sat, t.cost, t.best
+}
+
+// All pair conflicts must be covered before replacing the LP rows.
+// Every output group is pairwise incompatible, so its at-most-one row is
+// valid. Incumbents still have to satisfy the original formula.
+@(private)
+pb_cliques :: proc(f: Formula, reduced: ^Model, limit: int) -> bool {
+	for c in f.clauses {if len(c) != 2 {return false}}
+	for row in f.linears {
+		if len(row.lits) != 2 ||
+		   row.k != 1 ||
+		   row.weights[0] != 1 ||
+		   row.weights[1] != 1 {return false}
+	}
+	pairs := make([][2]Literal, len(f.linears))
+	defer delete(pairs)
+	graph := Formula {
+		num_vars = f.num_vars,
+	}
+	defer delete(graph.clauses)
+	append(&graph.clauses, ..f.clauses[:])
+	for row, i in f.linears {
+		pairs[i] = {lit_not(row.lits[0]), lit_not(row.lits[1])}
+		append(&graph.clauses, pairs[i][:])
+	}
+	groups, _ := find_cliques(&graph)
+	defer cliques_destroy(&groups)
+	count := len(groups.start) - 1
+	if count >= len(graph.clauses) || count > limit {return false}
+	for covered in groups.covered {if !covered {return false}}
+	reduced.formula.num_vars = f.num_vars
+	for i in 0 ..< count {
+		add_linear(reduced, groups.lits[groups.start[i]:groups.start[i + 1]], nil, .Le, 1)
+	}
+	return true
+}
+
+// For a unit-weight sum <= n-1, at least one literal must be false.
+// Use watched clauses in a temporary model so the objective slack
+// never makes a second call on the original model look like a MIP.
+@(private)
+pb_clausal_model :: proc(m: ^Model) -> (out: Model) {
+	out.formula.num_vars = m.formula.num_vars
+	append(&out.hints, ..m.hints[:])
+	for clause in m.formula.clauses {add_clause(&out, ..clause)}
+	for row in m.formula.linears {
+		c := make([]Literal, len(row.lits))
+		for l, i in row.lits {c[i] = lit_not(l)}
+		append(&out.formula.clauses, c)
+	}
+	return
 }

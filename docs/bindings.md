@@ -140,9 +140,17 @@ with Model() as m:
 | `LOKI_PROFILE_PARTITION` | `ProfilePartition` | `profile="partition"` | Bounds plus a first-priority probe for disjoint choices in ranked goals |
 | `LOKI_PROFILE_BRANCH` | `ProfileBranch` | `profile="branch"` | Partition plus LP branching on a weighted final Boolean goal |
 | `LOKI_PROFILE_BINARY_TREE` | `ProfileBinaryTree` | `profile="binary_tree"` | Opt-in LP tree with integer slack branching |
-| `LOKI_PROFILE_BINARY_AUTO` | `ProfileBinaryAuto` | `profile="binary_auto"` | Choose Boolean branching, slack branching or ordinary search by constraint structure |
+| `LOKI_PROFILE_BINARY_AUTO` | `ProfileBinaryAuto` | `profile="binary_auto"` | Choose exact presolve, SAT search or LP branching by constraint structure |
 
-The two experimental binary profiles optimize one Boolean goal with at most 128 Boolean variables and 256 normalized rows. Both accept hints, a wall limit and cancellation. Use a wall limit on difficult models. Deterministic work and conflict limits, explicit initial guidance or hint priority, multiple goals, rules, guarded rows, integer variables and unsupported model sizes or coefficients use ordinary search. The auto profile also uses ordinary search for mixed-polarity clauses. It tries a greedy start and feasible rounding when every variable has a consistent direction that helps feasibility. Only integer certificates and exhaustive search establish tree proofs.
+For a single Boolean objective you can try `./loki --opt-profile binary-auto --time-limit 1 problem.opb` or set `loki.Search{binary_search = .Auto}` in Odin. The same selector runs through all four APIs. Its rules are experimental.
+
+- Independent weighted sums can use exact dynamic programming. Each variable belongs to at most one sum. Upper and lower bounds can share a table when their normalized terms match. This path considers up to 4,096 variables and rows, with a total budget of two million table entries.
+- Mixed-polarity disjunctions use watched clauses and CDCL with the LP disabled for that solve. This includes unit-weight linear rows equivalent to disjunctions.
+- If every variable has a direction that can only help feasibility, the LP tree uses Boolean branching, a greedy start and feasible rounding. On pairwise conflicts it can replace all edges with equivalent at-most-one groups. Other eligible models use integer slack branching.
+
+The LP tree fits 128 Boolean variables and 256 normalized rows after grouping. The clause and grouping paths consider up to 128 variables and 4,096 input rows. Use `--opt-profile binary-tree` or `.Tree` for the original slack tree. Tree proofs rely on integer certificates and exhaustive branching. A heuristic candidate must satisfy the original formula.
+
+Both binary profiles support hints, a wall limit and cancellation. Set a wall limit on difficult models. Deterministic work or conflict limits, explicit initial guidance or hint priority, ranked goals, rules, guarded rows, integer variables and unsupported inputs use ordinary search. The default profile is unchanged.
 
 Once earlier goals are proved, read the last ranked cost’s lower bound with `loki_final_bound`, `m.FinalBound()` or `m.final_bound()`.
 

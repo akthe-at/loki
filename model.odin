@@ -506,8 +506,8 @@ search_adaptive_profile :: proc(search: ^Search, goal_count: int) {
 
 // model_minimize_lex minimizes several goals in priority order: goals[0]
 // first, then goals[1] among the solutions where goals[0] is at its optimum,
-// and so on. It adds one constraint and one integer variable per goal to m,
-// so m grows with every call. It uses one solver: each round assumes an
+// and so on. Ordinary search adds one constraint and one integer variable
+// per goal to m, so m grows with every such call. It uses one solver: each round assumes an
 // upper bound on the cost (below the best so far), and a finished goal is held
 // at its optimum the same way. With LNS on (the default; see Search and
 // lns.odin), tries that free part of the model take turns with the main
@@ -568,7 +568,10 @@ minimize_lex :: proc(
 	search.lns_reused, search.lns_main_reused, search.lp_work = 0, 0, 0
 	search.lns_tries, search.lns_improvements, search.lns_deterministic_time = 0, 0, 0
 
+	m := m
+	clausal: Model
 	direct := false
+	defer if direct {model_destroy(&clausal)}
 	if len(goals) == 1 && search.binary_search != .Default {
 		route, status, cost, bits := pb_try(m, goals[0], search, sign, allocator, start)
 		if route == .Solved {
@@ -579,6 +582,10 @@ minimize_lex :: proc(
 			return status, costs, bits
 		}
 		direct = route == .Direct
+		if direct {
+			clausal = pb_clausal_model(m)
+			m = &clausal
+		}
 	}
 
 	bounds := make([]Goal_Bound, len(goals))
