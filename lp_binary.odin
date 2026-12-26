@@ -5,6 +5,15 @@ import "base:runtime"
 import "core:math"
 import "core:time"
 
+// Only the optimization benchmark reads this diagnostic. It does not
+// change Search, the public bindings, or the work charged to the solver.
+@(private)
+PB_PROFILE :: #config(LOKI_PB_PROFILE, false)
+when PB_PROFILE {
+	@(thread_local)
+	benchmark_pb_route: cstring
+}
+
 // Binary_Search selects an opt-in optimizer for a single Boolean objective.
 // Unsupported inputs stay in the ordinary solver with all limits intact.
 Binary_Search :: enum {
@@ -320,6 +329,11 @@ pb_try :: proc(
 	}
 	n := int(t.f.num_vars)
 	nr := len(t.f.linears) + len(t.f.clauses)
+	when PB_PROFILE {
+		benchmark_pb_route = "ordinary/unsupported"
+		if len(m.ints) > 0 {benchmark_pb_route = "ordinary/integers"}
+		if n > 4096 || nr > 4096 {benchmark_pb_route = "ordinary/size"}
+	}
 	if n < 1 ||
 	   n > 4096 ||
 	   nr > 4096 ||
@@ -342,6 +356,7 @@ pb_try :: proc(
 		if len(row.enforcement) != 0 {return .Ordinary, .Unknown, 0, nil}
 	}
 	if pb_interrupt(&t) {
+		when PB_PROFILE {benchmark_pb_route = "interrupted"}
 		low, _, _ := goal_range(m, goal)
 		s.bound = sign * int(low)
 		return .Solved, .Unknown, 0, nil
@@ -354,6 +369,7 @@ pb_try :: proc(
 		sums: [dynamic]PB_Sum
 		defer delete(sums)
 		if terms <= 2 * n && pb_sums(t.f.linears[:], n, &sums) {
+			when PB_PROFILE {benchmark_pb_route = "independent"}
 			return pb_independent(&t, m.hints[:], sums[:])
 		}
 	}
@@ -365,8 +381,12 @@ pb_try :: proc(
 		if n > len(direction) {direction = make([]int, n)}
 		defer if n > len(t.direction) {delete(direction)}
 		t.method = pb_method(t.f, direction)
-		if t.method == .Clausal {return pb_cdcl(&t, m)}
+		if t.method == .Clausal {
+			when PB_PROFILE {benchmark_pb_route = "clausal"}
+			return pb_cdcl(&t, m)
+		}
 	}
+	when PB_PROFILE {benchmark_pb_route = "ordinary/lp-variables"}
 	if n > len(t.bits) {return .Ordinary, .Unknown, 0, nil}
 	if adaptive {
 		if t.method == .Boolean && nr >= 3 && pb_cliques(t.f, &reduced, len(t.rhs)) {
@@ -374,7 +394,9 @@ pb_try :: proc(
 			nr = len(rows.linears)
 		}
 	}
+	when PB_PROFILE {benchmark_pb_route = "ordinary/lp-rows"}
 	if nr > len(t.rhs) {return .Ordinary, .Unknown, 0, nil}
+	when PB_PROFILE {benchmark_pb_route = "ordinary/lp-input"}
 	r, c: [dynamic]int
 	a: [dynamic]f64
 	defer delete(r)
@@ -415,6 +437,9 @@ pb_try :: proc(
 			append(&c, int(lit_var(l)))
 			append(&a, 1.0 if lit_is_neg(l) else -1.0)
 		}
+	}
+	when PB_PROFILE {
+		benchmark_pb_route = "lp-boolean" if t.method == .Boolean else "lp-slack"
 	}
 	t.lp = lp_make(nr, n, r[:], c[:], a[:])
 	lp := &t.lp

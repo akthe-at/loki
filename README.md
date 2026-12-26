@@ -35,7 +35,7 @@ Try `odin run examples/nights -- 3`. Now the doctors can cover only six nights b
 | [Python](docs/bindings.md#python) | Run `scripts/test_python.sh` to build the shared library, then set `PYTHONPATH=python` from the repository root. |
 | [C](docs/bindings.md#c) | Run `scripts/test_c.sh`, include [loki.h](include/loki.h) and link with `-lloki`. |
 
-**When do I need Zig?** The binding tests and SAT benchmark script use [Zig](https://ziglang.org/) 0.17 as the C compiler and linker. You'll also need Zig to rebuild the Go archives. If you already have `libloki.so`, you can use it from C or Python without Zig.
+**When do I need Zig?** The binding tests and benchmark scripts use [Zig](https://ziglang.org/) 0.17 as the C compiler and linker. You'll also need Zig to rebuild the Go archives. If you already have `libloki.so`, you can use it from C or Python without Zig.
 
 Models can mix Boolean and integer variables. You can write clauses and weighted sums, require [distinct values or a particular sequence](docs/bindings.md#distinct-values-and-sequences), and optimize several goals in priority order.
 
@@ -77,6 +77,8 @@ The optional `coverage` profile uses presolve, a full root LP and LP-guided deci
 ## Benchmarks
 
 I'm interested in how long it takes to find a usable answer and how much longer it takes to prove it's the best one. The [three-site emergency department benchmark](benchmarks/roster/README.md#three-site-ed) compares Loki and OR-Tools CP-SAT on 26 weeks of shifts for 70 physicians.
+
+The [Boolean optimization benchmark](benchmarks/optimization/README.md) compares default Loki, `binary-auto` and two CP-SAT encodings on the same problems. It checks each solution and reports how often each solver proves the optimum.
 
 For plain SAT, I built Loki from [`28c4687`](https://github.com/akthe-at/loki/commit/28c46875f406f5ff6ad471367920df34db9cbbd1), four commits after `v0.9.0`. I ran all four solvers on the same 21 SATLIB files, one solve at a time on a single core of an Intel i5-1135G7. Each row shows the median time to finish that set over ten runs, including startup and file I/O.
 
