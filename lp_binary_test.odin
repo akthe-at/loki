@@ -6,6 +6,115 @@ import "core:testing"
 import "core:time"
 
 @(test)
+pb_root_bound :: proc(t: ^testing.T) {
+	// 2x + 2y + s = 3, minimize -3x - 3y. Multiplying the row by
+	// 3/2 gives -4.5 for the relaxation, hence an integer bound of -4.
+	s := Search {
+		bound = -6,
+	}
+	tree := PB_Tree {
+		lp     = lp_make(1, 2, []int{0, 0}, []int{0, 1}, []f64{2, 2}),
+		search = &s,
+		sign   = 1,
+	}
+	defer lp_destroy(&tree.lp)
+	tree.lp.hi[0], tree.lp.hi[1], tree.lp.hi[2] = 1, 1, 3
+	tree.rhs[0] = 3
+	tree.objective[0], tree.objective[1] = -3, -3
+	testing.expect(t, !pb_cut(&tree, []f64{1.5}, 1, false, root = true))
+	testing.expect_value(t, s.bound, -4)
+	// An inferior dual suggestion cannot erase that bound.
+	testing.expect(t, !pb_cut(&tree, []f64{-4}, 1, false, root = true))
+	testing.expect_value(t, s.bound, -4)
+	// The child x=y=0 has a much stronger bound, local to that child.
+	tree.best, tree.cost = []bool{true, false}, -3
+	tree.lp.hi[0], tree.lp.hi[1] = 0, 0
+	testing.expect(t, pb_cut(&tree, []f64{0}, 1, false))
+	testing.expect_value(t, s.bound, -4)
+	// Positive fractional minima must round up as well.
+	tree.best = nil
+	tree.constant = 8
+	tree.lp.hi[0], tree.lp.hi[1] = 1, 1
+	testing.expect(t, !pb_cut(&tree, []f64{1.5}, 1, false, root = true))
+	testing.expect_value(t, s.bound, 4)
+}
+
+@(test)
+pb_interrupted_root_bound :: proc(t: ^testing.T) {
+	stop_first :: proc(data: rawptr, _: []int) {(^bool)(data)^ = true}
+	// The LP takes y and 1/4 of x. Rounding gives a first value of
+	// five, while the exact upper bound of six still admits x alone.
+	for profile in ([]Binary_Search{.Tree, .Auto}) {
+		m: Model
+		defer model_destroy(&m)
+		x, y, z := new_bool_var(&m), new_bool_var(&m), new_bool_var(&m)
+		lits := []Literal{x, y, z}
+		add_linear(&m, lits, []int{4, 3, 2}, .Le, 4)
+		add_linear(&m, lits, nil, .Ge, 1)
+		g := Goal {
+			lits    = lits,
+			weights = {6, 5, 2},
+		}
+		stop := false
+		s := Search {
+			binary_search = profile,
+			stop          = &stop,
+			data          = &stop,
+			on_solution   = stop_first,
+		}
+		status, value, bits := model_maximize(&m, g, search = &s)
+		defer delete(bits)
+		testing.expect_value(t, status, Result.Sat)
+		testing.expect_value(t, value, 5)
+		testing.expect(t, stop && !s.optimal && s.proven_goals == 0)
+		testing.expect_value(t, s.bound, 6)
+		testing.expect_value(t, s.final_bound.?, 6)
+		testing.expect(t, formula_satisfied(m.formula, bits))
+	}
+}
+
+@(test)
+pb_root_bound_admits_witnesses :: proc(t: ^testing.T) {
+	// Any dual vector is safe, even stale prices after an iteration
+	// limit. Include objective values that do not fit exactly in f64.
+	for trial in 0 ..< 256 {
+		s: Search
+		tree := PB_Tree {
+			search   = &s,
+			sign     = -1 if trial % 2 == 0 else 1,
+			constant = rand.int_max(101) - 50,
+		}
+		vars := 8
+		witness: [8]bool
+		value := tree.constant
+		for &x, j in witness {
+			x = rand.int_max(2) == 1
+			tree.objective[j] = (rand.int_max(101) - 50) * (1 << 50)
+			if x {value += tree.objective[j]}
+		}
+		s.bound = -tree.sign * (SUM_LIMIT / 4)
+		rows, cols: [32]int
+		coeff: [32]f64
+		prices: [4]f64
+		for &price, i in prices {
+			price = f64(rand.int_max(2000000) - 1000000) / 7
+			tree.rhs[i] = rand.int_max(100)
+			for x, j in witness {
+				a := rand.int_max(2000001) - 1000000
+				k := i * vars + j
+				rows[k], cols[k], coeff[k] = i, j, f64(a)
+				if x {tree.rhs[i] += a}
+			}
+		}
+		tree.lp = lp_make(len(prices), vars, rows[:], cols[:], coeff[:])
+		defer lp_destroy(&tree.lp)
+		for &hi, i in tree.lp.hi {hi = 1 if i < vars else 100}
+		testing.expect(t, !pb_cut(&tree, prices[:], -1, false, root = true))
+		testing.expect(t, tree.sign * s.bound <= value)
+	}
+}
+
+@(test)
 pb_signed_prices :: proc(t: ^testing.T) {
 	// x + 2y + slack = 3. A branch confines slack to [1, 2].
 	// The feasible pairs are (0, 1) and (1, 0). Minimize x - y.

@@ -160,21 +160,27 @@ PB_Fix :: struct {
 }
 
 @(private)
-// A*x + slack = rhs. Add a multiple of each equality to either zero
-// (Farkas) or cost - incumbent + 1. Minimize the result over the current
-// Boolean and slack boxes. A strictly positive minimum rules out feasibility
-// or strict improvement respectively. Arbitrary signed multipliers are safe.
+// A*x + slack = rhs. Add a multiple of each equality to zero (Farkas)
+// or the objective. Minimize the result over the current Boolean and slack
+// boxes. Arbitrary signed multipliers are safe.
 // Only exactly representable integers enter the proof from the LP matrix
 // and domain endpoints. With <=256 rows of <=128 terms of magnitude <=1e6,
 // prices below 2^37 and objective span <= SUM_LIMIT/4, i128 suffices.
-pb_cut :: proc(t: ^PB_Tree, mu: []f64, sign: f64, farkas: bool, fix: ^PB_Fix = nil) -> bool {
+pb_cut :: proc(
+	t: ^PB_Tree,
+	mu: []f64,
+	sign: f64,
+	farkas: bool,
+	fix: ^PB_Fix = nil,
+	root := false,
+) -> bool {
 	lp := &t.lp
 	scale :: 65536
 	v: [128]i128
 	b: i128
 	if !farkas {
-		if t.best == nil {return false}
-		b = (i128(t.constant) - i128(t.cost) + 1) * scale
+		if t.best == nil && !root {return false}
+		b = i128(t.constant) * scale
 		for j in 0 ..< lp.n {v[j] = i128(t.objective[j]) * scale}
 	}
 	for a, i in mu[:lp.m] {
@@ -190,6 +196,18 @@ pb_cut :: proc(t: ^PB_Tree, mu: []f64, sign: f64, farkas: bool, fix: ^PB_Fix = n
 	for a, j in v[:lp.n] {
 		if lp.lo[j] == 1 || a < 0 && lp.hi[j] == 1 {b += a}
 	}
+	if farkas {return b > 0}
+	// Only the root box covers the whole problem. Its exact minimum is
+	// a valid lower bound even before the first incumbent. Round toward
+	// +infinity in the internal minimization direction, then restore sign.
+	if root {
+		low := -lp_floor_div(-b, scale)
+		if low > i128(t.sign * t.search.bound) && low <= i128(SUM_LIMIT / 4) {
+			t.search.bound = t.sign * int(low)
+		}
+	}
+	if t.best == nil {return false}
+	b -= (i128(t.cost) - 1) * scale
 	// Choosing the expensive endpoint of a free Boolean raises this
 	// exact minimum by |a|. Only a strict violation can force the
 	// other value in both children. Leave the split variable alone.
@@ -246,7 +264,7 @@ pb_visit :: proc(t: ^PB_Tree, depth: int) -> bool {
 	fix := PB_Fix {
 		split = split,
 	}
-	if pb_cut(t, lp.y, -1, false, &fix if t.fix else nil) {return true}
+	if pb_cut(t, lp.y, -1, false, &fix if t.fix else nil, root = depth == 0) {return true}
 	defer {
 		for j in fix.cols[:fix.n] {lp.lo[j], lp.hi[j] = 0, 1}
 	}
