@@ -364,6 +364,28 @@ func TestPrioritizeHintsOptimization(t *testing.T) {
 	}
 }
 
+func TestBinaryAutoCapacities(t *testing.T) {
+	m := NewModel()
+	defer m.Close()
+	x := make([]Lit, 6)
+	for i := range x {
+		x[i] = must(m.NewBool())
+	}
+	noErr(t, m.AddExactlyOne(x[:3]))
+	noErr(t, m.AddExactlyOne(x[3:]))
+	for i, load := range []int64{3, 4, 5} {
+		noErr(t, m.AddLinear([]Lit{x[i], x[3+i]}, []int64{load, load}, Le, 5))
+	}
+	goal := Goal{Lits: x, Weights: []int64{7, 1, 2, 10, 3, 1}}
+	opts := &Options{Profile: ProfileBinaryAuto}
+	if must(m.MaximizeContext(context.Background(), goal, opts)) != Sat || !must(m.Optimal()) {
+		t.Fatal("expected a proved optimal assignment")
+	}
+	if must(m.ObjectiveValue()) != 12 || must(m.FinalBound()) != 12 || !must(m.Value(x[2])) || !must(m.Value(x[3])) {
+		t.Fatal("wrong choices or objective bound")
+	}
+}
+
 func TestBinaryProfiles(t *testing.T) {
 	for _, profile := range []Profile{ProfileBinaryAuto, ProfileBinaryTree} {
 		m := NewModel()

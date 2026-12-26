@@ -559,6 +559,20 @@ class TestLimits(unittest.TestCase):
                 m.optimal()
             self.assertEqual(e.exception.code, ERR_NO_SOLUTION)
 
+    def test_binary_auto_capacities(self) -> None:
+        """The two most valuable choices cannot use the same capacity."""
+        with Model() as m:
+            x = [m.new_bool() for _ in range(6)]
+            m.add_exactly_one(x[:3])
+            m.add_exactly_one(x[3:])
+            for i, load in enumerate([3, 4, 5]):
+                m.add_linear([x[i], x[3 + i]], "<=", 5, weights=[load, load])
+            r = m.maximize(x, [7, 1, 2, 10, 3, 1], profile="binary_auto")
+            self.assertEqual(r, Result.SAT)
+            self.assertTrue(m.optimal())
+            self.assertEqual((m.objective_value(), m.final_bound()), (12, 12))
+            self.assertEqual([i for i, lit in enumerate(x) if m.value(lit)], [2, 3])
+
     def test_binary_profiles(self) -> None:
         """Reuse a model, reverse the objective and honor early stops."""
         for profile in ("binary_tree", "binary_auto"):
