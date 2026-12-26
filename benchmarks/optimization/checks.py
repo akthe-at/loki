@@ -72,9 +72,13 @@ def check_block(p: Problem, block: dict, config: dict) -> Reference:
     ref = block["reference"]
     exact = reference(p)
     if ref is not None:
-        require(exact is None and config["reference_ms"] > 0, p.name)
+        # Older runs can include a reference solve for a model whose
+        # published optimum was added later. Check both on replay.
+        require(config["reference_ms"] > 0, p.name)
         if ref["status"] in PROOF:
-            exact = ref["value"] if ref["status"] == "optimal" else "infeasible"
+            result = ref["value"] if ref["status"] == "optimal" else "infeasible"
+            require(exact in (None, result), (p.name, "conflicting references"))
+            exact = result
     else:
         require(exact is not None or not config["reference_ms"], p.name)
     records = trials if ref is None else [*trials, ref]

@@ -3,13 +3,15 @@
 import csv
 import unittest
 from dataclasses import replace
+from io import BytesIO
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
 from checks import check_block, validate
 from problems import Problem, Row, generated, generated_cases, tiny
-from public import orlib, sack, wcnf
+from public import orlib, sack, wcnf, williams
 from report import summarize
 from solvers import native_row
 
@@ -74,6 +76,34 @@ class InputTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             wcnf("broken", b"p wcnf 1 1 3\n3 2 0\n")
 
+    def test_williams(self) -> None:
+        """Read just the selected rows in item order, without solution files."""
+
+        def archive(index: int, optimum: int) -> bytes:
+            data = BytesIO()
+            with ZipFile(data, "w") as output:
+                output.writestr(
+                    "instances_n0002.csv",
+                    "instance_id,family,n,replicate,capacity,optimal_status,"
+                    "optimal_objective_value\n"
+                    f"a,example,2,5,4,proven_optimal,{optimum}\n"
+                    "b,example,2,6,4,proven_optimal,1\n",
+                )
+                output.writestr(
+                    "items_n0002.csv",
+                    f"instance_id,item_index,weight,profit\na,1,3,7\na,{index},2,6\n",
+                )
+            return data.getvalue()
+
+        (p,) = williams("n0002", archive(2, 7))
+        self.assertEqual(
+            (p.name, p.expected, p.exhaustive()), ("williams-example/a", 7, 7)
+        )
+        (alternate,) = williams("n0002", archive(2, 9))
+        self.assertEqual(p.digest, alternate.digest)
+        with self.assertRaises(ValueError):
+            list(williams("n0002", archive(1, 7)))
+
     def test_native(self) -> None:
         """Never strengthen a weighted or mixed row during native conversion."""
         row = Row((0, 1), (1, 1), 1, 1)
@@ -125,6 +155,13 @@ class ResultTest(unittest.TestCase):
             "trials": [trial()],
         }
         self.assertEqual(check_block(self.p, block, config), -4)
+        config["reference_ms"] = 50
+        prior = {**block, "reference": trial()}
+        self.assertEqual(check_block(self.p, prior, config), -4)
+        prior["reference"] = trial(value=-5, bound=-5, values=[0, 1])
+        with self.assertRaisesRegex(ValueError, "conflicting references"):
+            check_block(self.p, prior, config)
+        config["reference_ms"] = 0
         unknown = trial(
             status="unknown", values=None, value=None, first_ns=None, last_ns=None
         )

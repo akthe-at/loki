@@ -14,20 +14,19 @@ from time import perf_counter
 
 from checks import PROOF, check_block, reference
 from problems import Problem, generated_cases, require
-from public import SOURCES, public_cases
+from public import public_cases, source_manifest
 from solvers import Loki, Result, cp_sat
 
 ARMS = ("default", "binary-auto", "cp-sat", "cp-native")
-SUITES = ("smoke", "controls", "regression", "development", "holdout")
+PUBLIC = ("development", "holdout", "knapsack")
+SUITES = ("smoke", "controls", "regression", *PUBLIC)
 
 
 def cases(config: dict, *, fetch: bool = False) -> Iterator[Problem]:
     """Reconstruct the inputs in the order used by the experiment."""
     suite = config["suite"]
     problems = (
-        public_cases(suite, fetch=fetch)
-        if suite in ("development", "holdout")
-        else generated_cases(suite)
+        public_cases(suite, fetch=fetch) if suite in PUBLIC else generated_cases(suite)
     )
     for p in problems:
         if re.search(config["only"], p.name):
@@ -95,7 +94,7 @@ def run(args: argparse.Namespace) -> None:
         workers=1,
         revision=os.getenv("BENCH_REVISION", "unknown"),
         compiler=os.getenv("BENCH_COMPILER", "unknown"),
-        sources=sha256(SOURCES.read_bytes()).hexdigest(),
+        sources=sha256(source_manifest(config["suite"]).read_bytes()).hexdigest(),
     )
     libs = {}
     for key, file in (("library", args.library), ("baseline", args.baseline)):
@@ -126,7 +125,8 @@ def replay(root: Path) -> None:
 
     config = json.loads((root / "manifest.json").read_text())
     require(
-        config["sources"] == sha256(SOURCES.read_bytes()).hexdigest(),
+        config["sources"]
+        == sha256(source_manifest(config["suite"]).read_bytes()).hexdigest(),
         "changed input manifest",
     )
     groups = {}

@@ -37,6 +37,13 @@ Use `--only '^assignment/'` to focus on a family. Keep `holdout` for the final
 comparison after choosing a candidate and writing down the decision rule.
 It has its own files to fetch.
 
+For a second source of single-capacity problems, reserve the `knapsack`
+suite too. Its six downloads have a separate [manifest](knapsack.txt).
+
+```sh
+taskset -c 2 scripts/optimization-bench.sh knapsack build/opt-knapsack --fetch
+```
+
 ## What's in each suite
 
 | Suite | Models | Contents |
@@ -46,6 +53,7 @@ It has its own files to fetch.
 | controls | 36 | Tiny models, infeasibility, LP size boundaries, coupled sums and integer variables |
 | development | 81 | Assignment, covering, knapsacks, auction packing and weighted MaxCut |
 | holdout | 86 | Additional assignment and covering problems, other knapsacks, auction families, DIMACS MaxCut and quasigroup completion |
+| knapsack | 300 | Ten families of single-capacity knapsacks, with 10 to 150 items |
 
 The two signed regression families have a planted witness. The other four
 use a penalty variable for each soft clause. One also has hard implications
@@ -58,7 +66,9 @@ Public input selection is deterministic and independent of solve results.
 * [OR-Library assignment](https://people.brunel.ac.uk/~mastjjb/jeb/orlib/gapinfo.html)
   uses all five maximization problems per file, gap1–4 for development and
   gap5–6 for holdout. [Covering](https://people.brunel.ac.uk/~mastjjb/jeb/orlib/scpinfo.html)
-  uses scp41–43 and scp44–46 respectively. These are within-family comparisons.
+  uses scp41–43 and scp44–46 respectively, with optimal costs from
+  [Table 7 of the 2024 set covering study](https://www.dipmat2.unisa.it/people/carrabs/www/pdf/2024_SCP-CS_GRASP.pdf#page=15).
+  These are within-family comparisons.
   [Multidimensional knapsack](https://people.brunel.ac.uk/~mastjjb/jeb/orlib/mknapinfo.html)
   uses mknap1, then problems 1, 11 and 21 from mknapcb1.
 * [KPLIB by likr](https://github.com/likr/kplib/tree/c5bea0df8169749caaba5ce7dfcf21437aa1ca5c)
@@ -71,6 +81,10 @@ Public input selection is deterministic and independent of solve results.
   count, four random MaxCut instances and all five spin glasses. Hold out one
   region and one scheduling auction per bid count, five DIMACS graphs and
   one quasigroup per order.
+* Aled Williams' [0/1 Knapsack Benchmark Dataset, version 1.0.0](https://doi.org/10.5281/zenodo.21976185)
+  supplies replicates 1–5 in each family at sizes 10, 30, 50, 75, 100 and
+  150. Only capacities, weights and profits enter the models. The checker
+  uses the published optimal scores. The solution files stay unopened.
 
 For a soft unit clause the penalty goes directly into the objective, including
 the constant for a positive literal. For each longer soft clause, both

@@ -1,10 +1,11 @@
 """Pinned external inputs. Keep the source files in the ignored bench directory."""
 
+import csv
 import gzip
 from collections.abc import Iterator
 from decimal import Decimal
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, TextIOWrapper
 from itertools import groupby
 from pathlib import Path
 from urllib.request import urlopen
@@ -15,6 +16,7 @@ from problems import Clause, Problem, Row, clause, require
 ROOT = Path("bench/optimization/inputs")
 SOURCES = Path(__file__).with_name("sources.txt")
 BASES = {
+    "williams": "https://zenodo.org/records/21976185/files/",
     "orlib": "https://people.brunel.ac.uk/~mastjjb/jeb/orlib/files/",
     "maxsat": "https://www.cs.toronto.edu/maxsat-lib/maxsat-instances/downloads/weighted/",
     "kplib": "https://raw.githubusercontent.com/likr/kplib/c5bea0df8169749caaba5ce7dfcf21437aa1ca5c/",
@@ -29,11 +31,26 @@ GAP = {
     "gap5": (563, 558, 564, 568, 559),
     "gap6": (761, 759, 758, 752, 747),
 }
+# Optimal set cover costs from Computers & Operations Research 166,
+# article 106620, Table 7. See README.md for the source.
+COVER = {
+    "scp41": 429,
+    "scp42": 512,
+    "scp43": 516,
+    "scp44": 494,
+    "scp45": 512,
+    "scp46": 560,
+}
+
+
+def source_manifest(suite: str) -> Path:
+    """Separate archives keep the development and holdout manifests replayable."""
+    return SOURCES.with_name("knapsack.txt") if suite == "knapsack" else SOURCES
 
 
 def files(split: str, *, fetch: bool) -> Iterator[tuple[str, bytes]]:
     """Verify cached bytes on every run, including replays. Never extract archives."""
-    for line in SOURCES.read_text().splitlines():
+    for line in source_manifest(split).read_text().splitlines():
         part, digest, key = line.split()
         if part not in (split, "both"):
             continue
@@ -69,6 +86,40 @@ def sack(key: str, data: bytes) -> Problem:
     return Problem(name, tuple(pairs[::2]), (row,), scale=scale)
 
 
+def williams(size: str, data: bytes) -> Iterator[Problem]:
+    """Select five replicates per family. Never read the solution vectors."""
+    selected = {}
+    items: dict[str, list[tuple[int, int]]] = {}
+    with ZipFile(BytesIO(data)) as archive:
+        with archive.open(f"instances_{size}.csv") as raw:
+            for meta in csv.DictReader(TextIOWrapper(raw, encoding="utf-8")):
+                key = meta["instance_id"]
+                if 1 <= int(meta["replicate"]) <= 5:
+                    require(
+                        key not in selected and int(meta["n"]) == int(size[1:]), key
+                    )
+                    require(meta["optimal_status"] == "proven_optimal", key)
+                    selected[key] = meta
+                    items[key] = []
+        with archive.open(f"items_{size}.csv") as raw:
+            for item in csv.DictReader(TextIOWrapper(raw, encoding="utf-8")):
+                key = item["instance_id"]
+                if key in items:
+                    require(int(item["item_index"]) == 1 + len(items[key]), key)
+                    items[key].append((int(item["weight"]), int(item["profit"])))
+    for key, meta in selected.items():
+        n = int(meta["n"])
+        require(n > 0 and len(items[key]) == n, key)
+        weights, profits = zip(*items[key], strict=True)
+        require(min(weights) > 0 and min(profits) > 0, key)
+        yield Problem(
+            f"williams-{meta['family']}/{key}",
+            profits,
+            (Row(tuple(range(n)), weights, 0, int(meta["capacity"])),),
+            expected=int(meta["optimal_objective_value"]),
+        )
+
+
 def orlib(name: str, data: bytes) -> Iterator[Problem]:
     """Read every item or job in an OR-Library instance without reducing it."""
     tokens = iter(data.decode().split())
@@ -83,7 +134,13 @@ def orlib(name: str, data: bytes) -> Iterator[Problem]:
         for _ in range(m):
             k = int(next(tokens))
             cover.append(Row(tuple(i - 1 for i in take(k)), (1,) * k, 1, k))
-        yield Problem(f"cover/{name}", costs, tuple(cover), maximize=False)
+        yield Problem(
+            f"cover/{name}",
+            costs,
+            tuple(cover),
+            maximize=False,
+            expected=COVER.get(name),
+        )
     elif name.startswith("gap"):
         require(int(next(tokens)) == len(GAP[name]), name)
         for index, optimum in enumerate(GAP[name], 1):
@@ -194,9 +251,11 @@ def members(archive: ZipFile, split: str) -> Iterator[tuple[str, str]]:
 
 def public_cases(split: str, *, fetch: bool = False) -> Iterator[Problem]:
     """Stream one source file at a time, leaving the holdout out of development."""
-    require(split in ("development", "holdout"), split)
+    require(split in ("development", "holdout", "knapsack"), split)
     for key, data in files(split, fetch=fetch):
-        if key.startswith("orlib/"):
+        if key.startswith("williams/"):
+            yield from williams(Path(key).stem.removeprefix("knapsack_"), data)
+        elif key.startswith("orlib/"):
             yield from orlib(Path(key).stem, data)
         elif key.startswith("maxsat/"):
             with ZipFile(BytesIO(data)) as archive:
