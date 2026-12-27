@@ -134,6 +134,7 @@ class ResultTest(unittest.TestCase):
             trial(bound=-5),
             trial(bound=-3),
             trial(last_ns=20),
+            trial(elapsed_ns=99),
         ]:
             with self.assertRaises(ValueError):
                 validate(self.p, bad)

@@ -1,6 +1,8 @@
 """Single-worker adapters with the same wall limit, seed and model."""
 
 import ctypes as ct
+import sys
+import time
 from array import array
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +52,14 @@ class _Report(ct.Structure):
     ]
 
 
+def _loki_time_ns() -> int:
+    """Use the same monotonic clock as Odin's time.tick_now for nested timers."""
+    if sys.platform == "linux":
+        # Python's perf_counter can slew relative to Odin over long solves.
+        return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+    return perf_counter_ns()
+
+
 class Loki:
     """Load a private build of adapter.odin once, then use a fresh model per trial."""
 
@@ -66,7 +76,7 @@ class Loki:
 
     def solve(self, p: Problem, ms: int, *, auto: bool, trace: bool) -> Result:
         """Pack domains, objective and two-sided rows. All IDs are zero-based."""
-        start = perf_counter_ns()
+        start = _loki_time_ns()
         data = array("q", (p.nbool, len(p.integers)))
         for pair in p.integers:
             data.extend(pair)
@@ -78,12 +88,12 @@ class Loki:
         raw = (ct.c_int64 * len(data)).from_buffer(data)
         answer = (ct.c_int64 * len(p.costs))()
         r = _Report()
-        packed = perf_counter_ns() - start
+        packed = _loki_time_ns() - start
         self.call(raw, len(data), ms, p.maximize, auto, trace, answer, ct.byref(r))
         status = r.status.decode()
         sat = status in ("optimal", "feasible")
         values = list(answer) if sat else None
-        elapsed = perf_counter_ns() - start
+        elapsed = _loki_time_ns() - start
         require((r.solutions > 0) == sat, (status, r.solutions))
         return Result(
             status,
