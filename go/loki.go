@@ -465,7 +465,8 @@ const (
 	ProfileBranch Profile = C.LOKI_PROFILE_BRANCH
 	// ProfileBinaryTree uses integer slack branching on small Boolean models.
 	ProfileBinaryTree Profile = C.LOKI_PROFILE_BINARY_TREE
-	// ProfileBinaryAuto selects exact presolve, SAT search or LP branching.
+	// ProfileBinaryAuto selects dynamic programming, capacity bounds,
+	// SAT search or LP branching based on the constraints.
 	// Both binary profiles use ordinary search for unsupported models and limits.
 	ProfileBinaryAuto Profile = C.LOKI_PROFILE_BINARY_AUTO
 )

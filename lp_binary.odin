@@ -381,14 +381,20 @@ pb_try :: proc(
 	}
 	// Disjoint sums do not need the fixed-size LP workspace. Check
 	// the number of terms before allocating component storage.
-	if adaptive && len(t.f.clauses) == 0 && nr > 0 {
+	if adaptive && len(t.f.linears) > 0 {
 		terms := 0
 		for row in t.f.linears {terms += len(row.lits)}
 		sums: [dynamic]PB_Sum
 		defer delete(sums)
-		if terms <= 2 * n && pb_sums(t.f.linears[:], n, &sums) {
+		if len(t.f.clauses) == 0 && terms <= 2 * n && pb_sums(t.f.linears[:], n, &sums) {
 			when PB_PROFILE {benchmark_pb_route = "independent"}
 			return pb_independent(&t, m.hints[:], sums[:])
+		}
+		// Each literal occurs once in a capacity row and in the two
+		// sides of its group equality. Clauses may encode either side.
+		if terms == 3 * n || len(t.f.clauses) > 0 && n <= terms && terms <= 3 * n {
+			route, result, value, bits := pb_pack(&t, m.hints[:])
+			if route == .Solved {return route, result, value, bits}
 		}
 	}
 	rows := t.f

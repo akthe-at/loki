@@ -140,11 +140,12 @@ with Model() as m:
 | `LOKI_PROFILE_PARTITION` | `ProfilePartition` | `profile="partition"` | Bounds plus a first-priority probe for disjoint choices in ranked goals |
 | `LOKI_PROFILE_BRANCH` | `ProfileBranch` | `profile="branch"` | Partition plus LP branching on a weighted final Boolean goal |
 | `LOKI_PROFILE_BINARY_TREE` | `ProfileBinaryTree` | `profile="binary_tree"` | Opt-in LP tree with integer slack branching |
-| `LOKI_PROFILE_BINARY_AUTO` | `ProfileBinaryAuto` | `profile="binary_auto"` | Choose exact presolve, SAT search or LP branching by constraint structure |
+| `LOKI_PROFILE_BINARY_AUTO` | `ProfileBinaryAuto` | `profile="binary_auto"` | Choose dynamic programming, capacity bounds, SAT search or LP branching by constraint structure |
 
 For a single Boolean objective you can try `./loki --opt-profile binary-auto --time-limit 1 problem.opb` or set `loki.Search{binary_search = .Auto}` in Odin. The same selector runs through all four APIs. Its rules are experimental.
 
 - Independent weighted sums can use exact dynamic programming. Each variable belongs to at most one sum. Upper and lower bounds can share a table when their normalized terms match. This path considers up to 4,096 variables and rows, with a total budget of two million table entries.
+- Some models require one choice from each group, with each alternative consuming space in one bin. Loki can bound these models by solving a small knapsack for each bin, then branch on the choices. Use a linear equality for each group or `add_exactly_one` for groups of up to ten. The search recognizes up to 64 groups, 16 alternatives per group and 16 bins. It requires small normalized capacities and no additional constraints.
 - Mixed-polarity disjunctions use watched clauses and CDCL. This includes unit-weight linear rows equivalent to disjunctions. After each improvement the solver tightens one Boolean objective bound at the root. It keeps learned clauses, tries lower-cost values first and honors explicit hints. For weighted MaxSAT, a literal that occurs in just one clause and costs points when true can act as a penalty. Loki tries up to 12 improving variable flips per incumbent and updates only the affected penalties. Each candidate is checked against the original model before it can tighten the cutoff. The pass uses the same wall limit as CDCL. This path runs without LP or large neighborhood search.
 - If every variable has a direction that can only help feasibility, the LP tree uses Boolean branching, a greedy start and feasible rounding. On pairwise conflicts it can replace all edges with equivalent at-most-one groups. Other eligible models use integer slack branching.
 
