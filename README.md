@@ -10,7 +10,7 @@ I'm working toward a general-purpose CP-SAT solver. A couple of the problems I w
 
 ## Try it
 
-I use [Odin](https://odin-lang.org/) `dev-2026-12`. Your usual Odin setup is enough for the examples and the CLI. Try this from the repository root.
+I use [Odin `dev-2026-12a`](https://github.com/odin-lang/Odin/releases/tag/dev-2026-12a). The release reports `dev-2026-12-nightly:0cb00f8` when you run `odin version`. Odin alone is enough for the examples and the CLI. Try this from the repository root.
 
 ```sh
 odin run examples/nights -- 4

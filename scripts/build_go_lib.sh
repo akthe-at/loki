@@ -10,8 +10,8 @@
 #
 # The archives are reproducible: the same source and Odin version give the
 # same bytes on any machine, in any folder. Paths in them start at "loki/" and
-# "odin/" (-path-prefix-map), and they are repacked with fixed member names,
-# as Odin names each object with a random suffix.
+# "odin/" (-path-prefix-map). Strip random suffixes from object names
+# when present. Recent compilers can emit libloki.o directly.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/env.sh
@@ -46,7 +46,9 @@ for target in "${TARGETS[@]}"; do
 		cd "$work/$target/objects"
 		zig ar x ../libloki.a
 		for f in *.o; do
-			mv "$f" "$(echo "$f" | sed -E 's/-[0-9a-f]+\.o$/.o/')"
+			if [[ $f =~ ^(.+)-[0-9a-f]+\.o$ ]]; then
+				mv "$f" "${BASH_REMATCH[1]}.o"
+			fi
 		done
 	)
 	archive="$(cd "$out/lib/$target" && pwd)/libloki.a"
